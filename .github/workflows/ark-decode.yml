@@ -1,0 +1,47 @@
+name: Ark decode regression checks
+
+on:
+  pull_request:
+  push:
+    branches: [main, aviv-dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ark-decode-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpu-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install CPU test environment
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install triton==3.4.0
+          python -m pip install -e . --no-build-isolation
+      - name: CPU metadata and schedule regressions
+        run: |
+          python -m pytest --precision=baseline-budget --junitxml=cpu-results.xml -q \
+            tests/models/test_ark_cached_decode.py::test_prefill_initializer_sets_pre_update_snapshot \
+            tests/ops/test_ark_log_state_decode_scan.py::test_scan_schedule_boundary_contract \
+            tests/ops/test_ark_log_state_decode_scan.py::test_scan_tile_transitions_are_qualified_and_resources_bounded \
+            tests/ops/test_ark_log_state_decode_scan.py::test_scan_untuned_layout_and_architecture_are_conservative \
+            tests/ops/test_ark_log_state_decode_scan.py::test_scan_fp16_avoids_spilling_wide_head_schedule \
+            tests/ops/test_ark_log_state_decode_scan.py::test_hopper_scan_split_boundary \
+            tests/ops/test_logstate_decode_numerics.py::test_cancellation_reference_modes_preserve_rounding_distinction
+      - name: Compile production code and tests
+        run: python -m compileall -q fla tests
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ark-cpu-results
+          path: cpu-results.xml

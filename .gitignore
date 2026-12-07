@@ -1,0 +1,33 @@
+# GIT IGNORE
+
+# python bytecode files
+__pycache__/*.py[cod]
+*.pyo
+*.pyd
+*.pyc
+*.so
+
+# IDE
+.vscode/
+.idea/
+.claude/
+
+# macOS
+.DS_Store
+
+# logs and results
+eval_results/
+ncu_out/
+
+# generated artifacts / logs (added 2026-06-13)
+wandb/
+cache/
+*.egg-info/
+profile_runs/
+dump_eval_extracts/
+wandb_eval_extracts/
+.tmp_profile_smoke/
+*.log
+
+# Local agent instructions
+AGENTS.md

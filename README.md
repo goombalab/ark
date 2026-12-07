@@ -1,0 +1,123 @@
+# Ark
+
+**A language model with learned routing between softmax attention and recurrent memory.**
+
+📄 [Paper](https://arxiv.org/abs/2612.06276) · 📝 [Blog](https://goombalab.github.io/blog/2026/ark-part1/)
+
+[Install](#install) · [Generate text](#generate-text) · [Benchmark decode](#benchmark-generation) · [Train](#train-with-flame)
+
+![Router scores as Ark reads an 8K-token needle-in-a-haystack prompt. The needle score rises above the retention threshold.](assets/ark-router-niah.gif)
+
+## How Ark works
+
+Each layer’s router decides which token keys and values to retain for causal softmax attention and which to summarize in a recurrent state. Queries read both branches, and Ark combines their outputs using their normalization weights.
+
+![The Ark model stack and a detailed view of the Ark Block, showing the router, KV cache, recurrent state, and shared readout.](assets/ark-block.png)
+
+*The Ark Block.*
+
+The **packed attention** branch keeps selected keys and values so later queries can attend to them directly. The **recurrent** branch maintains a normalized mean and log mass per feature in a fixed-size state. Ark’s recurrence is adapted from [Flash Linear Attention’s GLA implementation](fla/ops/gla).
+
+## Install
+
+Ark’s log-state prefill requires an NVIDIA Hopper GPU (SM90). The documented H100 test environment uses PyTorch 2.11.0 with CUDA 12.6 and Triton 3.8.0. With PyTorch and Triton installed, run this from the repository root.
+
+```bash
+python -m pip install -e .
+```
+
+## Generate text
+
+Use a trained Ark checkpoint directory containing the model and tokenizer.
+
+```python
+import torch
+from transformers import AutoTokenizer
+
+from fla.models.ark import ArkForCausalLM
+
+checkpoint = "/path/to/ark-checkpoint"
+tokenizer = AutoTokenizer.from_pretrained(checkpoint)
+model = ArkForCausalLM.from_pretrained(
+    checkpoint, torch_dtype=torch.bfloat16
+).to("cuda").eval()
+inputs = tokenizer("The next step is", return_tensors="pt").to("cuda")
+
+with torch.inference_mode():
+    output = model.generate(**inputs, max_new_tokens=64, do_sample=False)
+
+new_tokens = output[0, inputs.input_ids.shape[1]:]
+print(tokenizer.decode(new_tokens, skip_special_tokens=True))
+```
+
+`generate()` allocates the static cache from the requested generation length. For direct model calls with caching enabled, pass `max_cache_len` or a preallocated `StaticArkCache`. Allow room for the prompt and generated tokens. Prefill once into an empty cache, then decode one token per call. Reset the cache before reusing it for another request. `output_attentions=True` requires an uncached call.
+
+Ark supports `relu`, `exp`, and `1+elu` feature maps. Set `recurrent_state_dtype` to `"bfloat16"` or `"float32"` (the default) to choose recurrent cache storage.
+
+## Benchmark generation
+
+Run the [Ark generation benchmark](benchmarks/ark_benchmark_generation.py) with a local model directory containing `config.json` and either `model.safetensors` or a Flame checkpoint under `checkpoint/step-*`.
+
+```bash
+python -m benchmarks.ark_benchmark_generation \
+  --models /path/to/ark-checkpoint \
+  --device cuda \
+  --dtype bfloat16 \
+  --prompt_len 256 \
+  --max_gen_len 512 \
+  --batch_sizes 1,8 \
+  --warmup_steps 4
+```
+
+This measures cached decode throughput in tokens per second after prefill, using synthetic prompts and CUDA graph replay. Sweep one of prompt length, generation length, or batch size per run. Use `--no_cuda_graph` for eager decode or `--recurrent-state-dtype` to compare BF16 and FP32 recurrent-state storage.
+
+## Model configurations
+
+| Configuration | Layers | Model width | Query / KV heads | Q/K LoRA rank |
+|---|---:|---:|---:|---:|
+| [Ark 400M](configs/ark_400M_lora0.json) | 24 | 1,024 | 16 / 4 | 0 |
+| [Ark 400M with LoRA](configs/ark_400M_lora64.json) | 24 | 1,024 | 16 / 4 | 64 |
+| [Ark 2B with LoRA](configs/ark_2B_lora64.json) | 28 | 2,560 | 20 / 4 | 64 |
+
+These are training configs. The generation example takes a trained checkpoint.
+
+## Train with Flame
+
+Install [Flame](https://github.com/fla-org/flame) in the same environment, or point `FLAME_DIR` to a local checkout. This example uses the [Ark 400M model config](configs/ark_400M_lora64.json) and a [Flame job config](configs/runtime/fla_keep_latest3.toml) that selects FineWeb-Edu, 2,048-token sequences, and Weights & Biases logging. Provide a tokenizer compatible with the model’s 32,000-token vocabulary.
+
+```bash
+NGPU=1 bash train.sh \
+  --job.config_file configs/runtime/fla_keep_latest3.toml \
+  --job.dump_folder exp/ark-400m \
+  --model.config configs/ark_400M_lora64.json \
+  --model.tokenizer_path /path/to/tokenizer \
+  --training.batch_size 2
+```
+
+Set `NGPU` to the number of training GPUs and adjust the per-device batch size for available memory. The launcher saves the model config, job TOML, and command-line arguments in the run directory. After successful training, it exports a Hugging Face checkpoint for generation or benchmarking. The [configs directory](configs/) also includes Ark 2B and other 400M variants.
+
+## Validation
+
+Run the Ark configuration and cached-generation checks on a CUDA machine.
+
+```bash
+python -m pytest -q --precision fixed-budget \
+  tests/models/test_ark_configuration.py \
+  tests/models/test_ark_cached_decode.py
+```
+
+Use `--precision baseline-budget` to run the same checks with baseline-derived error limits. Set `DEBUG_MODE=1` before execution or CUDA graph capture to enable additional numerical checks.
+
+## Code map
+
+| Start here | For |
+|---|---|
+| [`fla/models/ark/`](fla/models/ark) | Language model, configuration, and cache |
+| [`fla/layers/ark.py`](fla/layers/ark.py) | Ark layer and its projections |
+| [`fla/ops/ark/`](fla/ops/ark) | Routing, packed attention, and log-state kernels |
+| [`benchmarks/`](benchmarks) | Generation and throughput benchmarks |
+| [`tests/`](tests) | Numerical and integration checks |
+
+## License and attribution
+
+Ark includes code from [Flash Linear Attention](https://github.com/fla-org/flash-linear-attention). See [LICENSE](LICENSE) and [FLA citation metadata](CITATION.cff).
