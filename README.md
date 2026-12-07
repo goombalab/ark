@@ -2,7 +2,7 @@
 
 **A language model with learned routing between softmax attention and recurrent memory.**
 
-📄 [Paper](https://arxiv.org/abs/2612.06276) · 📝 [Blog](https://goombalab.github.io/blog/2026/ark-part1/)
+📄 [Paper](https://arxiv.org/abs/2612.06276) · 📝 [Blog](https://goombalab.github.io/blog/2026/ark-part1/) · 🤗 [2B weights](http://huggingface.co/goombalab/ark-2b-1elu-8k)
 
 [Install](#install) · [Generate text](#generate-text) · [Benchmark decode](#benchmark-generation) · [Train](#train-with-flame)
 
