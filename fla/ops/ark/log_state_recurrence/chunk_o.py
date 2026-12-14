@@ -718,10 +718,35 @@ def chunk_log_state_fwd_o(
     attention_mean=None, attention_log_mass=None, output_dtype=torch.float32,
     return_linear=True, return_mean=True, *, chunk_size, linear_output_dtype=torch.float32,
     gates, key_weights, key_shift, key_tile_valid, first_route, readout_decay_range, key_decay=None, blended_out=None,
+    kbias_log_mass_shift=None, linear_branch_uses_rope=False,
 ):
     """Write the requested linear statistics and blended output."""
+    if not isinstance(linear_branch_uses_rope, bool):
+        raise TypeError("linear_branch_uses_rope must be bool")
+    if linear_branch_uses_rope:
+        raise ValueError(
+            "SO(2) RoPE cannot be folded into a scalar k_bias log-mass shift on Ark's "
+            "positive-kernel linear branch (signed inner products break positive mass)."
+        )
     if not return_linear and attention_mean is None:
         raise ValueError("omitting linear outputs requires a blended output")
+    if kbias_log_mass_shift is not None:
+        if attention_log_mass is None:
+            raise ValueError("kbias_log_mass_shift requires attention_log_mass")
+        if kbias_log_mass_shift.shape != attention_log_mass.shape:
+            raise ValueError(
+                f"kbias_log_mass_shift must match attention_log_mass shape {tuple(attention_log_mass.shape)}, "
+                f"got {tuple(kbias_log_mass_shift.shape)}"
+            )
+        if kbias_log_mass_shift.device != attention_log_mass.device:
+            raise ValueError("kbias_log_mass_shift must be on the same device as attention_log_mass")
+        if not bool(torch.isfinite(kbias_log_mass_shift).all().item()):
+            raise ValueError("kbias_log_mass_shift must be finite")
+        has_att = torch.isfinite(attention_log_mass)
+        shifted = (attention_log_mass.double() + kbias_log_mass_shift.double()).to(
+            dtype=attention_log_mass.dtype
+        )
+        attention_log_mass = torch.where(has_att, shifted, attention_log_mass).contiguous()
     batch, tokens, query_heads, features = q.shape
     state_heads = k.shape[2]
     values = value.shape[-1]

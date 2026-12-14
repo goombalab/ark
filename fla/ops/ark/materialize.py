@@ -1,4 +1,5 @@
 """Optional dense attention materialization for Ark; separate from execution kernels."""
+import math
 from typing import Optional
 
 import torch
@@ -178,25 +179,119 @@ class _AttentionWeightBlend(torch.autograd.Function):
         )
 
 
+class RoPELinearBranchObstructionError(ValueError):
+    """Raised when SO(2) RoPE or negative linear-branch inner products enter hybrid blending.
+
+    The scalar exponential-branch log-mass shift (+scale * q^T b_k) preserves hybrid
+    softmax/linear mass ratios strictly on the exponential branch. Applying SO(2) RoPE
+    to linear-branch features can produce negative inner products, violating positive
+    linear-branch mass and hybrid blending convexity.
+    """
+
+
+def _guard_linear_branch_rope(
+    *,
+    linear_branch_uses_rope: bool = False,
+    linear_dot_products: Optional[torch.Tensor] = None,
+) -> None:
+    if not isinstance(linear_branch_uses_rope, bool):
+        raise TypeError("linear_branch_uses_rope must be bool")
+    if linear_branch_uses_rope:
+        raise RoPELinearBranchObstructionError(
+            "SO(2) RoPE cannot be folded into a scalar k_bias log-mass shift on Ark's "
+            "positive-kernel linear branch (signed inner products break positive mass)."
+        )
+    if linear_dot_products is not None:
+        if not bool(torch.isfinite(linear_dot_products).all().item()):
+            raise RoPELinearBranchObstructionError("linear_dot_products must be finite")
+        if float(linear_dot_products.detach().to(torch.float64).min().item()) < 0.0:
+            raise RoPELinearBranchObstructionError(
+                "Negative linear-branch inner product violates positive-kernel mass contract."
+            )
+
+
+def compute_kbias_log_mass_gauge_shift(
+    query: torch.Tensor,
+    k_bias: torch.Tensor,
+    *,
+    scale: float,
+) -> torch.Tensor:
+    """Compute the exponential-branch log-mass shift scale * (q . b_k) for centered keys.
+
+    Supports query [B, T, Hq, Dk] and k_bias [Dk], [Hkv, Dk], or [B, 1, Hkv, Dk]
+    (broadcasting over batch/time/GQA groups). Computed in FP64 working precision
+    and returned as FP32 [B, T, Hq] so centered keys k_tilde = k - b_k preserve
+    exact hybrid exponential/linear branch mass ratios.
+    """
+    if not math.isfinite(float(scale)):
+        raise ValueError(f"scale must be finite, got {scale!r}")
+    if query.ndim != 4:
+        raise ValueError(f"query must have shape [B,T,Hq,Dk], got {tuple(query.shape)}")
+    B, T, Hq, Dk = query.shape
+    if k_bias.ndim == 1:
+        if k_bias.shape != (Dk,):
+            raise ValueError(f"1D k_bias must have shape ({Dk},), got {tuple(k_bias.shape)}")
+        kb = k_bias.view(1, 1, 1, Dk)
+    elif k_bias.ndim == 2:
+        Hkv, dk_b = k_bias.shape
+        if dk_b != Dk or Hq % Hkv != 0:
+            raise ValueError(f"2D k_bias shape {tuple(k_bias.shape)} incompatible with Hq={Hq}, Dk={Dk}")
+        kb = k_bias.repeat_interleave(Hq // Hkv, dim=0).view(1, 1, Hq, Dk)
+    elif k_bias.ndim == 4:
+        if k_bias.shape[0] not in (1, B) or k_bias.shape[1] not in (1, T) or k_bias.shape[3] != Dk:
+            raise ValueError(f"4D k_bias shape {tuple(k_bias.shape)} incompatible with query {tuple(query.shape)}")
+        Hkv = k_bias.shape[2]
+        if Hq % Hkv != 0:
+            raise ValueError(f"Hq={Hq} must be divisible by k_bias heads {Hkv}")
+        kb = k_bias.repeat_interleave(Hq // Hkv, dim=2)
+    else:
+        raise ValueError(f"k_bias must be 1D, 2D, or 4D, got ndim={k_bias.ndim}")
+    dot = (query.double() * kb.double()).sum(dim=-1)
+    return (dot * float(scale)).to(dtype=torch.float32)
+
+
 def _blend_attention_weights(
     num_lin,
     o_fox,
     denom_lin,
     log_norm_fox,
+    *,
+    kbias_log_mass_shift: Optional[torch.Tensor] = None,
+    linear_branch_uses_rope: bool = False,
+    linear_dot_products: Optional[torch.Tensor] = None,
 ):
+    _guard_linear_branch_rope(
+        linear_branch_uses_rope=linear_branch_uses_rope,
+        linear_dot_products=linear_dot_products,
+    )
     _validate_blend_shapes(num_lin, o_fox, denom_lin, log_norm_fox)
+    effective_log_norm_fox = log_norm_fox
+    if kbias_log_mass_shift is not None:
+        if kbias_log_mass_shift.shape != log_norm_fox.shape:
+            raise ValueError(
+                f"kbias_log_mass_shift must have shape {tuple(log_norm_fox.shape)}, "
+                f"got {tuple(kbias_log_mass_shift.shape)}"
+            )
+        if kbias_log_mass_shift.device != log_norm_fox.device:
+            raise ValueError("kbias_log_mass_shift must be on the same device as log_norm_fox")
+        if not bool(torch.isfinite(kbias_log_mass_shift).all().item()):
+            raise ValueError("kbias_log_mass_shift must be finite")
+        # Preserve -inf for empty exponential rows while shifting active rows by +s * (q . b_k).
+        has_att = torch.isfinite(log_norm_fox)
+        shifted = (log_norm_fox.double() + kbias_log_mass_shift.double()).to(dtype=log_norm_fox.dtype)
+        effective_log_norm_fox = torch.where(has_att, shifted, log_norm_fox)
     _require_supported_blend_dtypes(
         num_lin=num_lin,
         o_fox=o_fox,
         denom_lin=denom_lin,
-        log_norm_fox=log_norm_fox,
+        log_norm_fox=effective_log_norm_fox,
     )
-    _validate_blend_inputs(denom_lin, log_norm_fox)
+    _validate_blend_inputs(denom_lin, effective_log_norm_fox)
     return _AttentionWeightBlend.apply(
         num_lin,
         o_fox,
         denom_lin,
-        log_norm_fox,
+        effective_log_norm_fox,
     )
 
 
