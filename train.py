@@ -201,8 +201,8 @@ def main(job_config: JobConfig):
         context_len=job_config.training.context_len,
         varlen=job_config.training.varlen,
         num_workers=job_config.training.num_workers,
-        pin_memory=job_config.training.pin_memory,
-        persistent_workers=job_config.training.persistent_workers,
+        pin_memory=getattr(job_config.training, "pin_memory", False),
+        persistent_workers=getattr(job_config.training, "persistent_workers", False),
         snapshot_every_n_steps=job_config.checkpoint.interval,
     )
 

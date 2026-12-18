@@ -32,10 +32,19 @@ def precision_policy(request: pytest.FixtureRequest):
     # do not hardcode a policy or loop over policies inside a test.
     # Exact structural checks and tests of the policies themselves are separate.
 
-    with pytest.MonkeyPatch.context() as flags:
-        flags.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
-        flags.setattr(torch.backends.cuda.matmul, "allow_bf16_reduced_precision_reduction", False)
+    # cuBLAS flags are dynamic attributes that pytest may try to delete on teardown.
+    matmul = torch.backends.cuda.matmul
+    tf32 = matmul.allow_tf32
+    bf16 = matmul.allow_bf16_reduced_precision_reduction
+    if hasattr(matmul, "allow_bf16_reduced_precision_reduction_split_k"):
+        bf16 = (bf16, matmul.allow_bf16_reduced_precision_reduction_split_k)
+    try:
+        matmul.allow_tf32 = False
+        matmul.allow_bf16_reduced_precision_reduction = False
         yield get_precision_policy(request.config.getoption("--precision"))
+    finally:
+        matmul.allow_bf16_reduced_precision_reduction = bf16
+        matmul.allow_tf32 = tf32
 
 
 @pytest.fixture(params=['bfloat16', 'float32'])
