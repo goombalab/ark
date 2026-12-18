@@ -95,19 +95,26 @@ python -m pip install --no-build-isolation \
   git+https://github.com/pytorch/torchtitan.git@0b44d4c "$FLAME_DIR"
 ```
 
-This example uses the [Ark 400M model config](configs/ark_400M_lora64.json) and a [Flame job config](configs/runtime/fla_keep_latest3.toml) that selects FineWeb-Edu, 2,048-token sequences, and Weights & Biases logging. Provide a tokenizer compatible with the model’s 32,000-token vocabulary.
+This example trains [Ark 400M](configs/ark_400M_lora64.json) on the FineWeb-Edu training split using Flame’s default sequence length of 2,048 tokens. The tokenizer matches the model’s 32,000-token vocabulary.
 
 ```bash
 NGPU=1 bash train.sh \
-  --job.config_file configs/runtime/fla_keep_latest3.toml \
   --job.dump_folder exp/ark-400m \
   --model.config configs/ark_400M_lora64.json \
-  --model.tokenizer_path /path/to/tokenizer \
+  --model.tokenizer_path fla-hub/transformer-1.3B-100B \
   --training.streaming \
-  --training.batch_size 2
+  --training.dataset_split train \
+  --training.num_workers 1 \
+  --training.batch_size 2 \
+  --training.steps 20480 \
+  --checkpoint.enable_checkpoint \
+  --checkpoint.interval 2048 \
+  --checkpoint.keep_latest_k 3
 ```
 
-Set `NGPU` to the number of training GPUs and adjust the per-device batch size for available memory. The example uses one data worker per rank to limit host memory use. Increase `--training.num_workers` if data loading limits throughput and RAM permits. The launcher saves the model config, job TOML, and command-line arguments in the run directory. After successful training, it exports a Hugging Face checkpoint for generation or benchmarking. The [configs directory](configs/) also includes Ark 2B and other 400M variants.
+Set `NGPU` to the number of training GPUs and adjust the per-device batch size for available memory. The example uses one data worker per rank to limit host memory use. Increase `--training.num_workers` if data loading limits throughput and RAM permits.
+
+The launcher saves the model config and command-line arguments in the run directory. Flame saves a checkpoint every 2,048 steps and keeps the latest three. After training, the launcher exports a Hugging Face checkpoint for generation or benchmarking. The [configs directory](configs/) also includes Ark 2B and other 400M variants.
 
 ## Validation
 
