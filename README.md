@@ -101,7 +101,6 @@ This example trains [Ark 400M](configs/ark_400M_lora64.json) on the FineWeb-Edu 
 NGPU=1 bash train.sh \
   --job.dump_folder exp/ark-400m \
   --model.config configs/ark_400M_lora64.json \
-  --model.tokenizer_path fla-hub/transformer-1.3B-100B \
   --training.streaming \
   --training.dataset_split train \
   --training.num_workers 1 \

@@ -8,10 +8,8 @@ CUDA graphs. Ark uses BF16 stored weights/KV and config-selected BF16/FP32 recur
 
 import argparse
 import gc
-import importlib
 import inspect
 import io
-import json
 import os
 import sys
 import tempfile
@@ -22,7 +20,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
-from transformers import AutoModelForCausalLM
+from transformers import AutoConfig, AutoModelForCausalLM
 
 
 FLA_ROOT = Path(__file__).resolve().parents[1]
@@ -39,36 +37,6 @@ try:
     from torch.distributed.checkpoint.format_utils import dcp_to_torch_save
 except Exception:
     dcp_to_torch_save = None
-
-
-MODEL_CLASS_MAP = {
-    "forgetting_transformer": (
-        "fla.models.forgetting_transformer.modeling_forgetting_transformer",
-        "ForgettingTransformerForCausalLM",
-        "ForgettingTransformerConfig",
-    ),
-    "gla": (
-        "fla.models.gla.modeling_gla",
-        "GLAForCausalLM",
-        "GLAConfig",
-    ),
-    "ark": (
-        "fla.models.ark.modeling_ark",
-        "ArkForCausalLM",
-        "ArkConfig",
-    ),
-    "gated_deltanet": (
-        "fla.models.gated_deltanet.modeling_gated_deltanet",
-        "GatedDeltaNetForCausalLM",
-        "GatedDeltaNetConfig",
-    ),
-}
-
-EXPECTED_TYPE_BY_LABEL = {
-    "FoX": "forgetting_transformer",
-    "GLA": "gla",
-    "Ark": "ark",
-}
 
 
 def cache_elements_gla(config, batch_size: int) -> int:
@@ -320,16 +288,6 @@ def get_dtype(name: str) -> torch.dtype:
     return mapping[name]
 
 
-def get_model_and_config_classes(model_type: str):
-    if model_type not in MODEL_CLASS_MAP:
-        raise ValueError(f"Unsupported model_type '{model_type}'. Supported: {list(MODEL_CLASS_MAP.keys())}")
-    module_name, model_class_name, config_class_name = MODEL_CLASS_MAP[model_type]
-    module = importlib.import_module(module_name)
-    model_class = getattr(module, model_class_name)
-    config_class = getattr(module, config_class_name)
-    return model_class, config_class
-
-
 def resolve_model_dir(spec: str, cache_root: str) -> Optional[Path]:
     direct = Path(spec).expanduser()
     if direct.exists():
@@ -401,44 +359,33 @@ def load_state_dict_from_dcp(step_dir: Path, tmp_base_dir: Optional[Path] = None
             pass
 
 
-def load_pretrained(model_class, source, dtype: torch.dtype, **kwargs):
-    model, info = model_class.from_pretrained(
-        source, torch_dtype=dtype, output_loading_info=True, **kwargs
-    )
-    missing = info["missing_keys"]
-    if missing:
-        raise ValueError(f"{source} is missing {len(missing)} model keys (first 5): {missing[:5]}")
-    return model
-
-
 def load_model_auto(
     spec: str, cache_root: str, device: str, dtype: torch.dtype
 ) -> Tuple[str, Any, str, str]:
     model_dir = resolve_model_dir(spec, cache_root)
-    if model_dir is None:
-        model = load_pretrained(AutoModelForCausalLM, spec, dtype, trust_remote_code=True)
-        model = model.to(device).eval()
-        model.requires_grad_(False)
-        return spec, model, getattr(model.config, "model_type", "unknown"), f"hf_or_local_pretrained:{spec}"
+    source = f"hf:{spec}"
+    if model_dir is not None:
+        if not (model_dir / "config.json").is_file():
+            raise FileNotFoundError(f"Missing config.json in {model_dir}")
+        weights = model_dir / "model.safetensors"
+        index = model_dir / "model.safetensors.index.json"
+        if not weights.is_file() and not index.is_file():
+            return load_dcp_model(spec, model_dir, cache_root, device, dtype)
+        source = f"safetensors:{weights if weights.is_file() else index}"
 
-    config_path = model_dir / "config.json"
-    if not config_path.exists():
-        raise FileNotFoundError(f"Missing config.json in {model_dir}")
+    model, info = AutoModelForCausalLM.from_pretrained(
+        model_dir or spec, torch_dtype=dtype, output_loading_info=True,
+        use_safetensors=True if model_dir is not None else None,
+    )
+    missing = info["missing_keys"]
+    if missing:
+        raise ValueError(f"{source} is missing {len(missing)} model keys (first 5): {missing[:5]}")
+    model = model.to(device).eval()
+    model.requires_grad_(False)
+    return spec, model, model.config.model_type, source
 
-    config_dict = json.loads(config_path.read_text())
-    model_type = config_dict.get("model_type")
-    if model_type is None:
-        raise ValueError(f"config.json in {model_dir} has no model_type")
 
-    model_class, config_class = get_model_and_config_classes(model_type)
-    weights = model_dir / "model.safetensors"
-    index = model_dir / "model.safetensors.index.json"
-    if weights.is_file() or index.is_file():
-        model = load_pretrained(model_class, model_dir, dtype, use_safetensors=True)
-        model = model.to(device).eval()
-        model.requires_grad_(False)
-        return spec, model, model_type, f"safetensors:{weights if weights.is_file() else index}"
-
+def load_dcp_model(spec: str, model_dir: Path, cache_root: str, device: str, dtype: torch.dtype):
     checkpoint_root = model_dir / "checkpoint"
     step_dirs = []
     if checkpoint_root.exists():
@@ -458,7 +405,8 @@ def load_model_auto(
     state_dict = load_state_dict_from_dcp(chosen_dir, tmp_base_dir=Path(cache_root).expanduser() / ".throughput_tmp")
     source = f"dcp:{chosen_dir} (step={chosen_step})"
 
-    model = model_class(config_class(**config_dict))
+    config = AutoConfig.from_pretrained(model_dir)
+    model = AutoModelForCausalLM.from_config(config)
     missing, unexpected = model.load_state_dict(state_dict, strict=False)
     if missing:
         raise ValueError(f"{chosen_dir} is missing {len(missing)} model keys (first 5): {missing[:5]}")
@@ -467,7 +415,7 @@ def load_model_auto(
 
     model = model.to(device=device, dtype=dtype).eval()
     model.requires_grad_(False)
-    return spec, model, model_type, source
+    return spec, model, config.model_type, source
 
 
 def has_logits_to_keep(model) -> bool:
