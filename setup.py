@@ -56,6 +56,7 @@ setup(
         'pytest'
     ],
     extras_require={
+        'train': ['datasets<4.6', 'tyro'],
         'conv1d': ['causal-conv1d>=1.4.0'],
         'benchmark': ['matplotlib'],
     }

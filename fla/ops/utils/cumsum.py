@@ -164,19 +164,18 @@ def chunk_global_cumsum_scalar_kernel(
     NT = tl.cdiv(T, BT)
     for i_c in range(NT):
         i_t = NT - 1 - i_c if REVERSE else i_c
+        # Regular indexing preserves 64-bit offsets on Triton 3.6.
+        rows = i_t * BT + tl.arange(0, BT)
         if HEAD_FIRST:
-            p_s = tl.make_block_ptr(s + bos*H + i_h*T, (T,), (1,), (i_t * BT,), (BT,), (0,))
-            p_o = tl.make_block_ptr(o + bos*H + i_h*T, (T,), (1,), (i_t * BT,), (BT,), (0,))
+            offset = bos * H + i_h * T + rows
         else:
-            p_s = tl.make_block_ptr(s + bos*H + i_h, (T,), (H,), (i_t * BT,), (BT,), (0,))
-            p_o = tl.make_block_ptr(o + bos*H + i_h, (T,), (H,), (i_t * BT,), (BT,), (0,))
-        b_s = tl.load(p_s, boundary_check=(0,)).to(tl.float32)
+            offset = (bos + rows) * H + i_h
+        b_s = tl.load(s + offset, rows < T, 0.).to(tl.float32)
         if DECAY_NORMALIZER is not None:
             tl.static_assert(not HEAD_FIRST and not REVERSE and not IS_VARLEN)
             b_s = tl.div_rn(logsigmoid_triton(b_s), DECAY_NORMALIZER)
-            p_decay = tl.make_block_ptr(DECAY + bos * H + i_h, (T,), (H,), (i_t * BT,), (BT,), (0,))
-            tl.store(p_decay, b_s, boundary_check=(0,))
-            b_s = tl.where(i_t * BT + tl.arange(0, BT) < T, b_s, 0.)
+            tl.store(DECAY + offset, b_s, rows < T)
+            b_s = tl.where(rows < T, b_s, 0.)
         b_o = tl.cumsum(b_s, axis=0)
         b_ss = tl.sum(b_s, 0)
         if REVERSE:
@@ -188,14 +187,12 @@ def chunk_global_cumsum_scalar_kernel(
             b_o *= scale
         if DECAY_GRAD_X is not None:
             tl.static_assert(REVERSE and not HEAD_FIRST and not IS_VARLEN and not HAS_SCALE)
-            rows = i_t * BT + tl.arange(0, BT)
-            offset = (bos + rows) * H + i_h
             x = tl.load(DECAY_GRAD_X + offset, rows < T, 0.0).to(tl.float32)
             if DECAY_GRAD_DIRECT is not None:
                 direct = tl.load(DECAY_GRAD_DIRECT + offset, rows < T, 0.0).to(tl.float32)
                 b_o = direct + b_o
             b_o = scaled_logsigmoid_grad_tile(x, b_o, DECAY_GRAD_NORMALIZER)
-        tl.store(p_o, b_o.to(p_o.dtype.element_ty), boundary_check=(0,))
+        tl.store(o + offset, b_o.to(o.dtype.element_ty), rows < T)
 
 
 @triton.heuristics({
@@ -243,21 +240,22 @@ def chunk_global_cumsum_vector_kernel(
         m_s = tl.where(o_i[:, None] >= o_i[None, :], 1., 0.)
 
     b_z = tl.zeros([BS], dtype=tl.float32)
+    cols = i_s * BS + tl.arange(0, BS)
     NT = tl.cdiv(T, BT)
     for i_c in range(NT):
         i_t = NT - 1 - i_c if REVERSE else i_c
+        rows = i_t * BT + o_i
         if HEAD_FIRST:
-            p_s = tl.make_block_ptr(s + (bos * H + i_h*T)*S, (T, S), (S, 1), (i_t * BT, i_s * BS), (BT, BS), (1, 0))
-            p_o = tl.make_block_ptr(o + (bos * H + i_h*T)*S, (T, S), (S, 1), (i_t * BT, i_s * BS), (BT, BS), (1, 0))
+            offset = bos * H + i_h * T + rows
         else:
-            p_s = tl.make_block_ptr(s + (bos * H + i_h) * S, (T, S), (H*S, 1), (i_t * BT, i_s * BS), (BT, BS), (1, 0))
-            p_o = tl.make_block_ptr(o + (bos * H + i_h) * S, (T, S), (H*S, 1), (i_t * BT, i_s * BS), (BT, BS), (1, 0))
-        # [BT, BS]
-        b_s = tl.load(p_s, boundary_check=(0, 1)).to(tl.float32)
+            offset = (bos + rows) * H + i_h
+        indices = offset[:, None] * S + cols[None, :]
+        valid = (rows[:, None] < T) & (cols[None, :] < S)
+        b_s = tl.load(s + indices, valid, 0.).to(tl.float32)
         b_c = b_z[None, :] + tl.dot(m_s, b_s, allow_tf32=False)
         if HAS_SCALE:
             b_c *= scale
-        tl.store(p_o, b_c.to(p_o.dtype.element_ty), boundary_check=(0, 1))
+        tl.store(o + indices, b_c.to(o.dtype.element_ty), valid)
         b_z += tl.sum(b_s, 0)
 
 

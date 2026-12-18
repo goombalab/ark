@@ -26,8 +26,14 @@ from triton.experimental.gluon import language as gl
 
 try:
     from triton.experimental.gluon.language.nvidia.ampere import async_copy, mma_v2
+    try:
+        from triton.experimental.gluon.language import barrier
+        from triton.experimental.gluon.language.nvidia.ampere.async_copy import async_load
+    except ImportError:  # Triton 3.6
+        from triton.experimental.gluon.language import thread_barrier as barrier
+        from triton.experimental.gluon.language.nvidia.ampere.async_copy import async_copy_global_to_shared as async_load
 except ImportError:
-    async_copy = mma_v2 = None
+    async_copy = async_load = barrier = mma_v2 = None
 
 try:
     from triton.experimental.gluon.language.nvidia.hopper import mbarrier, tma, warpgroup_mma
@@ -1029,7 +1035,7 @@ def _linear_overlap_staged_kernel(
     w_ptr = W + w_row[:, None] * K + feature[None, :]
     weights = gl.allocate_shared_memory(gl.bfloat16, (2, 16, BK), shared_layout)
     activations = gl.allocate_shared_memory(gl.bfloat16, (2, ROWS, BK), shared_layout)
-    async_copy.async_load(weights.index(0), w_ptr, mask=w_mask, cache_modifier=".cg")
+    async_load(weights.index(0), w_ptr, mask=w_mask, cache_modifier=".cg")
     async_copy.commit_group()
     ready = gl.inline_asm_elementwise(
         "griddepcontrol.wait; mov.u32 $0, $1;", constraints="=r,r",
@@ -1037,10 +1043,10 @@ def _linear_overlap_staged_kernel(
         dtype=gl.int32, is_pure=False, pack=1,
     )
     ready = gl.multiple_of(ready, BK)
-    async_copy.async_load(activations.index(0), x_ptr + ready, mask=x_mask, cache_modifier=".cg")
+    async_load(activations.index(0), x_ptr + ready, mask=x_mask, cache_modifier=".cg")
     async_copy.commit_group()
-    async_copy.async_load(weights.index(1), w_ptr + BK + ready, mask=w_mask, cache_modifier=".cg")
-    async_copy.async_load(activations.index(1), x_ptr + BK + ready, mask=x_mask, cache_modifier=".cg")
+    async_load(weights.index(1), w_ptr + BK + ready, mask=w_mask, cache_modifier=".cg")
+    async_load(activations.index(1), x_ptr + BK + ready, mask=x_mask, cache_modifier=".cg")
     async_copy.commit_group()
 
     matrix: gl.constexpr = gl.NVMMADistributedLayout([2, 0], [1, WARPS], [16, 8])
@@ -1049,20 +1055,20 @@ def _linear_overlap_staged_kernel(
     result = gl.full((16, ROWS), 0., gl.float32, matrix)
     for panel in range(K // BK - 1):
         async_copy.wait_group(1)
-        gl.barrier()
+        barrier()
         slot = panel % 2
         w = weights.index(slot).load(operand_a)
         x = activations.index(slot).permute((1, 0)).load(operand_b)
         result = mma_v2(w, x, result)
         if panel + 2 < K // BK:
-            gl.barrier()
+            barrier()
             offset = (panel + 2) * BK + ready
-            async_copy.async_load(weights.index(slot), w_ptr + offset, mask=w_mask, cache_modifier=".cg")
-            async_copy.async_load(activations.index(slot), x_ptr + offset, mask=x_mask, cache_modifier=".cg")
+            async_load(weights.index(slot), w_ptr + offset, mask=w_mask, cache_modifier=".cg")
+            async_load(activations.index(slot), x_ptr + offset, mask=x_mask, cache_modifier=".cg")
             async_copy.commit_group()
 
     async_copy.wait_group(0)
-    gl.barrier()
+    barrier()
     final_slot: gl.constexpr = (K // BK - 1) % 2
     w = weights.index(final_slot).load(operand_a)
     x = activations.index(final_slot).permute((1, 0)).load(operand_b)

@@ -20,9 +20,10 @@ The **packed attention** branch keeps selected keys and values so later queries 
 
 ## Install
 
-Ark’s log-state prefill requires an NVIDIA Hopper GPU (SM90). The documented H100 test environment uses PyTorch 2.11.0 with CUDA 12.6 and Triton 3.8.0. With PyTorch and Triton installed, run this from the repository root.
+Ark’s log-state prefill requires an NVIDIA Hopper GPU (SM90). For an H100 with CUDA 12.6, run these commands from the repository root in a fresh Python environment. PyTorch installs its matching Triton version.
 
 ```bash
+python -m pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu126
 python -m pip install -e .
 ```
 
@@ -56,11 +57,11 @@ Ark supports `relu`, `exp`, and `1+elu` feature maps. Set `recurrent_state_dtype
 
 ## Benchmark generation
 
-Run the [Ark generation benchmark](benchmarks/ark_benchmark_generation.py) with a local model directory containing `config.json` and either `model.safetensors` or a Flame checkpoint under `checkpoint/step-*`.
+Run the [Ark generation benchmark](benchmarks/ark_benchmark_generation.py) with the published 2B model or a local directory containing `config.json` and single-file or sharded Safetensors weights. Local Flame checkpoints under `checkpoint/step-*` are also supported.
 
 ```bash
 python -m benchmarks.ark_benchmark_generation \
-  --models /path/to/ark-checkpoint \
+  --models goombalab/ark-2b-1elu-8k \
   --device cuda \
   --dtype bfloat16 \
   --prompt_len 256 \
@@ -83,7 +84,18 @@ These are training configs. The generation example takes a trained checkpoint.
 
 ## Train with Flame
 
-Install [Flame](https://github.com/fla-org/flame) in the same environment, or point `FLAME_DIR` to a local checkout. This example uses the [Ark 400M model config](configs/ark_400M_lora64.json) and a [Flame job config](configs/runtime/fla_keep_latest3.toml) that selects FineWeb-Edu, 2,048-token sequences, and Weights & Biases logging. Provide a tokenizer compatible with the model’s 32,000-token vocabulary.
+Install the training dependencies in the same environment. The `train` extra supplies `tyro` for TorchTitan and a version of `datasets` that includes Flame’s `ShufflingConfig`. Keep `FLAME_DIR` set when launching training so the launcher and checkpoint converter can import `custom_models` from the [Flame checkout](https://github.com/fla-org/flame).
+
+```bash
+python -m pip install -e '.[train]' setuptools wheel
+export FLAME_DIR="$PWD/../flame"
+git clone https://github.com/fla-org/flame.git "$FLAME_DIR"
+git -C "$FLAME_DIR" checkout 24dea9133e2166da89a563afbdcefb7c55615646
+python -m pip install --no-build-isolation \
+  git+https://github.com/pytorch/torchtitan.git@0b44d4c "$FLAME_DIR"
+```
+
+This example uses the [Ark 400M model config](configs/ark_400M_lora64.json) and a [Flame job config](configs/runtime/fla_keep_latest3.toml) that selects FineWeb-Edu, 2,048-token sequences, and Weights & Biases logging. Provide a tokenizer compatible with the model’s 32,000-token vocabulary.
 
 ```bash
 NGPU=1 bash train.sh \
@@ -91,10 +103,11 @@ NGPU=1 bash train.sh \
   --job.dump_folder exp/ark-400m \
   --model.config configs/ark_400M_lora64.json \
   --model.tokenizer_path /path/to/tokenizer \
+  --training.streaming \
   --training.batch_size 2
 ```
 
-Set `NGPU` to the number of training GPUs and adjust the per-device batch size for available memory. The launcher saves the model config, job TOML, and command-line arguments in the run directory. After successful training, it exports a Hugging Face checkpoint for generation or benchmarking. The [configs directory](configs/) also includes Ark 2B and other 400M variants.
+Set `NGPU` to the number of training GPUs and adjust the per-device batch size for available memory. The example uses one data worker per rank to limit host memory use. Increase `--training.num_workers` if data loading limits throughput and RAM permits. The launcher saves the model config, job TOML, and command-line arguments in the run directory. After successful training, it exports a Hugging Face checkpoint for generation or benchmarking. The [configs directory](configs/) also includes Ark 2B and other 400M variants.
 
 ## Validation
 

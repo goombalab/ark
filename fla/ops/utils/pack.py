@@ -14,6 +14,8 @@ from fla.utils import input_guard
 
 
 @triton.heuristics({
+    "HAS_BIASES": lambda args: args.get("biases") is not None,
+    "HAS_STRIDES": lambda args: args["STRIDES"] is not None,
     "BIAS_HAS_DATA": lambda args: args.get("bias_output") is None
     or (args["N"] if args["packing_axis"] == 0 else args["M"]) > 0,
 })
@@ -24,6 +26,8 @@ def pack_tensors_kernel(
     BLOCK: tl.constexpr, packing_axis: tl.constexpr, biases=None, bias_output=None,
     BIAS_HAS_DATA: tl.constexpr = True,
     ENCODED_BATCH_STRIDE: tl.constexpr = False,
+    HAS_BIASES: tl.constexpr = False,
+    HAS_STRIDES: tl.constexpr = False,
 ):
     """Pack padded matrices vertically or batched feature columns horizontally.
 
@@ -54,12 +58,12 @@ def pack_tensors_kernel(
             inner = N if packing_axis == 0 else PADS[i]
             row, col = pos // inner, pos % inner
             if packing_axis == 0:
-                address = pos if STRIDES is None else row * STRIDES[i][1] + col * STRIDES[i][2]
+                address = row * STRIDES[i][1] + col * STRIDES[i][2] if HAS_STRIDES else pos
                 valid = pos < WIDTHS[i] * N
                 destination = offset * N + pos
                 output_mask = pos < size
             else:
-                if STRIDES is None:
+                if not HAS_STRIDES:
                     address = row * WIDTHS[i] + col
                 elif STRIDES[i][0] is None:
                     address = row * STRIDES[i][1] + col * STRIDES[i][2]
@@ -77,7 +81,7 @@ def pack_tensors_kernel(
             if bias_output is not None:
                 feature = row if packing_axis == 0 else col
                 owner = col == 0 if packing_axis == 0 else row == 0
-                if biases is None or biases[i] is None:
+                if not HAS_BIASES or biases[i] is None:
                     bias = tl.full((BLOCK,), 0, tl.float32)
                 else:
                     bias = tl.load(biases[i] + feature, (feature < WIDTHS[i]) & owner, other=0)
