@@ -36,8 +36,8 @@ def chunk_log_state_bwd_kernel_dv(
     """Contract a chunk of summary value cotangents in IEEE FP32."""
 
     i_program = tl.program_id(0)
-    value_tiles: tl.constexpr = (V + BV - 1) // BV
-    query_tiles: tl.constexpr = (BT + BQ - 1) // BQ
+    value_tiles: tl.constexpr = tl.cdiv(V, BV)
+    query_tiles: tl.constexpr = tl.cdiv(BT, BQ)
     i_v = i_program % value_tiles
     i_q = (i_program // value_tiles) % query_tiles
     i_bch = i_program // (value_tiles * query_tiles)

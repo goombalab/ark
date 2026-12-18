@@ -20,10 +20,10 @@ The **packed attention** branch keeps selected keys and values so later queries 
 
 ## Install
 
-Ark’s log-state prefill requires an NVIDIA Hopper GPU (SM90). For an H100 with CUDA 12.6, run these commands from the repository root in a fresh Python environment. PyTorch installs its matching Triton version.
+Ark’s log-state prefill requires an NVIDIA Hopper GPU (SM90). For an H100 with CUDA 12.6, run these commands from the repository root in a fresh Python environment. PyTorch 2.14.1 installs Triton 3.8 on Linux.
 
 ```bash
-python -m pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu126
+python -m pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cu126
 python -m pip install -e .
 ```
 

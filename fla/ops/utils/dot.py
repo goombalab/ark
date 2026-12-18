@@ -6,7 +6,7 @@ import triton.language as tl
 
 @triton.jit
 def dot_n(lhs, rhs, n: tl.constexpr, acc=None,
-          input_precision: tl.constexpr = None,
+          input_precision: tl.constexpr = "tf32x3",
           transpose_lhs: tl.constexpr = False):
     """Accumulate exactly n explicitly supplied matrix products in order.
 
@@ -21,18 +21,17 @@ def dot_n(lhs, rhs, n: tl.constexpr, acc=None,
     avoiding early staging of all transposed residuals.
     This helper is inlined; it allocates no buffers and launches no kernels.
     """
-    precision: tl.constexpr = "tf32x3" if input_precision is None else input_precision
     tl.static_assert(n > 0, "dot_n needs at least one product")
     tl.static_assert(len(lhs) == n and len(rhs) == n,
                      "dot_n requires exactly n operand pairs")
     first = tl.trans(lhs[0]) if transpose_lhs else lhs[0]
     if acc is None:
-        result = tl.dot(first, rhs[0], input_precision=precision)
+        result = tl.dot(first, rhs[0], input_precision=input_precision)
     else:
-        result = tl.dot(first, rhs[0], acc, input_precision=precision)
+        result = tl.dot(first, rhs[0], acc, input_precision=input_precision)
     for i in tl.static_range(1, n):
         left = tl.trans(lhs[i]) if transpose_lhs else lhs[i]
-        result = tl.dot(left, rhs[i], result, input_precision=precision)
+        result = tl.dot(left, rhs[i], result, input_precision=input_precision)
     return result
 
 
