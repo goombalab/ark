@@ -8,10 +8,8 @@ CUDA graphs. Ark uses BF16 stored weights/KV and config-selected BF16/FP32 recur
 
 import argparse
 import gc
-import importlib
 import inspect
 import io
-import json
 import os
 import sys
 import tempfile
@@ -22,8 +20,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import torch
-from safetensors.torch import load_file
-from transformers import AutoModelForCausalLM
+from transformers import AutoConfig, AutoModelForCausalLM
 
 
 FLA_ROOT = Path(__file__).resolve().parents[1]
@@ -40,36 +37,6 @@ try:
     from torch.distributed.checkpoint.format_utils import dcp_to_torch_save
 except Exception:
     dcp_to_torch_save = None
-
-
-MODEL_CLASS_MAP = {
-    "forgetting_transformer": (
-        "fla.models.forgetting_transformer.modeling_forgetting_transformer",
-        "ForgettingTransformerForCausalLM",
-        "ForgettingTransformerConfig",
-    ),
-    "gla": (
-        "fla.models.gla.modeling_gla",
-        "GLAForCausalLM",
-        "GLAConfig",
-    ),
-    "ark": (
-        "fla.models.ark.modeling_ark",
-        "ArkForCausalLM",
-        "ArkConfig",
-    ),
-    "gated_deltanet": (
-        "fla.models.gated_deltanet.modeling_gated_deltanet",
-        "GatedDeltaNetForCausalLM",
-        "GatedDeltaNetConfig",
-    ),
-}
-
-EXPECTED_TYPE_BY_LABEL = {
-    "FoX": "forgetting_transformer",
-    "GLA": "gla",
-    "Ark": "ark",
-}
 
 
 def cache_elements_gla(config, batch_size: int) -> int:
@@ -321,16 +288,6 @@ def get_dtype(name: str) -> torch.dtype:
     return mapping[name]
 
 
-def get_model_and_config_classes(model_type: str):
-    if model_type not in MODEL_CLASS_MAP:
-        raise ValueError(f"Unsupported model_type '{model_type}'. Supported: {list(MODEL_CLASS_MAP.keys())}")
-    module_name, model_class_name, config_class_name = MODEL_CLASS_MAP[model_type]
-    module = importlib.import_module(module_name)
-    model_class = getattr(module, model_class_name)
-    config_class = getattr(module, config_class_name)
-    return model_class, config_class
-
-
 def resolve_model_dir(spec: str, cache_root: str) -> Optional[Path]:
     direct = Path(spec).expanduser()
     if direct.exists():
@@ -402,72 +359,63 @@ def load_state_dict_from_dcp(step_dir: Path, tmp_base_dir: Optional[Path] = None
             pass
 
 
-def load_local_model(spec: str, label: str, cache_root: str, device: str, dtype: torch.dtype):
+def load_model_auto(
+    spec: str, cache_root: str, device: str, dtype: torch.dtype
+) -> Tuple[str, Any, str, str]:
     model_dir = resolve_model_dir(spec, cache_root)
-    if model_dir is None:
-        return None
+    source = f"hf:{spec}"
+    if model_dir is not None:
+        if not (model_dir / "config.json").is_file():
+            raise FileNotFoundError(f"Missing config.json in {model_dir}")
+        weights = model_dir / "model.safetensors"
+        index = model_dir / "model.safetensors.index.json"
+        if not weights.is_file() and not index.is_file():
+            return load_dcp_model(spec, model_dir, cache_root, device, dtype)
+        source = f"safetensors:{weights if weights.is_file() else index}"
 
-    config_path = model_dir / "config.json"
-    if not config_path.exists():
-        raise FileNotFoundError(f"Missing config.json in {model_dir}")
+    model, info = AutoModelForCausalLM.from_pretrained(
+        model_dir or spec, torch_dtype=dtype, output_loading_info=True,
+        use_safetensors=True if model_dir is not None else None,
+    )
+    missing = info["missing_keys"]
+    if missing:
+        raise ValueError(f"{source} is missing {len(missing)} model keys (first 5): {missing[:5]}")
+    model = model.to(device).eval()
+    model.requires_grad_(False)
+    return spec, model, model.config.model_type, source
 
-    config_dict = json.loads(config_path.read_text())
-    model_type = config_dict.get("model_type")
-    if model_type is None:
-        raise ValueError(f"config.json in {model_dir} has no model_type")
 
-    model_class, config_class = get_model_and_config_classes(model_type)
-    config = config_class(**config_dict)
-    model = model_class(config)
+def load_dcp_model(spec: str, model_dir: Path, cache_root: str, device: str, dtype: torch.dtype):
+    checkpoint_root = model_dir / "checkpoint"
+    step_dirs = []
+    if checkpoint_root.exists():
+        for entry in checkpoint_root.iterdir():
+            if entry.is_dir() and entry.name.startswith("step-"):
+                try:
+                    step = int(entry.name.split("-")[1])
+                except Exception:
+                    continue
+                step_dirs.append((step, entry))
+    if not step_dirs:
+        raise FileNotFoundError(
+            f"No Safetensors weights or checkpoint/step-* found in {model_dir}"
+        )
+    step_dirs.sort(key=lambda x: x[0], reverse=True)
+    chosen_step, chosen_dir = step_dirs[0]
+    state_dict = load_state_dict_from_dcp(chosen_dir, tmp_base_dir=Path(cache_root).expanduser() / ".throughput_tmp")
+    source = f"dcp:{chosen_dir} (step={chosen_step})"
 
-    safetensors_path = model_dir / "model.safetensors"
-    if safetensors_path.exists():
-        state_dict = load_file(str(safetensors_path))
-        source = f"safetensors:{safetensors_path}"
-    else:
-        checkpoint_root = model_dir / "checkpoint"
-        step_dirs = []
-        if checkpoint_root.exists():
-            for entry in checkpoint_root.iterdir():
-                if entry.is_dir() and entry.name.startswith("step-"):
-                    try:
-                        step = int(entry.name.split("-")[1])
-                    except Exception:
-                        continue
-                    step_dirs.append((step, entry))
-        if not step_dirs:
-            raise FileNotFoundError(
-                f"No model.safetensors or checkpoint/step-* found in {model_dir}"
-            )
-        step_dirs.sort(key=lambda x: x[0], reverse=True)
-        chosen_step, chosen_dir = step_dirs[0]
-        state_dict = load_state_dict_from_dcp(chosen_dir, tmp_base_dir=Path(cache_root).expanduser() / ".throughput_tmp")
-        source = f"dcp:{chosen_dir} (step={chosen_step})"
-
+    config = AutoConfig.from_pretrained(model_dir)
+    model = AutoModelForCausalLM.from_config(config)
     missing, unexpected = model.load_state_dict(state_dict, strict=False)
     if missing:
-        print(f"[warn] {label}: missing keys={len(missing)} (showing first 5): {missing[:5]}")
+        raise ValueError(f"{chosen_dir} is missing {len(missing)} model keys (first 5): {missing[:5]}")
     if unexpected:
-        print(f"[warn] {label}: unexpected keys={len(unexpected)} (showing first 5): {unexpected[:5]}")
+        print(f"[warn] {spec}: unexpected keys={len(unexpected)} (showing first 5): {unexpected[:5]}")
 
     model = model.to(device=device, dtype=dtype).eval()
     model.requires_grad_(False)
-    return model, model_type, source
-
-
-def load_model(spec: str, label: str, cache_root: str, device: str, dtype: torch.dtype):
-    local = load_local_model(spec, label, cache_root, device, dtype)
-    if local is not None:
-        return local
-
-    model = AutoModelForCausalLM.from_pretrained(
-        spec,
-        torch_dtype=dtype,
-        trust_remote_code=True,
-    ).to(device).eval()
-    model.requires_grad_(False)
-    model_type = getattr(model.config, "model_type", "unknown")
-    return model, model_type, f"hf_or_local_pretrained:{spec}"
+    return spec, model, config.model_type, source
 
 
 def has_logits_to_keep(model) -> bool:
@@ -565,7 +513,7 @@ def benchmark_decode_throughput(
     if logits_to_keep:
         prefill_inputs["logits_to_keep"] = 1
 
-    if use_cuda_graph and device.startswith("cuda") and model_type == "ark":
+    if model_type == "ark":
         # +1 because CUDA graph capture runs one decode forward before timed replays.
         max_cache_len = prompt_len + max_gen_len + max(warmup_steps, 0) + 1
         prefill_inputs["past_key_values"] = StaticArkCache(
@@ -778,98 +726,6 @@ def parse_model_specs(raw: str) -> List[str]:
     return [x.strip() for x in raw.split(",") if x.strip()]
 
 
-def load_model_auto(
-    spec: str, cache_root: str, device: str, dtype: torch.dtype
-) -> Optional[Tuple[str, Any, str, str]]:
-    """
-    Load a model given an arbitrary spec. If spec (or cache_root/spec) points to a local
-    directory with a config.json, infer model_type from that config and construct the
-    corresponding FLA model. Otherwise, fall back to AutoModelForCausalLM.from_pretrained.
-
-    Returns None if weights cannot be loaded (e.g. corrupted or incompatible DCP checkpoint)
-    so callers can skip that model and continue.
-    """
-    model_dir = resolve_model_dir(spec, cache_root)
-    if model_dir is not None:
-        config_path = model_dir / "config.json"
-        if not config_path.exists():
-            raise FileNotFoundError(f"Missing config.json in {model_dir}")
-        config_dict = json.loads(config_path.read_text())
-        model_type = config_dict.get("model_type")
-        if model_type is None:
-            raise ValueError(f"config.json in {model_dir} has no model_type")
-        model_class, config_class = get_model_and_config_classes(model_type)
-        config = config_class(**config_dict)
-        model = model_class(config)
-
-        safetensors_path = model_dir / "model.safetensors"
-        if safetensors_path.exists():
-            try:
-                state_dict = load_file(str(safetensors_path))
-            except Exception:
-                print(f"\n[skip] safetensors load failed for {model_dir.name} ({safetensors_path})")
-                traceback.print_exc()
-                return None
-            source = f"safetensors:{safetensors_path}"
-        else:
-            checkpoint_root = model_dir / "checkpoint"
-            step_dirs: List[Tuple[int, Path]] = []
-            if checkpoint_root.exists():
-                for entry in checkpoint_root.iterdir():
-                    if entry.is_dir() and entry.name.startswith("step-"):
-                        try:
-                            step = int(entry.name.split("-")[1])
-                        except Exception:
-                            continue
-                        step_dirs.append((step, entry))
-            if not step_dirs:
-                raise FileNotFoundError(
-                    f"No model.safetensors or checkpoint/step-* found in {model_dir}"
-                )
-            step_dirs.sort(key=lambda x: x[0], reverse=True)
-            chosen_step, chosen_dir = step_dirs[0]
-            try:
-                state_dict = load_state_dict_from_dcp(
-                    chosen_dir,
-                    tmp_base_dir=Path(cache_root).expanduser() / ".throughput_tmp",
-                )
-            except Exception:
-                print(
-                    f"\n[skip] DCP checkpoint load failed for {model_dir.name} "
-                    f"(step={chosen_step}, path={chosen_dir})"
-                )
-                traceback.print_exc()
-                return None
-            source = f"dcp:{chosen_dir} (step={chosen_step})"
-
-        missing, unexpected = model.load_state_dict(state_dict, strict=False)
-        if missing:
-            print(f"[warn] {model_dir.name}: missing keys={len(missing)} (showing first 5): {missing[:5]}")
-        if unexpected:
-            print(f"[warn] {model_dir.name}: unexpected keys={len(unexpected)} (showing first 5): {unexpected[:5]}")
-
-        model = model.to(device=device, dtype=dtype).eval()
-        model.requires_grad_(False)
-        label = model_dir.name
-        return label, model, model_type, source
-
-    # Fallback: load from HF or other pretrained source.
-    try:
-        model = AutoModelForCausalLM.from_pretrained(
-            spec,
-            torch_dtype=dtype,
-            trust_remote_code=True,
-        ).to(device).eval()
-    except Exception:
-        print(f"\n[skip] from_pretrained failed for {spec!r}")
-        traceback.print_exc()
-        return None
-    model.requires_grad_(False)
-    model_type = getattr(model.config, "model_type", "unknown")
-    label = spec
-    return label, model, model_type, f"hf_or_local_pretrained:{spec}"
-
-
 def main():
     parser = argparse.ArgumentParser(
         description="Decode throughput benchmark for arbitrary FLA models"
@@ -955,7 +811,8 @@ def main():
     specs = parse_model_specs(args.models)
     if not specs:
         raise ValueError("--models was provided but no valid specs were parsed")
-    model_entries: List[Tuple[str, str]] = [(spec, spec) for spec in specs]
+    if len(set(specs)) != len(specs):
+        parser.error("--models contains duplicate model specs")
 
     # Nested structure along the single scaling axis:
     # all_results[axis_value][label] -> throughput
@@ -998,31 +855,17 @@ def main():
             dtype=torch.long,
         )
 
-    for label, spec in model_entries:
+    failed = False
+    for spec in specs:
         try:
-            loaded = load_model_auto(
+            label, model, model_type, source = load_model_auto(
                 spec=spec,
                 cache_root=args.cache_root,
                 device=args.device,
                 dtype=dtype,
             )
-            if loaded is None:
-                continue
-            resolved_label, model, model_type, source = loaded
             if model_type == "ark" and args.recurrent_state_dtype is not None:
                 model.config.recurrent_state_dtype = args.recurrent_state_dtype
-            if resolved_label != label:
-                # Rename any existing entries for this label across all axis values.
-                for v in list(all_results.keys()):
-                    if label in all_results[v]:
-                        all_results[v][resolved_label] = all_results[v].pop(label)
-                for v in list(all_elapsed.keys()):
-                    if label in all_elapsed[v]:
-                        all_elapsed[v][resolved_label] = all_elapsed[v].pop(label)
-                for v in list(all_compression.keys()):
-                    if label in all_compression[v]:
-                        all_compression[v][resolved_label] = all_compression[v].pop(label)
-                label = resolved_label
             if args.compile:
                 # Some FLA kernels are intentionally torch.compiler.disable()'d.
                 # Keep compile enabled while allowing graph breaks so these models
@@ -1030,8 +873,9 @@ def main():
                 model = torch.compile(model)
             print_model_summary(label, model, model_type, source)
         except Exception:
-            print(f"\n[error] failed to load {label}: {spec}")
+            print(f"\n[error] failed to load {spec}")
             traceback.print_exc()
+            failed = True
             continue
 
         try:
@@ -1101,10 +945,10 @@ def main():
         except Exception as exc:
             if is_oom_error(exc):
                 print(f"{label} | {axis_name}={axis_value}; CUDA out of memory")
-                continue
-            print(f"{label} | {axis_name}={axis_value}; ERROR")
-            traceback.print_exc()
-            raise
+            else:
+                print(f"{label} | {axis_name}={axis_value}; ERROR")
+                traceback.print_exc()
+            failed = True
 
         del model
         gc.collect()
@@ -1114,12 +958,12 @@ def main():
     # Pretty-print a single set of tables along the chosen axis.
     ordered_axis_vals = sorted(all_results.keys())
     if not ordered_axis_vals:
-        return
+        return 1
 
     # Throughput table.
     labels = sorted({lbl for d in all_results.values() for lbl in d.keys()})
     if not labels:
-        return
+        return 1
     col_width = max(12, max(len(lbl) for lbl in labels))
     print(f"\n=== Decode Throughput Comparison (tokens/s, higher is better ↑) vs {axis_name} ===")
     header = f"{axis_name:>10} | " + " | ".join(f"{lbl:>{col_width}}" for lbl in labels)
@@ -1188,6 +1032,8 @@ def main():
                     row_vals.append(f"{'-':>{col_width}}")
             print(f"{v:>10} | " + " | ".join(row_vals))
 
+    return 1 if failed else 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
