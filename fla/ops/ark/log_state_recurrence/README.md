@@ -15,7 +15,7 @@ Returned output storage follows the BF16 or FP32 value dtype.
 
 ## Prefill support matrix
 
-Training and inference share the 128-token matrix forward. Training uses the
+Training and inference share the 64-token matrix forward. Training uses the
 compensated matrix backward. There is no serial implementation or fallback.
 Unsupported value dtypes, log-coordinate dtypes and devices raise hard errors
 at the public entry point, including with `DEBUG_MODE=0`.
@@ -28,7 +28,7 @@ at the public entry point, including with `DEBUG_MODE=0`.
 | Raw decay | FP32, per state/KV head |
 | State and normalization | FP32 |
 | Execution | Inference, autograd training, CUDA Graph replay and `torch.compile` |
-| Sequence | Positive length, internally padded to 128-token forward chunks |
+| Sequence | Positive length, internally padded to 64-token forward chunks |
 | Heads | Positive query/state head counts; query count divisible by state count |
 | Feature/value widths | Positive widths, with partial tiles masked |
 | Layout | Public inputs may be noncontiguous; launchers materialize contiguous workspaces |
@@ -63,19 +63,38 @@ QK weights. The matrix output combines boundary and intra-chunk contributions,
 normalizes, and blends with retained attention. The forward saves seven state/decay tensors; it no longer returns empty slots
 for serial coefficients or derivative workspaces. The internal custom-op names
 include `matrix` so cached graphs from the previous output schema cannot be
-reused with the new schema; the public Python entry point is unchanged. The backward reconstructs its
-own derivative statistics from these saved tensors. It does not
-replay a separate serial readout algorithm.
+reused with the new schema; the public Python entry point is unchanged.
 
-Decay preparation uses one parallel FP32 inclusive scan per chunk and batch/head.
-Integer reset epochs are local to each chunk; masks exclude contributions across
-resets. Summary construction scans gates in reverse to compute decay from each
-token to the chunk boundary. FP32 scores use a tighter decay range for key panels
-to preserve the relative weights of nearby tokens.
-Unit-mass rows retain their positive log-mass tails
-with `log1p`. The common readout divides the accumulated numerator by the mass of the
-coefficients used in its value contraction using correctly rounded FP32 division.
-The separately reported log mass retains FP32 normalization.
+### Scaling the 64×64 score matrix
+
+Each routed key belongs to one scale group. The planner starts each group
+with the first unassigned key and includes rows with the same finite
+features whose log coordinates differ from the seed by at most 16.
+The per-feature range within a group is therefore at most 32. A column
+belongs to exactly one group, and all groups use the same full 64×64
+contraction. An empty chunk needs no local product.
+
+For feature `d`, let `m[d]` be the maximum log key in the group. For each
+query choose `u[i] = max_d(q[i,d] + m[d])`. The operands are
+`exp(q[i,d] + m[d] - u[i])` and `exp(k[j,d] - m[d])`. Missing features
+have zero weight. For a query with any matching feature, one query
+operand reaches one and the corresponding key operand is at least
+`exp(-32)` for every key in the group. Thus a later key cannot erase
+the whole product of an earlier visible pair.
+
+A reverse scan sums gates from `j+1` through `i` directly. The kernel
+masks future keys, unrouted keys and pairs crossing a reset before
+taking a row maximum over the local log scales `u[i] + decay[i,j]`
+and the incoming state. Only then does it exponentiate the relative
+scales. Decay never enters either matrix operand.
+
+Backward reconstructs the same factors with compensated FP32 exponent
+arithmetic and the high-accuracy tensor-core product. It reuses the
+masked pair scales for both gradient contractions, including the
+diagonal. There are no exception lists or retries. Forward divides by
+the mass of the rounded value operands with correctly rounded FP32
+division. Log mass uses FP32 weights and retains small tails with
+`log1p`.
 
 Launch tiling remains explicit in the stage launchers.
 Changing these settings is a numerical and performance change: validate

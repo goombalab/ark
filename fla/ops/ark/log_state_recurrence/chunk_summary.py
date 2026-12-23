@@ -13,11 +13,6 @@ def _add_decay(a, b):
 
 
 @triton.jit
-def _merge_summary_bounds(hi_a, lo_a, hi_b, lo_b):
-    return tl.maximum(hi_a, hi_b), tl.minimum(lo_a, lo_b)
-
-
-@triton.jit
 def _pack_bf16_pair(left, right):
     return tl.inline_asm_elementwise(
         "mov.b32 $0, {$1,$2};", "=r,h,h", [left, right],
@@ -67,17 +62,10 @@ def chunk_log_state_fwd_kernel_summary(
     ValueView=None,
     SummaryView=None,
     DOT_PRECISION: tl.constexpr = "bf16x3",
-    FusedWeight=None,
-    FusedShift=None,
-    FusedValid=None,
-    WeightView=None,
     HEADS_CONTIGUOUS: tl.constexpr = False,
-    FirstRoute=None,
     SKIP_FINAL: tl.constexpr = False,
     RECIP_MODE: tl.constexpr = 0,
     BF16_VALUE_OPERAND: tl.constexpr = False,
-    READOUT_DECAY_RANGE: tl.constexpr = 32.0,
-    KeyDecay=None,
     COMPACT_SUMMARY: tl.constexpr = False,
 ):
     """Build one max-shifted key/value barycenter per chunk and feature."""
@@ -129,44 +117,19 @@ def chunk_log_state_fwd_kernel_summary(
         routed = tl.load(PreparedActive + base_row + local_token * H, token_present, 0).to(tl.int1)
     else:
         routed = tl.load(route + local_token * H, mask=token_present, other=0).to(tl.int1)
-    if FirstRoute is not None and i_d == 0 and i_v == 0:
-        first_routed = tl.load(route + local_token * H, mask=token_present, other=0).to(tl.int1) if PreparedActive is not None else routed
-        first_route = tl.min(tl.where(first_routed,local_token,BT),0).to(tl.int32)
-        tl.store(FirstRoute + (i_b.to(tl.int64)*chunks+i_chunk)*H+i_h,first_route)
     last_token = (tl.minimum(BT, T - i_chunk * BT) - 1).to(offset_dtype)
-    if decay_prefix is None:
-        raw = tl.load(raw_gate + base_row + local_token * H, token_present, 0).to(tl.float32)
-        prefix, _, _ = chunk_log_state_decay_tile(raw)
-        end_prefix = tl.sum(tl.where(local_token == last_token, prefix, 0.), 0)
-        epoch = tl.load(decay_epoch + local_token * H, token_present, -1).to(tl.int64)
-        end_epoch = tl.load(decay_epoch + last_token * H).to(tl.int64)
-    elif RAW_GATE is not None:
+    if RAW_GATE is not None:
         raw = tl.load(RAW_GATE + base_row + local_token * H, token_present, 0).to(tl.float32)
         token_raw, epoch, _ = chunk_log_state_decay_tile(raw)
         end_raw = tl.sum(tl.where(local_token == last_token, token_raw, 0.), 0)
         end_epoch = tl.sum(tl.where(local_token == last_token, epoch, 0), 0)
-        prefix, end_prefix = token_raw.to(tl.float32), end_raw.to(tl.float32)
         if (i_d == 0) & (i_v == 0):
             tl.store(decay_prefix + local_token * H, token_raw, token_present)
             tl.store(decay_epoch + local_token * H, epoch, token_present)
             index = ((i_b.to(tl.int64) * chunks + i_chunk) * H + i_h)
             tl.store(CHUNK_DECAY + index, tl.where(end_epoch == 0, end_raw, -float('inf')))
-    else:
-        prefix = tl.load(
-            decay_prefix + local_token * H,
-            mask=token_present,
-            other=0.0,
-        ).to(tl.float32)
-        if PreparedActive is None:
-            epoch = tl.load(
-                decay_epoch + local_token * H,
-                mask=token_present,
-                other=-1,
-            ).to(tl.int64)
-        else:
-            epoch = tl.full((BT,), 0, tl.int64)
-        last_token = (tl.minimum(BT, T - i_chunk * BT) - 1).to(offset_dtype)
-        end_prefix = tl.load(decay_prefix + last_token * H).to(tl.float32)
+    elif PreparedActive is None:
+        epoch = tl.load(decay_epoch + local_token * H, token_present, -1).to(tl.int64)
         end_epoch = tl.load(decay_epoch + last_token * H).to(tl.int64)
     key_finite = tl.abs(key_log) < float("inf")
     if PreparedActive is not None:
@@ -187,11 +150,9 @@ def chunk_log_state_fwd_kernel_summary(
         ).to(tl.float32)
         next_gate = tl.where(next_gate == -float("inf"), 0.0, next_gate)
         suffix_decay = tl.associative_scan(next_gate, 0, _add_decay, reverse=True)
-        if KeyDecay is not None and i_d == 0 and i_v == 0:
-            tl.store(KeyDecay + base_row + local_token * H, suffix_decay, token_present)
     decay = suffix_decay[None, :]
     masked_key = tl.where(leaf_present, key_log, -float("inf"))
-    if KeyDecay is not None and BD >= 2 and k_log.dtype.element_ty == tl.bfloat16:
+    if COMPACT_SUMMARY and BD >= 2 and k_log.dtype.element_ty == tl.bfloat16:
         keys = masked_key.to(tl.bfloat16)
         left, right = tl.split(keys.reshape(BD // 2, 2, BT).permute(0, 2, 1))
         paired_max = tl.reduce(_pack_bf16_pair(left, right), 1, _max_bf16_pair)
@@ -201,19 +162,11 @@ def chunk_log_state_fwd_kernel_summary(
     row_present = key_max != -float("inf")
     safe_key_max = tl.where(row_present, key_max, 0.0)
     relative = masked_key - safe_key_max[:, None] + decay
-    if KeyDecay is not None:
-        minimum_input = tl.where((routed & token_present)[None, :], relative, float("inf"))
-        if end_epoch == 0 and tl.abs(end_prefix) <= 16.0:
-            relative_max = tl.full((BD,), 0.0, tl.float32)
-            relative_min = tl.min(minimum_input, 1)
-        else:
-            relative_max, relative_min = tl.reduce((relative, minimum_input), 1, _merge_summary_bounds)
-    else:
-        relative_max = tl.max(relative, 1)
+    relative_max = tl.max(relative, 1)
     safe_relative_max = tl.where(row_present, relative_max, 0.0)
     maximum = tl.where(row_present, safe_key_max + safe_relative_max, -float("inf"))
     shifted = relative - safe_relative_max[:, None]
-    if KeyDecay is not None or COMPACT_SUMMARY:
+    if COMPACT_SUMMARY:
         # The power-of-two shift preserves representable FP32 subnormal weights.
         weight = tl.exp2(tl.fma(shifted, 1.4426950408889634, 24.0)) * 2.0 ** -24
     else:
@@ -237,26 +190,6 @@ def chunk_log_state_fwd_kernel_summary(
     else:
         mass = tl.sum(weight, 1)
     safe_mass = tl.where(row_present, mass, 1.0)
-    if FusedWeight is not None and i_v == 0:
-        group = (i_b.to(tl.int64) * chunks + i_chunk) * H + i_h
-        if KeyDecay is not None:
-            valid_feature = (~row_present) | ((relative_max - relative_min) < 32.0)
-            within_range = tl.max((~valid_feature & feature_present).to(tl.int32), 0) == 0
-        else:
-            key_active = routed & token_present
-            min_weight = tl.min(tl.where(key_active[None, :], weight, 1.0), 1)
-            suitable = (~row_present) | (min_weight >= 1.2664165549094176e-14)
-            within_range = tl.max((~suitable & feature_present).to(tl.int32), 0) == 0
-        usable = within_range & (end_epoch == 0) & (tl.abs(end_prefix) <= READOUT_DECAY_RANGE)
-        tl.store(FusedShift + group * D + feature, tl.where(row_present, maximum, -float("inf")), feature_present)
-        tl.store(FusedValid + group * tl.cdiv(D, BD) + i_d, usable)
-        if KeyDecay is None:
-            score_weight = weight
-            if WeightView is not None:
-                WeightView.store([i_b, i_chunk, i_h, i_d * BD, 0], score_weight.reshape(1,1,1,BD,BT))
-            else:
-                offset = group * BT * D + feature[:, None] * BT + local_token[None, :]
-                tl.store(FusedWeight + offset, score_weight, feature_present[:, None] & token_present[None, :])
 
 
     state_row = ((i_b.to(tl.int64) * chunks + i_chunk) * H + i_h) * D + feature
@@ -267,7 +200,7 @@ def chunk_log_state_fwd_kernel_summary(
         else:
             value_tile = tl.load(value + value_offset,
                                  token_present[:, None] & lane_present[None, :], 0.0).to(tl.float32)
-        if (KeyDecay is not None or COMPACT_SUMMARY) and BV >= 2 and BF16_VALUE_OPERAND:
+        if COMPACT_SUMMARY and BV >= 2 and BF16_VALUE_OPERAND:
             absolute = tl.abs(value_tile).to(tl.bfloat16)
             value_left, value_right = tl.split(absolute.reshape(BT, BV // 2, 2))
             value_pair_max = tl.reduce(_pack_bf16_pair(value_left, value_right), 0, _max_bf16_pair)
@@ -280,7 +213,7 @@ def chunk_log_state_fwd_kernel_summary(
         scaled_value = value_tile * value_scale[None, :]
         if BF16_VALUE_OPERAND:
             scaled_value = scaled_value.to(tl.bfloat16).to(tl.float32)
-        if KeyDecay is not None or COMPACT_SUMMARY:
+        if COMPACT_SUMMARY:
             weighted_value = tl.trans(tl.dot(
                 tl.trans(scaled_value), tl.trans(weight * 2.0 ** 24),
                 input_precision=DOT_PRECISION,
@@ -297,10 +230,7 @@ def chunk_log_state_fwd_kernel_summary(
         else:
             chunk_mean = weighted_value / safe_mass.to(tl.float32)[:, None]
         chunk_mean *= undo_scale[None, :]
-        if KeyDecay is None:
-            chunk_mean = tl.where(row_present[:, None], chunk_mean, 0.0)
-        # For reconstructed keys, an empty row has zero weights, so the
-        # finite-value contraction already yields zero.
+        chunk_mean = tl.where(row_present[:, None], chunk_mean, 0.0)
 
         state_offset = state_row[:, None] * V + lane[None, :]
         if SummaryView is not None:
@@ -314,7 +244,7 @@ def chunk_log_state_fwd_kernel_summary(
 
     if i_v == 0:
         # Preserve a positive tail when FP32 rounds the mass to one.
-        if KeyDecay is not None:
+        if COMPACT_SUMMARY:
             unit_mass = safe_mass == 1.0
             log_mass = libdevice.log(safe_mass)
             if tl.max((unit_mass & row_present).to(tl.int32), 0) != 0:

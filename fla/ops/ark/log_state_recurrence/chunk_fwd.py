@@ -62,7 +62,6 @@ def chunk_log_state_fwd_kernel_decay(
     Suffix=None,
     Route=None,
     Active=None,
-    FirstRoute=None,
     BH: tl.constexpr = 1,
 ):
     # Scan each batch/head independently; widen before forming tensor offsets.
@@ -82,9 +81,6 @@ def chunk_log_state_fwd_kernel_decay(
         routed = tl.load(Route + idx, head_present[None, :], False).to(tl.int1)
         final_epoch = tl.sum(tl.where(t[:, None] == BT - 1, epoch, 0), 0)
         tl.store(Active + idx, routed & (epoch == final_epoch[None, :]), head_present[None, :])
-        if FirstRoute is not None:
-            first_token = tl.min(tl.where(routed, t[:, None], BT), 0)
-            tl.store(FirstRoute + (b * N + chunk) * H + h, first_token, head_present)
     if Suffix is not None:
         next_gate = tl.load(g + idx + H, (t[:, None] + 1 < BT) & head_present[None, :], 0.)
         next_gate = tl.where(next_gate == -float("inf"), 0.0, next_gate)
@@ -96,7 +92,7 @@ def chunk_log_state_fwd_kernel_decay(
 
 
 def chunk_log_state_fwd_decay(
-    g, *, chunk_size=64, suffix=None, route=None, active=None, first_route=None,
+    g, *, chunk_size=64, suffix=None, route=None, active=None,
 ):
     """Prepare FP32 chunk-local prefixes and reset epochs in parallel.
 
@@ -120,7 +116,7 @@ def chunk_log_state_fwd_decay(
         H,
         N,
         BT=chunk_size, BH=4,
-        Suffix=suffix, Route=route, Active=active, FirstRoute=first_route,
+        Suffix=suffix, Route=route, Active=active,
         num_warps=4,
     )
     return p, e, c
@@ -491,20 +487,8 @@ def chunk_log_state_gla_fwd(
         and B <= 8 and T <= 512 and value.dtype == torch.bfloat16
     )
     bf16_logs = q_log.dtype == k_log.dtype == torch.bfloat16
-    # Reuse stored weights when multiple query heads amortize their write.
-    # Paired H100 benchmarks cover 4–16 batches and 2K–8K tokens.
-    store_shared_keys = (
-        bf16_logs and value.dtype == torch.bfloat16 and chunk_size == 128
-        and (HQ, HS, original_features, original_values) == (20, 4, 128, 128)
-        and 4 <= B <= 16 and 2048 <= T <= 8192 and B * T >= 16384
-    )
-    recompute_keys = bf16_logs and not store_shared_keys
-    prepared_suffix = torch.empty_like(raw_gate) if recompute_keys and not fuse_decay else None
+    prepared_suffix = torch.empty_like(raw_gate) if bf16_logs and not fuse_decay else None
     prepared_active = torch.empty_like(route) if prepared_suffix is not None else None
-    prepared_first = (
-        torch.empty((B, chunks, HS), device=value.device, dtype=torch.int32)
-        if prepared_active is not None else None
-    )
     if fuse_decay:
         decay_prefix = torch.empty_like(raw_gate, dtype=torch.float32)
         decay_epoch = torch.empty_like(raw_gate, dtype=torch.int64)
@@ -513,7 +497,6 @@ def chunk_log_state_gla_fwd(
         decay_prefix, decay_epoch, chunk_decay = _chunk_log_state_fwd_decay(
             raw_gate, chunk_size=chunk_size,
             suffix=prepared_suffix, route=route, active=prepared_active,
-            first_route=prepared_first,
         )
     else:
         decay_prefix, decay_epoch, chunk_decay = _chunk_log_state_fwd_decay(raw_gate, chunk_size=chunk_size)
@@ -566,28 +549,7 @@ def chunk_log_state_gla_fwd(
 
     value_view = TensorDescriptor.from_tensor(value, [1, chunk_size, 1, BV_SUMMARY])
     summary_view = TensorDescriptor.from_tensor(local_mean, [1, 1, 1, BD_SUMMARY, BV_SUMMARY])
-    first_route = prepared_first if prepared_first is not None else torch.empty(
-        (B, chunks, HS), device=value.device, dtype=torch.int32,
-    )
-    key_weights = torch.empty(
-        (B, chunks, HS, D, chunk_size), device=value.device, dtype=torch.float32,
-    )
-    key_shift = torch.empty_like(local_log_mass)
-    key_tile_valid = torch.empty(
-        (B, chunks, HS, host_cdiv(D, BD_SUMMARY)), device=value.device, dtype=torch.bool,
-    )
-    key_decay = None
-    if recompute_keys:
-        key_decay = prepared_suffix if prepared_suffix is not None else torch.empty_like(raw_gate)
-    weight_view = None if key_decay is not None else TensorDescriptor.from_tensor(
-        key_weights, [1, 1, 1, BD_SUMMARY, chunk_size],
-    )
     skip_final = not output_final_state and canonical_flag is None
-    # Narrow the scale panels for FP32 scores so rounding a long decay sum
-    # does not distort relative weights for nearby tokens.
-    fp32_scores = torch.float32 in (q_log.dtype, k_log.dtype)
-    panel_decay_range = 4.0 if fp32_scores else 32.0
-    common_decay_range = 8.0 if fp32_scores else 32.0
     chunk_log_state_fwd_kernel_summary[
         (host_cdiv(D, BD_SUMMARY) * host_cdiv(V, BV_SUMMARY) * B * HS * chunks,)
     ](
@@ -599,14 +561,10 @@ def chunk_log_state_gla_fwd(
         SummaryGate=raw_gate, PreparedSuffix=prepared_suffix,
         PreparedActive=prepared_active,
         ValueView=value_view, SummaryView=summary_view,
-        FusedWeight=key_weights, FusedShift=key_shift, FusedValid=key_tile_valid,
-        WeightView=weight_view,
         HEADS_CONTIGUOUS=True, RECIP_MODE=2,
         BF16_VALUE_OPERAND=value.dtype == torch.bfloat16,
         DOT_PRECISION="bf16x3" if value.dtype == torch.bfloat16 else "ieee",
-        KeyDecay=key_decay,
-        READOUT_DECAY_RANGE=common_decay_range, COMPACT_SUMMARY=store_shared_keys,
-        FirstRoute=None if prepared_first is not None else first_route, SKIP_FINAL=skip_final,
+        COMPACT_SUMMARY=bf16_logs, SKIP_FINAL=skip_final,
         num_warps=summary_warps, enable_fp_fusion=False,
     )
     vector_state_scan_kernel[(host_cdiv(D, 4), host_cdiv(V, 64), B * HS)](
@@ -635,11 +593,7 @@ def chunk_log_state_gla_fwd(
         return_mean=return_mean or canonical_flag is not None,
         chunk_size=chunk_size,
         gates=raw_gate,
-        key_weights=key_weights,
-        key_shift=key_shift,
-        key_tile_valid=key_tile_valid,
-        first_route=first_route,
-        readout_decay_range=panel_decay_range, key_decay=key_decay, blended_out=blended_out,
+        blended_out=blended_out,
     )
     if canonical_flag is not None:
         torch._assert_async(
