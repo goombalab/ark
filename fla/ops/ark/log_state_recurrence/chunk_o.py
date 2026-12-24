@@ -22,6 +22,8 @@ from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language import BlockedLayout, SliceLayout
 
 from fla.utils import host_cdiv
+from fla.ops.utils.dot import dot_with_precision
+from .prefill_types import KeyScales
 
 
 @triton.jit(do_not_specialize=["T"])
@@ -195,11 +197,6 @@ def chunk_log_state_fwd_A_kernel_intra_sub_intra(
     )
 
 
-@triton.jit
-def _combine_key_extrema(max_a, min_a, max_b, min_b):
-    return tl.maximum(max_a, max_b), tl.minimum(min_a, min_b)
-
-
 @triton.jit(do_not_specialize=["T"])
 def chunk_log_state_fwd_kernel_o(
     Q,
@@ -343,381 +340,240 @@ def chunk_log_state_fwd_kernel_o(
 
 
 @triton.jit
-def add_gate(a,b):
-    return a+b
+def key_scales_kernel(K, Route, Weight, Maxima, Group, Count,
+                      H: tl.constexpr, D: tl.constexpr, BD: tl.constexpr, BT: tl.constexpr):
+    # Partition routed keys by feature range alone. Decay and epoch never
+    # affect the contraction operands. Each iteration removes at least its
+    # seed key. In every occupied feature the weights lie in [exp(-32), 1].
+    ci = tl.program_id(0).to(tl.int64)
+    j, d = tl.arange(0, BT), tl.arange(0, BD)
+    row = (ci // H * BT + j) * H + ci % H
+    offset = (ci * BT + j[:, None]) * D + d[None, :]
+    k = tl.load(K + row[:, None] * D + d[None, :], d[None, :] < D, -float("inf")).to(tl.float32)
+    remaining = tl.load(Route + row).to(tl.int1)
+    labels = tl.full((BT,), -1, tl.int32)
+    weights = tl.zeros((BT, BD), tl.float32)
+    count = 0
+    seed = tl.min(tl.where(remaining, j, BT), 0)
+    while seed < BT:
+        pivot = tl.max(tl.where(j[:, None] == seed, k, -float("inf")), 0)
+        # A missing feature may only share a scale with other missing
+        # features. Equality handles the pair (-inf, -inf) exactly.
+        similar = (k == pivot[None, :]) | (tl.abs(k - pivot[None, :]) <= 16.)
+        selected = remaining & (tl.min(similar.to(tl.int32), 1) != 0)
+        peak = tl.max(tl.where(selected[:, None], k, -float("inf")), 0)
+        tl.store(Maxima + (ci * BT + count) * D + d, peak, d < D)
+        shift = tl.where(peak == -float("inf"), 0., peak)
+        delta = tl.where(selected[:, None], k - shift[None, :], -float("inf"))
+        weights = tl.where(selected[:, None], tl.exp(delta), weights)
+        labels = tl.where(selected, count, labels)
+        remaining = remaining & ~selected
+        count += 1
+        seed = tl.min(tl.where(remaining, j, BT), 0)
+    tl.store(Weight + offset, weights, d[None, :] < D)
+    tl.store(Group + ci * BT + j, labels)
+    tl.store(Count + ci, count)
+
+
+def key_scales(k, route, chunk_size):
+    batch, length, heads, features = k.shape
+    chunks = batch * (length // chunk_size) * heads
+    weights = k.new_empty((chunks, chunk_size, features), dtype=torch.float32)
+    maxima = torch.empty_like(weights)
+    groups = k.new_empty((chunks, chunk_size), dtype=torch.int32)
+    counts = k.new_empty((chunks,), dtype=torch.int32)
+    key_scales_kernel[(chunks,)](
+        k, route, weights, maxima, groups, counts, heads, features,
+        max(16, triton.next_power_of_2(features)), chunk_size, num_warps=4,
+    )
+    return KeyScales(weights, maxima, groups, counts)
 
 
 @triton.jit
-def adaptive_score_tile(query_weights, key_weights, SCORE_PRECISION: tl.constexpr):
+def _exp_terms(a, b, c, d, e, f, MASS_SHIFT: tl.constexpr = 0):
+    high = a
+    low = tl.full(a.shape, 0.0, tl.float32)
+    for term in tl.static_range(5):
+        value = (b, c, d, e, f)[term]
+        total = high + value
+        recovered = total - high
+        error = (high - (total - recovered)) + (value - recovered)
+        low += tl.where(tl.abs(total) != float("inf"), error, 0.0)
+        high = total
+    # Halving keeps exp2 away from its subnormal flush range. Explicit RN
+    # products preserve representable subnormals when reconstructing exp(high).
+    half = tl.exp(high * 0.5) * (2.0 ** (MASS_SHIFT / 2))
+    whole = tl.inline_asm_elementwise(
+        "mul.rn.f32 $0, $1, $1;",
+        constraints="=f,f",
+        args=[half],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+    if MASS_SHIFT:
+        # Use the full-accuracy exponential in its normal range. Squaring the
+        # half exponential is needed only to avoid underflow of tiny masses.
+        whole = tl.where(high > -80.0, libdevice.exp(high) * (2.0 ** MASS_SHIFT), whole)
+        correction = libdevice.exp(low)
+    else:
+        correction = tl.exp(low)
+    return tl.inline_asm_elementwise(
+        "mul.rn.f32 $0, $1, $2;",
+        constraints="=f,f,f",
+        args=[whole, correction],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def scaled_operands_tile(q, keys, labels, Maxima, ci, group, D: tl.constexpr,
+                         BD: tl.constexpr, BT: tl.constexpr, GRAD: tl.constexpr):
+    d = tl.arange(0, BD)
+    peak = tl.load(Maxima + (ci * BT + group) * D + d, d < D, -float("inf"))
+    scores = q + peak[None, :]
+    maximum = tl.max(scores, 1)
+    shift = tl.where(maximum == -float("inf"), 0., maximum)
+    if GRAD:
+        qw = _exp_terms(q, peak[None, :], -shift[:, None], 0., 0., 0.)
+    else:
+        qw = tl.exp(scores - shift[:, None])
+    kw = tl.where(labels[:, None] == group, keys, 0.)
+    return qw, kw, maximum
+
+
+@triton.jit
+def grouped_score_tile(query_weights, key_weights, SCORE_PRECISION: tl.constexpr):
     if SCORE_PRECISION == "tf32":
         key_weights = tl.inline_asm_elementwise(
             "cvt.rn.tf32.f32 $0, $1;", "=f,f", [key_weights],
             dtype=tl.float32, is_pure=True, pack=1,
         )
+    if SCORE_PRECISION == "bf16" or SCORE_PRECISION == "bf16x3" or SCORE_PRECISION == "nine":
+        return dot_with_precision(query_weights, key_weights, SCORE_PRECISION)
     if SCORE_PRECISION == "ieee":
         return tl.dot(query_weights, key_weights, input_precision="ieee")
     return tl.dot(query_weights, key_weights, input_precision="tf32")
 
 
 @triton.jit
-def adaptive_common_tile(Route, W, Scale, P, E, L, V, O, OL, AM, AL, Blend,
-                                    T, HQ: tl.constexpr, HS: tl.constexpr,
-                                    D: tl.constexpr, DV: tl.constexpr, BT: tl.constexpr,
-                                    BQ: tl.constexpr, BN: tl.constexpr, BV: tl.constexpr,
-                                    LS: tl.constexpr, STAGES: tl.constexpr,
-                                    SHIFT_BITS: tl.constexpr,
-                                    SCORE_PRECISION: tl.constexpr,
-                                    FirstRoute=None,
-                                    QueryView=None, StateView=None, KeyView=None, ValueView=None,
-                                    KeyLogView=None, KeyDecay=None):
-    tile = tl.program_id(0)
-    bh, chunk = tl.program_id(1), tl.program_id(2)
-    qi, vi = tile // tl.cdiv(DV, BV), tile % tl.cdiv(DV, BV)
-    b, h = bh // HQ, bh % HQ
-    sh = h // (HQ // HS)
-    ci = (b.to(tl.int64) * (T // BT) + chunk) * HS + sh
+def readout_weights_tile(q, W, Maxima, Group, Count, Gate, E, P, L, ci, base, sh,
+                         HS: tl.constexpr, D: tl.constexpr, BD: tl.constexpr,
+                         BT: tl.constexpr, BQ: tl.constexpr, qi, PREC: tl.constexpr):
     t = qi * BQ + tl.arange(0, BQ)
-    d = tl.arange(0, D)
-    j = tl.arange(0, BN)
-    v = vi * BV + tl.arange(0, BV)
-    base = b.to(tl.int64) * T + chunk * BT
+    j, d = tl.arange(0, BT), tl.arange(0, BD)
     tok = (base + t) * HS + sh
-    qo = (base + t) * HQ + h
-    value_dtype: tl.constexpr = V.dtype.element_ty
-    value_precision: tl.constexpr = "ieee" if value_dtype == tl.float32 else "tf32"
-    need_log = True
-    use_attention = False
-    if Blend is not None:
-        al = tl.load(AL + qo)
-        has_a = (al > -float("inf")) & (al < float("inf"))
-        use_attention = tl.max(has_a.to(tl.int32), 0) != 0
-    if OL is None:
-        need_log = use_attention
-    q = QueryView.load([b, chunk * BT + qi * BQ, h, 0]).reshape(BQ, D).to(tl.float32)
-    pt = tl.load(P + tok)
-    p0 = tl.load(P + (base + BT - 1) * HS + sh)
-    e = tl.load(E + tok)
-    ell = tl.load(L + ci * D + d)
+    col = (base + j) * HS + sh
+    labels = tl.load(Group + ci * BT + j)
+    count = tl.load(Count + ci)
+    keys = tl.load(W + (ci * BT + j[:, None]) * D + d[None, :], d[None, :] < D, 0.)
+    mass = tl.zeros((BQ, BT), tl.float32)
+    log_scale = tl.full((BQ, BT), -float("inf"), tl.float32)
+    for group in tl.range(0, count, num_stages=1):
+        qw, kw, maximum = scaled_operands_tile(q, keys, labels, Maxima, ci, group, D, BD, BT, PREC == "bf16x3" or PREC == "nine")
+        product = grouped_score_tile(qw, tl.trans(kw), PREC)
+        member = labels[None, :] == group
+        mass = tl.where(member, product, mass)
+        log_scale = tl.where(member, maximum[:, None], log_scale)
 
-    local_shift = tl.load(Scale + ci * D + d)
-    if FirstRoute is None:
-        route_pos = tl.arange(0,BT)
-        routed = tl.load(Route + (base+route_pos)*HS+sh)
-        first = tl.min(tl.where(routed,route_pos,BT),0)
+    # Form g[j+1] + ... + g[i] directly. The reverse inclusive scan
+    # avoids subtracting two nearly equal large decay prefixes.
+    epoch = tl.load(E + tok)
+    visible = (t[:, None] >= j[None, :]) & (epoch[:, None] == tl.load(E + col)[None, :])
+    gate = tl.load(Gate + col + HS, j + 1 < BT, 0.)
+    decay = tl.cumsum(tl.where((t[:, None] > j[None, :]) & (gate[None, :] != -float("inf")),
+                               gate[None, :], 0.), 1, reverse=True)
+    local = tl.where(visible, log_scale + decay, -float("inf"))
+    ell = tl.load(L + ci * D + d, d < D, -float("inf"))
+    prefix = tl.load(P + tok).to(tl.float32)
+    boundary = tl.where(epoch[:, None] == 0, q + ell[None, :] + prefix[:, None], -float("inf"))
+    peak = tl.maximum(tl.max(local, 1), tl.max(boundary, 1))
+    shift = tl.where(peak == -float("inf"), 0., peak)
+    if PREC == "bf16x3" or PREC == "nine":
+        factor = _exp_terms(tl.where(visible, log_scale, -float("inf")), decay, -shift[:, None], 0., 0., 0.)
+        bw = _exp_terms(tl.where(epoch[:, None] == 0, q, -float("inf")),
+                        ell[None, :], prefix[:, None], -shift[:, None], 0., 0.)
     else:
-        first = tl.load(FirstRoute+ci)
-    boundary = tl.where(e[:,None]==0,q+ell[None,:],-float("inf"))
-    local_feat = q + (local_shift-p0.to(tl.float32))[None,:]
-    local_feat = tl.where((local_shift[None,:]!=-float("inf"))&(t[:,None]>=first),local_feat,-float("inf"))
-    peak = tl.max(tl.maximum(boundary, local_feat), 1)
-    active = peak != -float("inf")
-    safe_peak = tl.where(active,peak,0.)
-    unit = 2.0 ** -SHIFT_BITS
-    b_w = tl.exp(boundary - safe_peak[:,None]) * unit
-    if need_log:
-        query_peak = tl.max(local_feat, 1)
-    else:
-        query_peak = peak
-    safe_query_peak = tl.where(query_peak != -float("inf"), query_peak, 0.)
-    query_scale = tl.exp(tl.where(query_peak != -float("inf"), safe_query_peak - safe_peak, -float("inf")))
-    q_w = tl.exp(local_feat - safe_query_peak[:,None])
-    if SCORE_PRECISION == "tf32":
-        q_w = q_w.to(tl.bfloat16).to(tl.float32)
-    z = tl.full((BQ,), 0., tl.float32)
-    if need_log:
-        z = tl.sum(b_w,1)
-    state = StateView.load([b, chunk, sh, 0, vi * BV]).reshape(D, BV)
-
-    boundary_weights = b_w.to(value_dtype)
-    result = tl.dot(boundary_weights, state.to(value_dtype), input_precision=value_precision)
-    rounded_mass = tl.sum(boundary_weights.to(tl.float32),1)
-    for ki in tl.range(0,tl.cdiv((qi+1)*BQ,BN),num_stages=STAGES):
-        col = ki*BN+j
-        if KeyDecay is not None:
-            key_log = KeyLogView.load([b, chunk * BT + ki * BN, sh, 0]).reshape(BN, D).T.to(tl.float32)
-            suffix = tl.load(KeyDecay + (base + col) * HS + sh, col < BT, 0.)
-            active_key = tl.load(Route + (base + col) * HS + sh, col < BT, False)
-            present = (local_shift != -float("inf"))[:, None] & active_key[None, :]
-            safe_shift = tl.where(local_shift != -float("inf"), local_shift, 0.)
-            shifted_key = (key_log - safe_shift[:, None]) + suffix[None, :]
-            k_w = tl.exp(tl.where(present, tl.minimum(shifted_key, 0.), -float("inf")))
-        elif KeyView is not None:
-            k_w = KeyView.load([b,chunk,sh,0,ki*BN]).reshape(D,BN)
-        else:
-            k_w = tl.load(W + ci * BT * D + d[:, None] * BT + col[None, :],
-                          col[None, :] < BT, 0.)
-
-        score = adaptive_score_tile(q_w, k_w, SCORE_PRECISION)
-        local = tl.where(t[:,None]>=col[None,:],score*query_scale[:,None]*unit,0.)
-        value_weights = local.to(value_dtype)
-        values = ValueView.load([b,chunk*BT+ki*BN,sh,vi*BV]).reshape(BN,BV)
-
-        result = tl.dot(value_weights, values, result, input_precision=value_precision)
-        rounded_mass += tl.sum(value_weights.to(tl.float32),1)
-        if need_log:
-            z += tl.sum(local,1)
-    safe_mass = tl.where(rounded_mass > 0., rounded_mass, 1.)
-    result = tl.where(rounded_mass[:, None] > 0.,
-                      tl.div_rn(result, safe_mass[:, None]), 0.)
-    lm = tl.full((BQ,),-float("inf"),tl.float32)
-    if need_log:
-        log_z = tl.log(tl.where(z > 0., z, 1.))
-        true_peak = peak + pt.to(tl.float32)
-        lm = tl.where(z > 0., true_peak + (log_z + 0.6931471805599453 * SHIFT_BITS) + LS, -float("inf"))
-    if O is not None:
-        tl.store(O + qo[:, None] * DV + v[None, :], result, v[None, :] < DV)
-    if OL is not None and vi == 0:
-        tl.store(OL + qo, lm)
-    if Blend is not None:
-        if use_attention:
-            has_l = (lm > -float("inf")) & (lm < float("inf"))
-            both = has_a & has_l
-            hi = tl.maximum(lm, al)
-            lo = tl.minimum(lm, al)
-            w = libdevice.exp(tl.where(both, lo - tl.where(both, hi, 0.), -float("inf")))
-            a = tl.load(AM + qo[:, None] * DV + v[None, :],
-                        has_a[:, None] & (v[None, :] < DV), 0.).to(tl.float32)
-            dominant = tl.where((lm >= al)[:, None], result, a)
-            other = tl.where((lm >= al)[:, None], a, result)
-            mix = dominant + (w / (1. + w))[:, None] * (other - dominant)
-            result = tl.where(has_l[:, None], mix, a)
-        tl.store(Blend + qo[:, None] * DV + v[None, :], result, v[None, :] < DV)
-
-@triton.jit
-def adaptive_group_tile(K, Gate, W, P, E, L, V, O, OL, AM, AL, Blend,
-                                    Width, Anchor, Rel, T, HQ: tl.constexpr, HS: tl.constexpr,
-                                    D: tl.constexpr, DV: tl.constexpr, BT: tl.constexpr,
-                                    BQ: tl.constexpr, BN: tl.constexpr, BV: tl.constexpr,
-                                    LS: tl.constexpr,
-                                    SCORE_PRECISION: tl.constexpr,
-                                    QueryView=None, StateView=None):
-    tile = tl.program_id(0)
-    bh, chunk = tl.program_id(1), tl.program_id(2)
-    qi, vi = tile // tl.cdiv(DV, BV), tile % tl.cdiv(DV, BV)
-    b, h = bh // HQ, bh % HQ
-    sh = h // (HQ // HS)
-    ci = (b.to(tl.int64) * (T // BT) + chunk) * HS + sh
-    t = qi * BQ + tl.arange(0, BQ)
-    d = tl.arange(0, D)
-    j = tl.arange(0, BN)
-    v = vi * BV + tl.arange(0, BV)
-    base = b.to(tl.int64) * T + chunk * BT
-    tok = (base + t) * HS + sh
-    qo = (base + t) * HQ + h
-    value_dtype: tl.constexpr = V.dtype.element_ty
-    value_precision: tl.constexpr = "ieee" if value_dtype == tl.float32 else "tf32"
-    need_log = True
-    use_attention = False
-    if Blend is not None:
-        al = tl.load(AL + qo)
-        has_a = (al > -float("inf")) & (al < float("inf"))
-        use_attention = tl.max(has_a.to(tl.int32), 0) != 0
-    if OL is None:
-        need_log = use_attention
-    q = QueryView.load([b, chunk * BT + qi * BQ, h, 0]).reshape(BQ, D).to(tl.float32)
-    pt = tl.load(P + tok)
-    e = tl.load(E + tok)
-    ell = tl.load(L + ci * D + d)
-    b_log = tl.where(e[:, None] == 0, q + ell[None, :] + pt.to(tl.float32)[:, None], -float("inf"))
-    b_max = tl.max(b_log, 1)
-    b_w = tl.exp(b_log - tl.where(b_max == -float("inf"), 0., b_max)[:, None])
-    z = tl.full((BQ,),0.,tl.float32)
-    tail = tl.full((BQ,),0.,tl.float32)
-    if need_log:
-        z = tl.sum(b_w, 1)
-        tail = tl.sum(tl.where(b_w < 1., b_w, 0.), 1)
-    state = StateView.load([b, chunk, sh, 0, vi * BV]).reshape(D, BV)
-    b_w = b_w.to(value_dtype)
-    rounded_mass = tl.sum(b_w.to(tl.float32), 1)
-    result = tl.dot(b_w, state.to(value_dtype), input_precision=value_precision)
-    peak = b_max
-
-    first = 0
-    while first < (qi+1)*BQ:
-        col = first+j
-        width = tl.load(Width + ci*BT + first)
-        a = tl.load(Anchor + (ci*BT+first)*D+d)
-        anchor_key = tl.load(K + ((base+a)*HS+sh)*D+d, a<BT, -float("inf")).to(tl.float32)
-        anchor_decay = tl.load(Rel + ci*BT+a, a<BT, 0.)
-        q_feat = q + anchor_key[None,:] + anchor_decay[None,:]
-        q_peak = tl.max(q_feat,1)
-        qsafe = tl.where(q_peak != -float("inf"), q_peak, 0.)
-        current_qw = tl.exp(q_feat-qsafe[:,None])
-        if SCORE_PRECISION == "tf32":
-            current_qw = current_qw.to(tl.bfloat16).to(tl.float32)
-        g_idx = tl.arange(0,BT)
-        gates = tl.load(Gate + (base+g_idx)*HS+sh)
-        gates = tl.where(gates > -float("inf"),gates,0.)
-        end = first+width-1
-        after = (g_idx[None,:] > end) & (g_idx[None,:] <= t[:,None])
-        before = (g_idx[None,:] > t[:,None]) & (g_idx[None,:] <= end)
-        difference = tl.sum(tl.where(after,gates[None,:],tl.where(before,-gates[None,:],0.)),1)
-        current_ref = q_peak + difference
-        k_w = tl.load(W+ci*BT*D+d[:,None]*BT+col[None,:],j[None,:]<width,0.)
-        dot = adaptive_score_tile(current_qw, k_w, SCORE_PRECISION)
-        visible = t[:,None] >= col[None,:]
-        key_epoch = tl.load(E + (base+col)*HS+sh,j<width,-1)
-        visible &= (j[None,:]<width) & (e[:,None]==key_epoch[None,:])
-        mass = tl.where(visible,dot,0.)
-        max_mass = tl.max(mass, 1)
-        panel_peak = tl.where(max_mass > 0., current_ref + tl.log(tl.where(max_mass > 0., max_mass, 1.)),
-                              -float("inf"))
-
-        new_peak = tl.maximum(peak, panel_peak)
-        safe_peak = tl.where(new_peak == -float("inf"), 0., new_peak)
-        rebase = tl.exp(peak - safe_peak)
-        # Normalize the panel scale before rebasing, keeping the exponential <= 1.
-        normalized = mass / tl.where(max_mass > 0., max_mass, 1.)[:, None]
-        w = normalized * tl.exp(panel_peak - safe_peak)[:, None]
-        value_weights = w.to(value_dtype)
-        values = tl.load(V+((base+col[:,None])*HS+sh)*DV+v[None,:],
-                         (j[:,None]<width)&(v[None,:]<DV),0.)
-        result = tl.dot(value_weights, values, result * rebase[:, None], input_precision=value_precision)
-        rounded_mass = rounded_mass * rebase + tl.sum(value_weights.to(tl.float32), 1)
-        if need_log:
-            tail = tail * rebase + tl.where(rebase < 1., (z - tail) * rebase, 0.)
-            tail += tl.sum(tl.where(w < 1., w, 0.), 1)
-            z = z * rebase + tl.sum(w, 1)
-        peak = new_peak
-        first += width
-    result = tl.where(rounded_mass[:, None] > 0.,
-                      result / tl.where(rounded_mass > 0., rounded_mass, 1.)[:, None], 0.)
-    lm = tl.full((BQ,),-float("inf"),tl.float32)
-    if need_log:
-        log_z = tl.where(z == 1., libdevice.log1p(tail), tl.log(tl.where(z > 0., z, 1.)))
-        lm = tl.where(z > 0., peak + log_z + LS, -float("inf"))
-    if O is not None:
-        tl.store(O + qo[:, None] * DV + v[None, :], result, v[None, :] < DV)
-    if OL is not None and vi == 0:
-        tl.store(OL + qo, lm)
-    if Blend is not None:
-        if use_attention:
-            has_l = (lm > -float("inf")) & (lm < float("inf"))
-            both = has_a & has_l
-            hi = tl.maximum(lm, al)
-            lo = tl.minimum(lm, al)
-            w = libdevice.exp(tl.where(both, lo - tl.where(both, hi, 0.), -float("inf")))
-            a = tl.load(AM + qo[:, None] * DV + v[None, :],
-                        has_a[:, None] & (v[None, :] < DV), 0.).to(tl.float32)
-            dominant = tl.where((lm >= al)[:, None], result, a)
-            other = tl.where((lm >= al)[:, None], a, result)
-            mix = dominant + (w / (1. + w))[:, None] * (other - dominant)
-            result = tl.where(has_l[:, None], mix, a)
-        tl.store(Blend + qo[:, None] * DV + v[None, :], result, v[None, :] < DV)
+        factor = tl.exp(local - shift[:, None])
+        bw = tl.exp(boundary - shift[:, None])
+    return mass * factor, bw, shift, factor
 
 
 @triton.jit(do_not_specialize=["T"])
-def adaptive_shared_readout_kernel(Q,K,Gate,Route,W,Scale,P,E,L,V,O,OL,AM,AL,Blend,
-                                   Width,Anchor,Rel,Good,T,
-                                   HQ:tl.constexpr,HS:tl.constexpr,D:tl.constexpr,DV:tl.constexpr,
-                                   BT:tl.constexpr,BQ:tl.constexpr,BN:tl.constexpr,BV:tl.constexpr,
-                                   LS:tl.constexpr,STAGES:tl.constexpr,
-                                   SHIFT_BITS:tl.constexpr,
-                                   FirstRoute=None,QView=None,HView=None,KView=None,VView=None,KeyLogView=None,KeyDecay=None):
-    bh,chunk = tl.program_id(1),tl.program_id(2)
-    b,h = bh//HQ,bh%HQ
-    sh = h//(HQ//HS)
-    ci = (b.to(tl.int64)*(T//BT)+chunk)*HS+sh
-    use_common = tl.load(Good+ci)
-    score_precision: tl.constexpr = (
-        "ieee" if Q.dtype.element_ty == tl.float32 or K.dtype.element_ty == tl.float32 else "tf32"
+def matrix_readout_kernel(Gate, W, Maxima, Group, Count, P, E, L, V, O, OL, AM, AL, Blend, T,
+                          HQ: tl.constexpr, HS: tl.constexpr, D: tl.constexpr, DV: tl.constexpr,
+                          BT: tl.constexpr, BQ: tl.constexpr, BV: tl.constexpr,
+                          LS: tl.constexpr, SCORE_PRECISION: tl.constexpr, QueryView, StateView):
+    tile = tl.program_id(0)
+    bh, chunk = tl.program_id(1), tl.program_id(2)
+    qi, vi = tile // tl.cdiv(DV, BV), tile % tl.cdiv(DV, BV)
+    b, h = bh // HQ, bh % HQ
+    sh = h // (HQ // HS)
+    ci = (b.to(tl.int64) * (T // BT) + chunk) * HS + sh
+    t = qi * BQ + tl.arange(0, BQ)
+    d = tl.arange(0, D)
+    j = tl.arange(0, BT)
+    v = vi * BV + tl.arange(0, BV)
+    base = b.to(tl.int64) * T + chunk * BT
+    tok = (base + t) * HS + sh
+    qo = (base + t) * HQ + h
+    value_dtype: tl.constexpr = V.dtype.element_ty
+    value_precision: tl.constexpr = "ieee" if value_dtype == tl.float32 else "tf32"
+    need_log = True
+    use_attention = False
+    if Blend is not None:
+        al = tl.load(AL + qo)
+        has_a = (al > -float("inf")) & (al < float("inf"))
+        use_attention = tl.max(has_a.to(tl.int32), 0) != 0
+    # Keep FP32 mass reductions identical with and without log export.
+    if OL is None and value_dtype != tl.float32:
+        need_log = use_attention
+    q = QueryView.load([b, chunk * BT + qi * BQ, h, 0]).reshape(BQ, D).to(tl.float32)
+    w, b_w, peak, _ = readout_weights_tile(
+        q, W, Maxima, Group, Count, Gate, E, P, L, ci, base, sh, HS, D, D, BT, BQ, qi, SCORE_PRECISION,
     )
-    if use_common:
-        adaptive_common_tile(
-            Route,W,Scale,P,E,L,V,O,OL,AM,AL,Blend,T,HQ,HS,D,DV,BT,BQ,BN,BV,LS,
-            STAGES,SHIFT_BITS,
-            score_precision,FirstRoute,QView,HView,KView,VView,KeyLogView,KeyDecay,
-        )
-    else:
-        adaptive_group_tile(
-            K,Gate,W,P,E,L,V,O,OL,AM,AL,Blend,
-            Width,Anchor,Rel,T,HQ,HS,D,DV,BT,BQ,BN,BV,LS,
-            score_precision,QView,HView,
-        )
-
-
-
-@triton.jit(do_not_specialize=["N"])
-def pack_key_groups_kernel(Partial,Good,Ids,Count,N,
-                           ND:tl.constexpr,PACK:tl.constexpr):
-    block=tl.program_id(0)
-    local=tl.arange(0,PACK)
-    index=block*PACK+local
-    d=tl.arange(0,ND)
-    valid=tl.load(Partial+index[:,None]*ND+d[None,:],index[:,None]<N,True)
-    good=tl.min(valid.to(tl.int32),1)==1
-    bad=(index<N)&~good
-    rank=tl.cumsum(bad.to(tl.int32),0)-1
-    tl.store(Good+index,good,index<N)
-    tl.store(Ids+block*PACK+rank,index,bad)
-    tl.store(Count+block,tl.sum(bad.to(tl.int32),0))
-
-
-@triton.jit(do_not_specialize=["T"])
-def packed_key_group_plan_kernel(K,G,Route,Epoch,W,Ids,Count,Width,Anchor,Rel,T,
-                                 H:tl.constexpr,D:tl.constexpr,BT:tl.constexpr,
-                                 BN:tl.constexpr,PACK:tl.constexpr,
-                                 DECAY_RANGE:tl.constexpr):
-    panel,block=tl.program_id(0),tl.program_id(1)
-    length=tl.load(Count+block)
-    n=T//BT
-    for work in range(length):
-        ci=tl.load(Ids+block*PACK+work).to(tl.int64)
-        h=ci%H
-        chunk=(ci//H)%n
-        b=ci//(H*n)
-        j = tl.arange(0,BN)
-        d = tl.arange(0,D)
-        lead = panel*BN
-        t = (b.to(tl.int64)*T+chunk*BT+lead+j)*H+h
-        keys = tl.load(K+t[None,:]*D+d[:,None]).to(tl.float32)
-        gates = tl.load(G+t+H,j+1<BN,0.)
-        ep = tl.load(Epoch+t)
-        routed = tl.load(Route+t)
-        begin = 0
-        width = BN
-        while begin<BN:
-            owned = (j>=begin)&(j<begin+width)
-            rel_gates = tl.where(owned&(j+1<begin+width)&(gates>-float("inf")),gates,0.)
-            decay = tl.associative_scan(rel_gates,0,add_gate,reverse=True)
-            decay_span = tl.min(tl.where(owned,decay,0.),0)
-            epoch_start = tl.min(tl.where(owned,ep,9223372036854775807),0)
-            epoch_end = tl.max(tl.where(owned,ep,-1),0)
-            active = owned&routed
-            hi,lo = tl.reduce(
-                (tl.where(active[None,:],keys,-float("inf")),
-                 tl.where(active[None,:],keys,float("inf"))),1,_combine_key_extrema,
-            )
-            present = hi != -float("inf")
-            hi_safe = tl.where(present,hi,0.)
-            range_width = hi_safe - tl.where(present,lo,0.) - decay_span
-            incompatible = present&((lo==-float("inf")) | (range_width>32.))
-            valid = (tl.max(incompatible.to(tl.int32),0)==0)&(epoch_start==epoch_end)
-            if DECAY_RANGE < 32.0:
-                valid &= decay_span >= -DECAY_RANGE
-            if valid:
-                terms = tl.where(active[None,:],keys-hi_safe[:,None]+decay[None,:],-float("inf"))
-                peak = tl.max(terms,1)
-                peak_safe = tl.where(present,peak,0.)
-                w = tl.exp(terms-peak_safe[:,None])
-                chosen = tl.min(tl.where(present[:,None] & (terms==peak[:,None]) & active[None,:],
-                                         lead+j[None,:],BT),1)
-                addr = d[:,None]*BT+lead+j[None,:]
-                tl.store(W+ci*BT*D+addr,w,owned[None,:])
-                tl.store(Width+ci*BT+lead+begin,width)
-                tl.store(Anchor+(ci*BT+lead+begin)*D+d,chosen)
-                tl.store(Rel+ci*BT+lead+j,decay,owned)
-                begin += width
-                width = begin&-begin
-            else:
-                width //= 2
+    lm = tl.full((BQ,), -float("inf"), tl.float32)
+    if need_log:
+        z = tl.sum(b_w, 1) + tl.sum(w, 1)
+        tail = tl.sum(tl.where(b_w < 1., b_w, 0.), 1) + tl.sum(tl.where(w < 1., w, 0.), 1)
+        log_z = tl.where((z == 1.) & (tail < 0.5), libdevice.log1p(tail), tl.log(tl.where(z > 0., z, 1.)))
+        lm = tl.where(z > 0., peak + log_z + LS, -float("inf"))
+    state = StateView.load([b, chunk, sh, 0, vi * BV]).reshape(D, BV)
+    values = tl.load(V + ((base + j[:, None]) * HS + sh) * DV + v[None, :], v[None, :] < DV, 0.)
+    b_w = b_w.to(value_dtype)
+    w = w.to(value_dtype)
+    result = tl.dot(b_w, state.to(value_dtype), input_precision=value_precision)
+    result = tl.dot(w, values, result, input_precision=value_precision)
+    rounded_mass = tl.sum(b_w.to(tl.float32), 1) + tl.sum(w.to(tl.float32), 1)
+    result = tl.where(rounded_mass[:, None] > 0.,
+                      tl.div_rn(result, tl.where(rounded_mass > 0., rounded_mass, 1.)[:, None]), 0.)
+    if O is not None:
+        tl.store(O + qo[:, None] * DV + v[None, :], result, v[None, :] < DV)
+    if OL is not None and vi == 0:
+        tl.store(OL + qo, lm)
+    if Blend is not None:
+        if use_attention:
+            has_l = (lm > -float("inf")) & (lm < float("inf"))
+            both = has_a & has_l
+            hi = tl.maximum(lm, al)
+            lo = tl.minimum(lm, al)
+            ratio = libdevice.exp(tl.where(both, lo - tl.where(both, hi, 0.), -float("inf")))
+            a = tl.load(AM + qo[:, None] * DV + v[None, :],
+                        has_a[:, None] & (v[None, :] < DV), 0.).to(tl.float32)
+            dominant = tl.where((lm >= al)[:, None], result, a)
+            other = tl.where((lm >= al)[:, None], a, result)
+            mix = dominant + (ratio / (1. + ratio))[:, None] * (other - dominant)
+            result = tl.where(has_l[:, None], mix, a)
+        tl.store(Blend + qo[:, None] * DV + v[None, :], result, v[None, :] < DV)
 
 
 def chunk_log_state_fwd_o(
     q, k, value, route, p, e, mean, ell, scale,
     attention_mean=None, attention_log_mass=None, output_dtype=torch.float32,
     return_linear=True, return_mean=True, *, chunk_size, linear_output_dtype=torch.float32,
-    gates, key_weights, key_shift, key_tile_valid, first_route, readout_decay_range, key_decay=None, blended_out=None,
+    gates, blended_out=None,
 ):
     """Write the requested linear statistics and blended output."""
     if not return_linear and attention_mean is None:
@@ -733,40 +589,18 @@ def chunk_log_state_fwd_o(
     if blended is None and attention_mean is not None:
         blended = torch.empty(output_shape, device=q.device, dtype=output_dtype)
 
-    # The 32-key tile fits Hopper shared memory for 129 features padded to 256.
-    query_tile, key_tile, value_tile = 64, 32, 128
+    score_precision = "ieee" if torch.float32 in (q.dtype, k.dtype) else "tf32"
+    query_tile, value_tile = 64, min(128, values)
     query_view = TensorDescriptor.from_tensor(q, [1, query_tile, 1, features])
     state_view = TensorDescriptor.from_tensor(mean, [1, 1, 1, features, value_tile])
-    key_tile_shape = [features, key_tile]
-    key_view = None if key_decay is not None else TensorDescriptor.from_tensor(
-        key_weights, [1, 1, 1, *key_tile_shape],
-    )
-    key_log_view = TensorDescriptor.from_tensor(k, [1, key_tile, 1, features]) if key_decay is not None else None
-    value_view = TensorDescriptor.from_tensor(value, [1, key_tile, 1, value_tile])
-    group_shape = (batch, chunks, state_heads)
-    width = torch.empty((*group_shape, chunk_size), device=q.device, dtype=torch.int32)
-    anchors = torch.empty((*group_shape, chunk_size, features), device=q.device, dtype=torch.int32)
-    relative = torch.empty((*group_shape, chunk_size), device=q.device, dtype=torch.float32)
-    good = torch.empty(group_shape, device=q.device, dtype=torch.bool)
-    pack = 16
-    groups = batch * chunks * state_heads
-    blocks = host_cdiv(groups, pack)
-    ids = torch.empty((blocks, pack), device=q.device, dtype=torch.int32)
-    counts = torch.empty((blocks,), device=q.device, dtype=torch.int32)
-    pack_key_groups_kernel[(blocks,)](
-        key_tile_valid, good, ids, counts, groups, key_tile_valid.shape[-1], pack, num_warps=4,
-    )
-    packed_key_group_plan_kernel[(chunk_size // key_tile, blocks)](
-        k, gates, route, e, key_weights, ids, counts, width, anchors, relative,
-        tokens, state_heads, features, chunk_size, key_tile, pack, readout_decay_range, num_warps=4,
-    )
+    keys = key_scales(k, route, chunk_size)
     tiles = (chunk_size // query_tile) * host_cdiv(values, value_tile)
-    adaptive_shared_readout_kernel[(tiles, batch * query_heads, chunks)](
-        q, k, gates, route, key_weights, key_shift, p, e, ell, value,
-        out, log_mass, attention_mean, attention_log_mass, blended, width, anchors,
-        relative, good, tokens, query_heads, state_heads, features, values,
-        chunk_size, query_tile, key_tile, value_tile, math.log(scale), 2, 4,
-        FirstRoute=first_route, QView=query_view, HView=state_view, KView=key_view,
-        VView=value_view, KeyLogView=key_log_view, KeyDecay=key_decay, num_warps=4,
+    matrix_readout_kernel[(tiles, batch * query_heads, chunks)](
+        gates, *keys, p, e, ell, value, out, log_mass,
+        attention_mean, attention_log_mass, blended, tokens,
+        query_heads, state_heads, features, values, chunk_size, query_tile,
+        value_tile, math.log(scale),
+        score_precision,
+        query_view, state_view, num_warps=8 if features >= 128 else 4, num_stages=1,
     )
     return out, log_mass, blended

@@ -67,11 +67,10 @@ def chunk_log_state_bwd_kernel_dv(
         mask=feature_present[:, None] & lane_present[None, :],
         other=0.0,
     ).to(tl.float32)
-    value_cotangent = tl.dot(
-        probability,
-        state_mean_cotangent,
-        input_precision=PREC,
-    )
+    if PREC == "bf16":
+        value_cotangent = tl.dot(probability.to(tl.bfloat16), state_mean_cotangent.to(tl.bfloat16))
+    else:
+        value_cotangent = tl.dot(probability, state_mean_cotangent, input_precision=PREC)
     output_index = ((i_b.to(tl.int64) * T + token[:,None]) * H + i_h) * V + lane[None,:]
     tl.store(
         grad_value + output_index,

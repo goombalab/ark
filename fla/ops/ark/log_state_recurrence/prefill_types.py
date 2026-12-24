@@ -34,6 +34,13 @@ class PrefillResult(NamedTuple):
     auxiliaries: PrefillWorkspaces | None
 
 
+class KeyScales(NamedTuple):
+    weights: torch.Tensor
+    maxima: torch.Tensor
+    groups: torch.Tensor
+    counts: torch.Tensor
+
+
 class BackwardWorkspaces(NamedTuple):
     """Prepared derivative operands.
 
@@ -44,16 +51,7 @@ class BackwardWorkspaces(NamedTuple):
     row_shift: torch.Tensor
     row_denominator: torch.Tensor
     summary_probability: torch.Tensor
-    prefix_low: torch.Tensor
     readout_weights: torch.Tensor
-
-    # Backward-only shared allocation: boundary readout weights, query/key
-    # factors, pair scales, key prefix factors, and per-chunk key maxima.
-    # Region layout is defined by _readout_arena_views; no inference state.
-    readout_arena: torch.Tensor
-
-    # [batch, chunk, query_head, 4] flags for 16-query row groups:
-    # 0 = compensated reconstruction, 1 = safe diagonal factorization,
-    # 2 = shared chunk scaling. Used by reconstruction and gradient stages.
-    readout_scale_flags: torch.Tensor
-    packed_pair_exceptions: tuple[torch.Tensor, torch.Tensor] | None = None
+    boundary_weights: torch.Tensor
+    pair_scale: torch.Tensor
+    keys: KeyScales
