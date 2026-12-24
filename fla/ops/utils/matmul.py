@@ -36,19 +36,31 @@ def matmul_fp32_bf16_tile(
 ):
     address = rows[:, None] * PM + kk[None, :] * PK
     operand = tl.load(Operand + kk[:, None] * BK + cols[None, :] * BN, right_mask, 0)
-    if Parts is None:
+    if operand.dtype == tl.float32:
         gradient = tl.load(Gradient + address, left_mask, 0)
-        high, low, tail = split_fp32_to_bf16_parts(gradient)
+        # Round explicitly. A finite FP32 maximum would otherwise
+        # round to infinity at the TF32 boundary.
+        limit = 3.4011621342146535e38  # (2 - 2**-10) * 2**127
+        bounded = tl.minimum(tl.maximum(gradient, -limit), limit)
+        gradient = tl.where(tl.abs(gradient) < float("inf"), bounded, gradient)
+        rounded = tl.inline_asm_elementwise(
+            "cvt.rn.tf32.f32 $0, $1;", "=f,f", [gradient], tl.float32, True, 1,
+        )
+        return tl.dot(rounded, operand, high_sum, input_precision="tf32"), low_sum
     else:
-        high = tl.load(Parts + address, left_mask, 0)
-    high_sum = tl.dot(high, operand, high_sum)
-    if Parts is not None:
-        tail = tl.load(Parts + 2 * PS + address, left_mask, 0)
-    low_sum = tl.dot(tail, operand, low_sum)
-    if Parts is not None:
-        low = tl.load(Parts + PS + address, left_mask, 0)
-    low_sum = tl.dot(low, operand, low_sum)
-    return high_sum, low_sum
+        if Parts is None:
+            gradient = tl.load(Gradient + address, left_mask, 0)
+            high, low, tail = split_fp32_to_bf16_parts(gradient)
+        else:
+            high = tl.load(Parts + address, left_mask, 0)
+        high_sum = tl.dot(high, operand, high_sum)
+        if Parts is not None:
+            tail = tl.load(Parts + 2 * PS + address, left_mask, 0)
+        low_sum = tl.dot(tail, operand, low_sum)
+        if Parts is not None:
+            low = tl.load(Parts + PS + address, left_mask, 0)
+        low_sum = tl.dot(low, operand, low_sum)
+        return high_sum, low_sum
 
 
 @triton.jit(do_not_specialize=["M", "K"])
@@ -62,8 +74,12 @@ def matmul_fp32_bf16_kernel(
 ):
     rows_total = M if FEATURE_ROWS is None else FEATURE_ROWS
     reduction = K if FEATURE_REDUCTION is None else FEATURE_REDUCTION
-    rows = tl.program_id(0).to(tl.int64) * TM + tl.arange(0, TM)
-    cols = tl.program_id(1).to(tl.int64) * TN + tl.arange(0, TN)
+    row_tile, col_tile = tl.program_id(0), tl.program_id(1)
+    if Operand.dtype.element_ty == tl.float32:
+        # Reuse each FP32 gradient tile across adjacent weight columns.
+        row_tile, col_tile = row_tile // tl.cdiv(N, TN), row_tile % tl.cdiv(N, TN)
+    rows = row_tile.to(tl.int64) * TM + tl.arange(0, TM)
+    cols = col_tile.to(tl.int64) * TN + tl.arange(0, TN)
     offsets = tl.arange(0, TK).to(tl.int64)
     high_sum = tl.zeros((TM, TN), tl.float32)
     low_sum = tl.zeros((TM, TN), tl.float32)
@@ -106,9 +122,10 @@ def prepare_fp32_bf16_parts(gradient):
     return parts
 
 
-def matmul_fp32_bf16(gradient, operand, parts=None, existing=None, *, token_axis: int | None = None):
+def matmul_fp32_bf16(gradient, operand, parts=None, existing=None, *, token_axis: int | None = None, use_tf32: bool = False):
     """Multiply strided FP32 and BF16 matrices into contiguous FP32 output.
 
+    With use_tf32, round the FP32 operand once and accumulate in FP32.
     Optional precomputed BF16 parts have shape (3, M, K), including a
     transposed view when reusing one decomposition for the other product.
     Otherwise decomposition is local to each tile. Existing output is added
@@ -122,6 +139,8 @@ def matmul_fp32_bf16(gradient, operand, parts=None, existing=None, *, token_axis
         raise ValueError("matmul_fp32_bf16 requires FP32 left and BF16 right operands")
     if not gradient.is_cuda or gradient.device != operand.device:
         raise ValueError("matmul_fp32_bf16 requires operands on the same CUDA device")
+    if use_tf32 and parts is not None:
+        raise ValueError("TF32 requires the original FP32 gradient")
     if parts is not None and (
         parts.shape != (3, *gradient.shape) or parts.dtype != torch.bfloat16
         or parts.device != gradient.device
@@ -134,7 +153,7 @@ def matmul_fp32_bf16(gradient, operand, parts=None, existing=None, *, token_axis
     ):
         raise ValueError("matmul_fp32_bf16 existing output must contain M * N contiguous FP32 elements on the operand device")
     if torch.compiler.is_compiling():
-        return matmul_fp32_bf16_op(gradient, operand, parts, existing, token_axis)
+        return matmul_fp32_bf16_op(gradient, operand, parts, existing, token_axis, use_tf32)
     m, k = gradient.shape
     n = operand.shape[1]
     output = torch.empty((m, n), device=operand.device, dtype=torch.float32)
@@ -147,12 +166,20 @@ def matmul_fp32_bf16(gradient, operand, parts=None, existing=None, *, token_axis
         # Wider prepared products amortize each operand load across more
         # rows. Eight warps keep both compensated accumulators distributed.
         block_m, block_k, warps = 64, 64, 4
-        if parts is not None and min(m, n, k) >= 2048:
+        if use_tf32:
+            # TF32 tensor cores consume the right operand in column-major
+            # order. Convert the BF16 weights once, outside the token tiles.
+            operand = operand.t().to(torch.float32, memory_format=torch.contiguous_format).t()
+            block_m, block_n, block_k, warps = 128, 256, 32, 8
+        elif parts is not None and min(m, n, k) >= 2048:
             block_m, block_n, warps, stages = 128, 128, 8, 3
             if parts.stride(1) == 1:
                 # Smaller transposed tiles let more blocks share an SM.
                 block_m, block_k, warps = 64, 32, 4
-        matmul_fp32_bf16_kernel[(triton.cdiv(m, block_m), triton.cdiv(n, block_n))](
+        grid = (triton.cdiv(m, block_m), triton.cdiv(n, block_n))
+        if use_tf32:
+            grid = (grid[0] * grid[1],)
+        matmul_fp32_bf16_kernel[grid](
             gradient, parts, operand, output, m, n, k, *strides, *operand.stride(),
             block_m, block_n, block_k, Existing=existing,
             FEATURE_ROWS=m if token_axis == 1 else None,
@@ -165,15 +192,15 @@ def matmul_fp32_bf16(gradient, operand, parts=None, existing=None, *, token_axis
 @torch.library.custom_op("ark::matmul_fp32_bf16", mutates_args=())
 def matmul_fp32_bf16_op(
     gradient: torch.Tensor, operand: torch.Tensor,
-    parts: torch.Tensor | None, existing: torch.Tensor | None, token_axis: int | None,
+    parts: torch.Tensor | None, existing: torch.Tensor | None, token_axis: int | None, use_tf32: bool = False,
 ) -> torch.Tensor:
     # Runtime strides belong to the kernel launch, not Dynamo's speculative
     # backward trace. Eager execution continues to call the same core directly.
-    return matmul_fp32_bf16(gradient, operand, parts, existing, token_axis=token_axis)
+    return matmul_fp32_bf16(gradient, operand, parts, existing, token_axis=token_axis, use_tf32=use_tf32)
 
 
 @matmul_fp32_bf16_op.register_fake
-def matmul_fp32_bf16_op_fake(gradient, operand, parts, existing, token_axis):
+def matmul_fp32_bf16_op_fake(gradient, operand, parts, existing, token_axis, use_tf32=False):
     return torch.empty((gradient.shape[0], operand.shape[1]),
                        device=operand.device, dtype=torch.float32)
 
