@@ -244,16 +244,8 @@ def chunk_log_state_fwd_kernel_summary(
 
     if i_v == 0:
         # Preserve a positive tail when FP32 rounds the mass to one.
-        if COMPACT_SUMMARY:
-            unit_mass = safe_mass == 1.0
-            log_mass = libdevice.log(safe_mass)
-            if tl.max((unit_mass & row_present).to(tl.int32), 0) != 0:
-                tail = tl.sum(tl.where(weight < 1.0, weight, 0.0), 1)
-                unit_mass = unit_mass & (tail < 0.5)
-                log_mass = tl.where(unit_mass, libdevice.log1p(tail), log_mass)
-        else:
-            tail = tl.sum(tl.where(weight < 1.0, weight, 0.0), 1)
-            log_mass = tl.where(safe_mass == 1.0, libdevice.log1p(tail), libdevice.log(safe_mass))
+        tail = tl.sum(tl.where(weight < 1.0, weight, 0.0), 1)
+        log_mass = tl.where(safe_mass == 1.0, libdevice.log1p(tail), libdevice.log(safe_mass))
         chunk_log = tl.where(
             row_present,
             safe_key_max + (safe_relative_max + log_mass),

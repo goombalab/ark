@@ -9,9 +9,9 @@ dot, a potentially subnormal shifted dot, or the full
 ``[B, Q, T, H, G, D]`` pair tensor.  Autograd retains only the inputs and their
 canonical FP32 log-features, whose storage is
 ``O(B * H * D * (Q * G + T * K_GROUPS))``.  Backward recomputes one length-D
-log-weight vector at a time and stages one FP32 value per partial sum.
-Query reductions use one partial per token for short sequences and one
-partial per tile for longer sequences.  The backward is the exact
+log-weight vector at a time and separates large terms from ordinary ones in one pass.
+Query reductions use two disjoint sums per token for short sequences
+and per tile for longer sequences.  The backward is the exact
 feature-axis softmax VJP multiplied by ``d log(phi(x)) / dx`` and therefore
 never exposes the overflowing ``1 / dot`` intermediate that a decomposed
 autograd chain would create.  It combines the signed cotangent, softmax
@@ -322,8 +322,6 @@ def _exp_aux_log_bwd_k_kernel(
     q_log,
     k_log,
     grad_out,
-    risk,
-    inverse_scale,
     dk,
     sq_b,
     sq_q,
@@ -378,68 +376,56 @@ def _exp_aux_log_bwd_k_kernel(
     k_log_jacobian = _log_feature_log_jacobian_from_log(
         k_log_value, FEATURE_CODE,
     )
-    headroom_row = ((batch.to(tl.int64) * tl.num_programs(0) + t) * H + h) * K_GROUPS + kg
-    needs_headroom = tl.load(risk + headroom_row)
     acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
     has_nan = tl.zeros((BLOCK_D,), dtype=tl.int1)
     has_pos_inf = tl.zeros((BLOCK_D,), dtype=tl.int1)
     has_neg_inf = tl.zeros((BLOCK_D,), dtype=tl.int1)
-    output_scale = tl.full((BLOCK_D,), 1.0, tl.float32)
-    if needs_headroom:
-        output_scale = tl.full((BLOCK_D,), 1.0, tl.float32) * inverse_scale
-    large_threshold = 1.7014117331926443e38 / inverse_scale
-    # Sum large terms with headroom before adding small terms that
-    # could otherwise round away before the large terms cancel.
-    for phase in tl.range(0, 1 + needs_headroom.to(tl.int32), loop_unroll_factor=1):
-        if phase == 1:
-            unscale = tl.abs(acc) <= large_threshold
-            acc *= tl.where(unscale, inverse_scale, 1.0)
-            output_scale = tl.where(unscale, 1.0, output_scale)
-        for reduction_idx in tl.range(
-            0,
-            Q * REDUCE_GROUPS,
-            loop_unroll_factor=1,
-        ):
-            query = reduction_idx // REDUCE_GROUPS
-            reduce_group = reduction_idx % REDUCE_GROUPS
-            g = reduce_group if K_GROUPS == 1 else kg
-            upstream = tl.load(
-                grad_out
-                + batch * sgo_b
-                + query * sgo_q
-                + t * sgo_t
-                + h * sgo_h
-                + g * sgo_g,
+    upper = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    # Keep small residuals separate while the largest terms cancel.
+    # Both sums have headroom for the entire reduction, including all groups.
+    large_threshold = 1.7014117331926443e38 / (Q * REDUCE_GROUPS)
+    for reduction_idx in tl.range(
+        0,
+        Q * REDUCE_GROUPS,
+        loop_unroll_factor=1,
+    ):
+        query = reduction_idx // REDUCE_GROUPS
+        reduce_group = reduction_idx % REDUCE_GROUPS
+        g = reduce_group if K_GROUPS == 1 else kg
+        upstream = tl.load(
+            grad_out
+            + batch * sgo_b
+            + query * sgo_q
+            + t * sgo_t
+            + h * sgo_h
+            + g * sgo_g,
+        ).to(tl.float32)
+        # Skip zero cotangents from the causal mask, while propagating NaN
+        # and infinities through the explicit flags.
+        if upstream != 0.0:
+            q_log_value = tl.load(
+                q_log
+                + batch * sq_b
+                + query * sq_q
+                + h * sq_h
+                + g * sq_g
+                + d * sq_d,
+                mask=d < D,
+                other=0.0,
             ).to(tl.float32)
-            # Skip zero cotangents from the causal mask, while propagating NaN
-            # and infinities through the explicit flags.
-            if upstream != 0.0:
-                q_log_value = tl.load(
-                    q_log
-                    + batch * sq_b
-                    + query * sq_q
-                    + h * sq_h
-                    + g * sq_g
-                    + d * sq_d,
-                    mask=d < D,
-                    other=0.0,
-                ).to(tl.float32)
-                log_weight = _recompute_log_weight_vector(q_log_value, k_log_value, d < D)
-                contribution = _signed_exp_product(upstream, log_weight + k_log_jacobian)
-                contribution = tl.where(mask, contribution, 0.0)
-                finite, has_nan, has_pos_inf, has_neg_inf = _finite_or_flag(
-                    contribution,
-                    has_nan,
-                    has_pos_inf,
-                    has_neg_inf,
-                )
-                if needs_headroom:
-                    large = tl.abs(finite) >= large_threshold
-                    term = tl.where(large == (phase == 0), finite, 0.0)
-                    acc += term / output_scale
-                else:
-                    acc += finite
-    acc *= output_scale
+            log_weight = _recompute_log_weight_vector(q_log_value, k_log_value, d < D)
+            contribution = _signed_exp_product(upstream, log_weight + k_log_jacobian)
+            contribution = tl.where(mask, contribution, 0.0)
+            finite, has_nan, has_pos_inf, has_neg_inf = _finite_or_flag(
+                contribution,
+                has_nan,
+                has_pos_inf,
+                has_neg_inf,
+            )
+            large = tl.abs(finite) >= large_threshold
+            upper += tl.where(large, finite, 0.0) * 2.0 ** -32
+            acc += tl.where(large, 0.0, finite)
+    acc = tl.fma(upper, 2.0 ** 32, acc)
     acc = _restore_nonfinite(
         acc,
         has_nan,
@@ -463,10 +449,8 @@ def _exp_aux_log_bwd_q_partial_kernel(
     q_log,
     k_log,
     grad_out,
-    risk,
-    inverse_scale,
     partials,
-    exception_flags,
+    upper_partials,
     sq_b,
     sq_q,
     sq_h,
@@ -517,82 +501,58 @@ def _exp_aux_log_bwd_q_partial_kernel(
     q_log_jacobian = _log_feature_log_jacobian_from_log(
         q_log_value, FEATURE_CODE,
     )
-    needs_headroom = tl.load(risk + row)
     acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
     has_nan = tl.zeros((BLOCK_D,), dtype=tl.int1)
     has_pos_inf = tl.zeros((BLOCK_D,), dtype=tl.int1)
     has_neg_inf = tl.zeros((BLOCK_D,), dtype=tl.int1)
-    output_scale = tl.full((BLOCK_D,), 1.0, tl.float32)
-    if needs_headroom:
-        output_scale = tl.full((BLOCK_D,), 1.0, tl.float32) * inverse_scale
-    large_threshold = 1.7014117331926443e38 / inverse_scale
-    # Rows that need headroom use one program across all tokens so large
-    # terms can cancel across tiles before the small terms are added.
-    token_start = tl.where(needs_headroom, 0, token_tile * BLOCK_T)
-    token_end = tl.where(
-        needs_headroom,
-        tl.where(token_tile == 0, T, 0),
-        tl.minimum(token_start + BLOCK_T, T),
-    )
-    # Sum large terms with headroom before adding small terms that
-    # could otherwise round away before the large terms cancel.
-    for phase in tl.range(0, 1 + needs_headroom.to(tl.int32), loop_unroll_factor=1):
-        if phase == 1:
-            unscale = tl.abs(acc) <= large_threshold
-            acc *= tl.where(unscale, inverse_scale, 1.0)
-            output_scale = tl.where(unscale, 1.0, output_scale)
-        for t in tl.range(token_start, token_end, loop_unroll_factor=1):
-            upstream = tl.load(
-                grad_out
-                + batch * sgo_b
-                + query * sgo_q
-                + t * sgo_t
-                + h * sgo_h
-                + g * sgo_g,
+    upper = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    large_threshold = 1.7014117331926443e38 / T
+    token_start = token_tile * BLOCK_T
+    token_end = tl.minimum(token_start + BLOCK_T, T)
+    for t in tl.range(token_start, token_end, loop_unroll_factor=1):
+        upstream = tl.load(
+            grad_out
+            + batch * sgo_b
+            + query * sgo_q
+            + t * sgo_t
+            + h * sgo_h
+            + g * sgo_g,
+        ).to(tl.float32)
+        # Skip zero cotangents from the causal mask, while propagating NaN
+        # and infinities through the explicit flags.
+        if upstream != 0.0:
+            k_log_value = tl.load(
+                k_log
+                + batch * sk_b
+                + t * sk_t
+                + h * sk_h
+                + kg * sk_g
+                + d * sk_d,
+                mask=d < D,
+                other=0.0,
             ).to(tl.float32)
-            # Skip zero cotangents from the causal mask, while propagating NaN
-            # and infinities through the explicit flags.
-            if upstream != 0.0:
-                k_log_value = tl.load(
-                    k_log
-                    + batch * sk_b
-                    + t * sk_t
-                    + h * sk_h
-                    + kg * sk_g
-                    + d * sk_d,
-                    mask=d < D,
-                    other=0.0,
-                ).to(tl.float32)
-                log_weight = _recompute_log_weight_vector(q_log_value, k_log_value, d < D)
-                contribution = _signed_exp_product(upstream, log_weight + q_log_jacobian)
-                contribution = tl.where(d < D, contribution, 0.0)
-                finite, has_nan, has_pos_inf, has_neg_inf = _finite_or_flag(
-                    contribution,
-                    has_nan,
-                    has_pos_inf,
-                    has_neg_inf,
-                )
-                if needs_headroom:
-                    large = tl.abs(finite) >= large_threshold
-                    term = tl.where(large == (phase == 0), finite, 0.0)
-                    acc += term / output_scale
-                else:
-                    acc += finite
-    acc *= output_scale
+            log_weight = _recompute_log_weight_vector(q_log_value, k_log_value, d < D)
+            contribution = _signed_exp_product(upstream, log_weight + q_log_jacobian)
+            contribution = tl.where(d < D, contribution, 0.0)
+            finite, has_nan, has_pos_inf, has_neg_inf = _finite_or_flag(
+                contribution,
+                has_nan,
+                has_pos_inf,
+                has_neg_inf,
+            )
+            large = tl.abs(finite) >= large_threshold
+            upper += tl.where(large, finite, 0.0) * 2.0 ** -32
+            acc += tl.where(large, 0.0, finite)
     element = (row * NT + token_tile) * D + d
     tl.store(partials + element, acc, mask=d < D)
-    flags = (
-        has_nan.to(tl.int32)
-        | (has_pos_inf.to(tl.int32) << 1)
-        | (has_neg_inf.to(tl.int32) << 2)
-    )
-    tl.store(exception_flags + element, flags, mask=d < D)
+    upper = _restore_nonfinite(upper, has_nan, has_pos_inf, has_neg_inf)
+    tl.store(upper_partials + element, upper, mask=d < D)
 
 
 @triton.jit(do_not_specialize=["NT"])
 def _exp_aux_log_bwd_q_finalize_kernel(
     partials,
-    exception_flags,
+    upper_partials,
     dq,
     sdq_b,
     sdq_q,
@@ -617,7 +577,7 @@ def _exp_aux_log_bwd_q_finalize_kernel(
     d = tl.arange(0, BLOCK_D)
     present = d < D
     acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
-    flags = tl.zeros((BLOCK_D,), dtype=tl.int32)
+    upper = tl.zeros((BLOCK_D,), dtype=tl.float32)
     # Sum independent tile partials in a tree so several same-sign
     # rounding errors do not accumulate in a single sequential chain.
     tile_lanes = tl.arange(0, 16)
@@ -626,16 +586,8 @@ def _exp_aux_log_bwd_q_finalize_kernel(
         mask = (token_tile[:, None] < NT) & present[None, :]
         element = (row.to(tl.int64) * NT + token_tile[:, None]) * D + d[None, :]
         acc += tl.sum(tl.load(partials + element, mask=mask, other=0.0), axis=0)
-        tile_flags = tl.load(exception_flags + element, mask=mask, other=0)
-        flags |= tl.max(tile_flags & 1, axis=0)
-        flags |= tl.max(tile_flags & 2, axis=0)
-        flags |= tl.max(tile_flags & 4, axis=0)
-    acc = _restore_nonfinite(
-        acc,
-        (flags & 1) != 0,
-        (flags & 2) != 0,
-        (flags & 4) != 0,
-    )
+        upper += tl.sum(tl.load(upper_partials + element, mask=mask, other=0.0), axis=0)
+    acc = tl.fma(upper, 2.0 ** 32, acc)
     tl.store(
         dq
         + batch * sdq_b
@@ -867,27 +819,13 @@ def _run_bwd(
     q_block_t = 1 if T <= 32 else 256
     q_token_tiles = host_cdiv(T, q_block_t)
     q_rows = B * Q * H * G
-    q_num_warps = 1 if block_d == 64 else num_warps
-    k_num_warps = 1 if block_d == 64 else num_warps
+    num_warps = 1 if block_d == 64 else 4 if block_d == 128 else num_warps
     common = (q_feature_log, k_feature_log, grad_out)
-    # Each feature VJP term is bounded by its incoming cotangent. Use a
-    # power of two greater than the term count to reserve exponent headroom
-    # only for rows whose finite inputs can overflow their FP32 sum.
-    key_terms = Q * (G if K_GROUPS == 1 else 1)
-    query_inverse_scale = float(1 << T.bit_length())
-    key_inverse_scale = float(1 << key_terms.bit_length())
-    magnitude = grad_out.abs()
-    finite = magnitude != float("inf")
     if need_k:
-        unsafe_key = finite & (magnitude >= torch.finfo(torch.float32).max / key_inverse_scale)
-        key_dims = (1, 4) if K_GROUPS == 1 else (1,)
-        key_risk = unsafe_key.any(dim=key_dims).contiguous()
         _exp_aux_log_bwd_k_kernel[
             (T, B * H * K_GROUPS)
         ](
             *common,
-            key_risk,
-            key_inverse_scale,
             dk,
             *q_feature_log.stride(),
             *k_feature_log.stride(),
@@ -900,27 +838,23 @@ def _run_bwd(
             K_GROUPS=K_GROUPS,
             REDUCE_GROUPS=G if K_GROUPS == 1 else 1,
             BLOCK_D=block_d,
-            num_warps=k_num_warps,
+            num_warps=num_warps,
         )
     if need_q:
-        unsafe_query = finite & (magnitude >= torch.finfo(torch.float32).max / query_inverse_scale)
-        query_risk = unsafe_query.any(dim=2).contiguous()
         q_partials = torch.empty(
             (q_rows, q_token_tiles, D),
             device=q_preactivation.device,
             dtype=torch.float32,
         )
-        q_exception_flags = torch.empty(
+        q_upper_partials = torch.empty(
             (q_rows, q_token_tiles, D),
             device=q_preactivation.device,
-            dtype=torch.int32,
+            dtype=torch.float32,
         )
         _exp_aux_log_bwd_q_partial_kernel[(q_rows, q_token_tiles)](
             *common,
-            query_risk,
-            query_inverse_scale,
             q_partials,
-            q_exception_flags,
+            q_upper_partials,
             *q_feature_log.stride(),
             *k_feature_log.stride(),
             *grad_out.stride(),
@@ -934,11 +868,11 @@ def _run_bwd(
             NT=q_token_tiles,
             BLOCK_T=q_block_t,
             BLOCK_D=block_d,
-            num_warps=q_num_warps,
+            num_warps=num_warps,
         )
         _exp_aux_log_bwd_q_finalize_kernel[(q_rows,)](
             q_partials,
-            q_exception_flags,
+            q_upper_partials,
             dq,
             *dq.stride(),
             H,
@@ -947,7 +881,7 @@ def _run_bwd(
             Q=Q,
             NT=q_token_tiles,
             BLOCK_D=block_d,
-            num_warps=q_num_warps,
+            num_warps=num_warps,
         )
     return dq, dk
 

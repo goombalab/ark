@@ -165,10 +165,9 @@ def _scan_schedule(
     return 32, None, 4, (1 if grid >= 1024 and capacity <= 1024 else 4), False
 
 
-def _retained_kv_descriptors(k_buf, v_buf, q_scan, *, tile, capability):
-    # The wide scan consumes a full contiguous feature tile for both
-    # contractions. Heads can be folded into the descriptor's inner axis
-    # even when token and batch rows have aligned padding.
+def _retained_kv_descriptors(k_buf, v_buf, q_scan, *, tile, capability, scan_width=128):
+    # Fold heads into the inner axis. Load a full key and only the
+    # value columns owned by this program.
     if (
         not is_tma_supported or capability != (9, 0) or tile != 128 or q_scan.dtype != torch.bfloat16
         or q_scan.shape[1] // k_buf.shape[2] > 8
@@ -185,9 +184,9 @@ def _retained_kv_descriptors(k_buf, v_buf, q_scan, *, tile, capability):
             or token_stride % 8 != 0 or batch_stride % token_stride != 0 or buf.data_ptr() % 16 != 0
         ):
             return None, None
-    return tuple(
-        TensorDescriptor.from_tensor(buf.flatten(2), [1, tile, buf.shape[-1]])
-        for buf in (k_buf, v_buf)
+    return (
+        TensorDescriptor.from_tensor(k_buf.flatten(2), [1, tile, k_buf.shape[-1]]),
+        TensorDescriptor.from_tensor(v_buf.flatten(2), [1, tile, min(scan_width, v_buf.shape[-1])]),
     )
 
 
@@ -483,10 +482,19 @@ def _fused_decode_step_logstate(
         # Use more independent value tiles when few requests occupy the GPU.
         BV = 16
     NV = host_cdiv(V, BV)
+    # Narrower value tiles expose more parallelism for the two BF16 bands.
+    capacity = k_buf.shape[1]
+    split_values = (
+        causal_prefix and mean0.dtype == torch.float32 and H == 4
+        and B in (1, 2, 4, 8) and 512 <= capacity <= 8192
+    )
+    scan_width = 128
+    if split_values:
+        scan_width = 32 if B >= 2 and capacity >= 4096 else 64
     # The allocated history must fit one complete tile per scheduled split.
     if owned_causal_prefix and k_buf.shape[1] >= BLOCK_TK * per_head_splits:
         k_descriptor, v_descriptor = _retained_kv_descriptors(
-            k_buf, v_buf, q_scan, tile=BLOCK_TK, capability=capability,
+            k_buf, v_buf, q_scan, tile=BLOCK_TK, capability=capability, scan_width=scan_width,
         )
     # Keep the existing cutoff, merge, and overlap schedule independent of
     # whether the retained scan can issue descriptor loads.
@@ -521,7 +529,9 @@ def _fused_decode_step_logstate(
         per_head_splits = 3 if B == 8 else 4
     shared_query_decay = causal_prefix and recent_tiles > 0
     if shared_query_decay:
-        pipeline_stages = 1
+        # With smaller value panels, prefetch the next tile while both
+        # exponent bands of the current tile are being contracted.
+        pipeline_stages = 2 if split_values else 1
     # The tuned long-context windows use fixed per-head splits to avoid
     # rebuilding the same partition metadata for each tile.
     adaptive = k_buf.shape[1] > 512 and not fixed_short and recent_tiles == 0
@@ -548,21 +558,20 @@ def _fused_decode_step_logstate(
     wait_for_append = _append_released and can_overlap
     # For these dense owned caches, element offsets including padded
     # token/head tails and split scratch fit in signed 32 bits.
-    capacity = k_buf.shape[1]
+    narrow_offsets = tuned_tma_scan and (
+        (B in (2, 4) and 32768 <= capacity <= 33032)
+        or (B == 4 and 16384 <= capacity <= 16648)
+        or (B == 8 and 2048 <= capacity <= 2312)
+    )
     index32 = (
-        tuned_tma_scan and logf_cumsum.shape[2] == HK
-        and (
-            (B in (2, 4) and 32768 <= capacity <= 33032)
-            or (B == 4 and 16384 <= capacity <= 16648)
-            or (B == 8 and 2048 <= capacity <= 2312)
-        )
+        (split_values or narrow_offsets) and logf_cumsum.shape[2] == HK
         and all(tensor.is_contiguous() and tensor.numel() < 2**27 for tensor in (
             q_scan, k_buf, v_buf, key_idx, q_pos_start, logf_cumsum, logk_buf,
             n_valid, m_part, l_part, acc_part,
         ))
     )
     # One grouped scan dataflow, tiled over query groups and value columns.
-    _grouped_retained_scan[(host_cdiv(V, 128), B * splits, host_cdiv(HQ // HK, 16))](
+    _grouped_retained_scan[(host_cdiv(V, scan_width), B * splits, host_cdiv(HQ // HK, 16))](
         q_attn=q_scan,
         k_cache=k_buf,
         v_cache=v_buf,
@@ -642,6 +651,7 @@ def _fused_decode_step_logstate(
         USE_N_VALID=n_valid is not None,
         CAUSAL_PREFIX=causal_prefix,
         INDEX32=index32,
+        SCAN_WIDTH=scan_width,
         SHARED_QUERY_DECAY=shared_query_decay,
         ORDER_DECAY_TERMS=B == 8 and short_compact_scan,
         INITIALIZE_TMA_TAIL=tuned_tma_scan and B == 8 and short_compact_scan,
@@ -672,6 +682,7 @@ def _fused_decode_step_logstate(
     early_first_partial, shared_blend = (False, False)
     if causal_prefix and dependent_launch and mean0.dtype == torch.float32:
         early_first_partial, shared_blend = _short_readout_blend(B, k_buf.shape[1])
+    shared_readout = split_values or (B == 8 and short_compact_scan)
     # Each state tile is updated once and consumed by its full query group.
     _grouped_recurrent_update_readout[(NV, B * H, 1)](
         q_log,
@@ -734,12 +745,12 @@ def _fused_decode_step_logstate(
         MERGE_TILE=merge_tile,
         ADAPTIVE=adaptive,
         SINGLE_MERGE_GROUP=(
-            not adaptive and 0 < per_head_splits <= 8 and _use_single_merge_group(B, k_buf.shape[1])
+            not adaptive and 0 < per_head_splits <= merge_tile and (split_values or _use_single_merge_group(B, capacity))
         ),
         INPLACE=inplace_state,
         ELIDE_NEUTRAL_PAYLOAD=elide_neutral_payload,
-        INITIALIZE_FROM_FIRST=early_first_partial or (B == 8 and short_compact_scan) or elide_neutral_payload,
-        SHARE_BLEND_STATISTICS=shared_blend or (B == 8 and short_compact_scan),
+        INITIALIZE_FROM_FIRST=shared_readout or early_first_partial or elide_neutral_payload,
+        SHARE_BLEND_STATISTICS=shared_readout or shared_blend,
         COEFF_PROB=None if _recurrent_coefficients is None else _recurrent_coefficients.probability,
         COEFF_FLAGS=None if _recurrent_coefficients is None else _recurrent_coefficients.flags,
         WAIT_FOR_SCAN=dependent_launch,
