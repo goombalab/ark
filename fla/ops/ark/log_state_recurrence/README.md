@@ -6,8 +6,11 @@ The public entry point remains `normalized_ark_log_feature_prefill`, exported by
 this package. Inputs are log features; recurrent state is a per-feature
 `(mean, log_mass)` pair. The forward and backward retain max-shifted,
 nonpositive exponential arguments. The forward loads Q and K in their input
-storage dtype. Scores use round-to-nearest TF32 key weights for low-precision
-log inputs and IEEE FP32 products when either log input is FP32. The readout
+storage dtype. With BF16 Q, K and V, the forward score product uses TF32
+operands. The chunk summary and backward score reconstruction use BF16×3.
+The local dQ and dK products use round-to-nearest TF32, and the remaining
+matrix products use BF16. Forward scores use IEEE FP32 products when either
+log input is FP32 and TF32 for other mixed input types. The readout
 uses BF16 value operands for BF16 values and IEEE
 FP32 operands for FP32 values. Accumulation, recurrent state and normalization
 use FP32. Backward reconstructs its derivative statistics separately.

@@ -28,7 +28,7 @@ _RAW_VALUE_ADJOINT = (True, 'bf16')
 _SUMMARY_COTANGENT_SCHEDULE = (True, 2, 'tf32', 'ieee')
 _SUMMARY_MEAN_TILE = (64, 64, 4)
 _SUMMARY_MATMUL_PRECISION = 'tf32x3'
-_BF16_DOT_PRECISION = 'bf16x3'
+_BF16_DOT_PRECISION = 'bf16'
 _BF16_STATE_ADJOINT_PRECISION = 'bf16'
 _LOCAL_BF16_SCORE = True
 _LOCAL_SCORE_DEPTH = 128
@@ -99,7 +99,7 @@ def prepare_matrix_backward(q, k, value, route, aux: PrefillWorkspaces, gate, bl
         )
         bl = reconstructed_log
     la, bw, shift, den, factor = kernels._recompute_readout_statistics(
-        q, gate, keys, p, e, bl, blend,
+        q, gate, keys, p, e, bl, blend, bf16_inputs=bf16_inputs,
     )
     return BackwardWorkspaces(
         PrefillWorkspaces(bm, bl, lm, ll, p, e, cd),
@@ -258,6 +258,7 @@ def chunk_log_state_gla_bwd(
         kernels._matrix_readout_dqk[(N, B * HQ)](
             q, *aux.keys, aux.pair_scale, s, row_den, dq if need_q else None, kp,
             T, HQ, HS, D, max(16, triton.next_power_of_2(D)),
+            PREC="tf32" if bf16_features else "tf32x3",
             num_warps=8 if D >= 128 else 4, num_stages=1,
         )
     dvs = None
@@ -290,7 +291,7 @@ def chunk_log_state_gla_bwd(
                 D,
                 V,
                 sum_f,
-                VK=sum_k, UV=uv, VV=vv, PIPE=pipeline, PREC=precision, num_warps=sum_w, ValueScale=value_scale,
+                VK=sum_k, UV=uv, VV=vv, PIPE=pipeline, PREC="bf16" if bf16_features else precision, num_warps=sum_w, ValueScale=value_scale,
             )
 
         if need_v:
@@ -307,7 +308,7 @@ def chunk_log_state_gla_bwd(
                 BT=64,
                 BQ=value_query_tile,
                 BD=max(16, triton.next_power_of_2(D)),
-                BV=64, PREC=value_precision,
+                BV=64, PREC="bf16" if bf16_features else value_precision,
                 num_warps=4,
             )
     if need_q or need_k:

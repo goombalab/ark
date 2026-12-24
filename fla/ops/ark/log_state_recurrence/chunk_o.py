@@ -22,7 +22,7 @@ from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language import BlockedLayout, SliceLayout
 
 from fla.utils import host_cdiv
-from fla.ops.utils.dot import dot_fp32_fp32
+from fla.ops.utils.dot import dot_with_precision
 from .prefill_types import KeyScales
 
 
@@ -451,8 +451,8 @@ def grouped_score_tile(query_weights, key_weights, SCORE_PRECISION: tl.constexpr
             "cvt.rn.tf32.f32 $0, $1;", "=f,f", [key_weights],
             dtype=tl.float32, is_pure=True, pack=1,
         )
-    if SCORE_PRECISION == "nine":
-        return dot_fp32_fp32(query_weights, key_weights)
+    if SCORE_PRECISION == "bf16" or SCORE_PRECISION == "bf16x3" or SCORE_PRECISION == "nine":
+        return dot_with_precision(query_weights, key_weights, SCORE_PRECISION)
     if SCORE_PRECISION == "ieee":
         return tl.dot(query_weights, key_weights, input_precision="ieee")
     return tl.dot(query_weights, key_weights, input_precision="tf32")
@@ -472,7 +472,7 @@ def readout_weights_tile(q, W, Maxima, Group, Count, Gate, E, P, L, ci, base, sh
     mass = tl.zeros((BQ, BT), tl.float32)
     log_scale = tl.full((BQ, BT), -float("inf"), tl.float32)
     for group in tl.range(0, count, num_stages=1):
-        qw, kw, maximum = scaled_operands_tile(q, keys, labels, Maxima, ci, group, D, BD, BT, PREC == "nine")
+        qw, kw, maximum = scaled_operands_tile(q, keys, labels, Maxima, ci, group, D, BD, BT, PREC == "bf16x3" or PREC == "nine")
         product = grouped_score_tile(qw, tl.trans(kw), PREC)
         member = labels[None, :] == group
         mass = tl.where(member, product, mass)
@@ -491,7 +491,7 @@ def readout_weights_tile(q, W, Maxima, Group, Count, Gate, E, P, L, ci, base, sh
     boundary = tl.where(epoch[:, None] == 0, q + ell[None, :] + prefix[:, None], -float("inf"))
     peak = tl.maximum(tl.max(local, 1), tl.max(boundary, 1))
     shift = tl.where(peak == -float("inf"), 0., peak)
-    if PREC == "nine":
+    if PREC == "bf16x3" or PREC == "nine":
         factor = _exp_terms(tl.where(visible, log_scale, -float("inf")), decay, -shift[:, None], 0., 0., 0.)
         bw = _exp_terms(tl.where(epoch[:, None] == 0, q, -float("inf")),
                         ell[None, :], prefix[:, None], -shift[:, None], 0., 0.)
@@ -589,6 +589,7 @@ def chunk_log_state_fwd_o(
     if blended is None and attention_mean is not None:
         blended = torch.empty(output_shape, device=q.device, dtype=output_dtype)
 
+    score_precision = "ieee" if torch.float32 in (q.dtype, k.dtype) else "tf32"
     query_tile, value_tile = 64, min(128, values)
     query_view = TensorDescriptor.from_tensor(q, [1, query_tile, 1, features])
     state_view = TensorDescriptor.from_tensor(mean, [1, 1, 1, features, value_tile])
@@ -599,7 +600,7 @@ def chunk_log_state_fwd_o(
         attention_mean, attention_log_mass, blended, tokens,
         query_heads, state_heads, features, values, chunk_size, query_tile,
         value_tile, math.log(scale),
-        "ieee" if torch.float32 in (q.dtype, k.dtype) else "tf32",
+        score_precision,
         query_view, state_view, num_warps=8 if features >= 128 else 4, num_stages=1,
     )
     return out, log_mass, blended

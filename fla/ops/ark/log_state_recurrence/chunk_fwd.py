@@ -1,8 +1,8 @@
 """Normalized log-feature prefill with canonical (mean, log_mass) states.
 
 BF16 and FP32 Hopper values share the same matrix forward in training and
-inference. Key-weight operands use round-to-nearest TF32 for the score
-contractions. Decay prefixes, recurrent states and accumulation use FP32.
+inference. BF16 Q, K and V use TF32 scores and BF16x3 chunk summaries.
+Decay prefixes, recurrent states and accumulation use FP32.
 Backward reconstructs its own derivative statistics without changing forward.
 Unsupported value dtypes and devices are rejected; there is no serial fallback.
 """

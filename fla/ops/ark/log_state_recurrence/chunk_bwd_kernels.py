@@ -1,8 +1,7 @@
 """FP32 VJP for the original, frozen 64-token matrix prefill.
 
 All derivative-only statistics are reconstructed here, never in forward.
-Tensor-core contractions preserve FP32 operands with TF32x3 or BF16-component
-products and FP32 accumulation. Forward states are never changed.
+Tensor-core contractions use FP32 accumulation. Forward states are never changed.
 
 The complete 64-token causal matrix is reconstructed with the same scales
 as forward. The VJP contracts the scaled score gradients against the same
@@ -199,7 +198,8 @@ def _sum_products(a, b, axis: tl.constexpr):
 
 @triton.jit(do_not_specialize=["T"])
 def _matrix_readout_statistics(Q, Gate, W, Maxima, Group, Count, P, E, L, A, BW, Shift, Factor, Den,
-                               T, HQ: tl.constexpr, HS: tl.constexpr, D: tl.constexpr, BD: tl.constexpr):
+                               T, HQ: tl.constexpr, HS: tl.constexpr, D: tl.constexpr, BD: tl.constexpr,
+                               SCORE_PRECISION: tl.constexpr):
     chunk, bh = tl.program_id(0), tl.program_id(1)
     b, h = bh // HQ, bh % HQ
     sh = h // (HQ // HS)
@@ -210,7 +210,7 @@ def _matrix_readout_statistics(Q, Gate, W, Maxima, Group, Count, P, E, L, A, BW,
     q = tl.load(Q + addr, d[None, :] < D, -float("inf")).to(tl.float32)
     a, bw, shift, factor = readout_weights_tile(
         q, W, Maxima, Group, Count, Gate, E, P, L, frame * HS + sh,
-        frame * 64, sh, HS, D, BD, 64, 64, 0, "nine",
+        frame * 64, sh, HS, D, BD, 64, 64, 0, SCORE_PRECISION,
     )
     pair = (frame * HQ + h) * 4096 + t[:, None] * 64 + t[None, :]
     tl.store(A + pair, a)
@@ -362,7 +362,7 @@ def _supports_tma(tensor: torch.Tensor) -> bool:
     return torch.compiler.is_compiling() or type(tensor).__name__ in ("FakeTensor", "FunctionalTensor") or tensor.data_ptr() % 16 == 0
 
 
-def _recompute_readout_statistics(q, gate, keys, prefix, epoch, ell, blend=None):
+def _recompute_readout_statistics(q, gate, keys, prefix, epoch, ell, blend=None, *, bf16_inputs=False):
     B, T, HQ, D = q.shape
     HS = gate.shape[2]
     n = T // 64
@@ -374,6 +374,7 @@ def _recompute_readout_statistics(q, gate, keys, prefix, epoch, ell, blend=None)
     _matrix_readout_statistics[(n, B * HQ)](
         q, gate, *keys, prefix, epoch, ell, la, bw, shift, factor, den,
         T, HQ, HS, D, max(16, tr.next_power_of_2(D)),
+        SCORE_PRECISION="bf16x3" if bf16_inputs else "nine",
         num_warps=8 if D >= 128 else 4, num_stages=1,
     )
     if blend is None:
@@ -861,7 +862,8 @@ def chunk_log_state_bwd_kernel_dv_boundary(
 
 @triton.jit(do_not_specialize=["T"])
 def _matrix_readout_dqk(Q, W, Maxima, Group, Count, Factor, S, Den, DQ, DK,
-                        T, HQ: tl.constexpr, HS: tl.constexpr, D: tl.constexpr, BD: tl.constexpr):
+                        T, HQ: tl.constexpr, HS: tl.constexpr, D: tl.constexpr, BD: tl.constexpr,
+                        PREC: tl.constexpr):
     chunk, bh = tl.program_id(0), tl.program_id(1)
     b, h = bh // HQ, bh % HQ
     frame = b.to(tl.int64) * (T // 64) + chunk
@@ -884,9 +886,9 @@ def _matrix_readout_dqk(Q, W, Maxima, Group, Count, Factor, S, Den, DQ, DK,
         # The factor already masks noncausal pairs and resets. Columns
         # belong to exactly one group, so dK needs no inter-group sum.
         if DQ is not None:
-            dq += qw * dot_with_precision(ds, kw, "tf32x3")
+            dq += qw * dot_with_precision(ds, kw, PREC)
         if DK is not None:
-            part = kw * dot_with_precision(tl.trans(ds), qw, "tf32x3")
+            part = kw * dot_with_precision(tl.trans(ds), qw, PREC)
             dk = tl.where(labels[:, None] == group, part, dk)
     if DQ is not None:
         tl.store(DQ + ix, tl.load(DQ + ix, d[None, :] < D, 0.) + dq, d[None, :] < D)
@@ -1070,7 +1072,9 @@ def _dA_contract(U,V,H,S,DQ,T,HQ:tl.constexpr,HS:tl.constexpr,D:tl.constexpr,DV:
         if LW is not None:
             ub = _mul_rn(ub.to(tl.float32), _load_cotangent_scale(Exp,b*HS+sh))
         av=_scale_loaded_value(av,ValueScale,b*HS+sh)
-        if DIRECT_ACC:
+        if PREC == "bf16":
+            dot = tl.dot(ub.to(tl.bfloat16), (h_tile - av[:, None]).to(tl.bfloat16), acc=dot)
+        elif DIRECT_ACC:
             dot=tl.dot(ub.to(tl.float32),h_tile-av[:,None],acc=dot,input_precision=PREC)
         else:
             d_piece=dot_with_precision(ub,h_tile-av[:,None],PREC)
