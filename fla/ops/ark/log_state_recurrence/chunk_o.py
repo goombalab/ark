@@ -340,57 +340,57 @@ def chunk_log_state_fwd_kernel_o(
 
 
 @triton.jit
-def key_scales_kernel(K, Route, Weight, Maxima, Group, Count,
+def _wide_weight_tile(delta, BITS: tl.constexpr):
+    # Form 2**BITS * exp(delta) without flushing exp(delta) before scaling.
+    half = tl.exp(delta * 0.5) * (2.0 ** (BITS / 2))
+    return half * half
+
+
+@triton.jit
+def key_scales_kernel(K, Route, Weight, Maxima, Offset,
                       H: tl.constexpr, D: tl.constexpr, BD: tl.constexpr, BT: tl.constexpr):
-    # Partition routed keys by feature range alone. Decay and epoch never
-    # affect the contraction operands. Each iteration removes at least its
-    # seed key. In every occupied feature the weights lie in [exp(-32), 1].
     ci = tl.program_id(0).to(tl.int64)
     j, d = tl.arange(0, BT), tl.arange(0, BD)
     row = (ci // H * BT + j) * H + ci % H
     offset = (ci * BT + j[:, None]) * D + d[None, :]
     k = tl.load(K + row[:, None] * D + d[None, :], d[None, :] < D, -float("inf")).to(tl.float32)
-    remaining = tl.load(Route + row).to(tl.int1)
-    labels = tl.full((BT,), -1, tl.int32)
-    weights = tl.zeros((BT, BD), tl.float32)
-    count = 0
-    seed = tl.min(tl.where(remaining, j, BT), 0)
-    while seed < BT:
-        pivot = tl.max(tl.where(j[:, None] == seed, k, -float("inf")), 0)
-        # A missing feature may only share a scale with other missing
-        # features. Equality handles the pair (-inf, -inf) exactly.
-        similar = (k == pivot[None, :]) | (tl.abs(k - pivot[None, :]) <= 16.)
-        selected = remaining & (tl.min(similar.to(tl.int32), 1) != 0)
-        peak = tl.max(tl.where(selected[:, None], k, -float("inf")), 0)
-        tl.store(Maxima + (ci * BT + count) * D + d, peak, d < D)
-        shift = tl.where(peak == -float("inf"), 0., peak)
-        delta = tl.where(selected[:, None], k - shift[None, :], -float("inf"))
-        weights = tl.where(selected[:, None], tl.exp(delta), weights)
-        labels = tl.where(selected, count, labels)
-        remaining = remaining & ~selected
-        count += 1
-        seed = tl.min(tl.where(remaining, j, BT), 0)
+    active = tl.load(Route + row).to(tl.int1)
+    k = tl.where(active[:, None], k, -float("inf"))
+    # Balance both ends of each feature's finite range before choosing
+    # row offsets. A later key can raise the maximum of a feature that
+    # an earlier key needs even when their row maxima are identical.
+    top = tl.max(k, 0)
+    bottom = tl.min(tl.where(k == -float("inf"), float("inf"), k), 0)
+    midpoint = 0.5 * tl.where(top == -float("inf"), 0., top) + 0.5 * tl.where(bottom == float("inf"), 0., bottom)
+    offset_k = tl.max(k - midpoint[None, :], 1)
+    k_row = tl.where(offset_k == -float("inf"), 0., offset_k)
+    centered = k - k_row[:, None]
+    peak = tl.max(centered, 0)
+    tl.store(Maxima + ci * D + d, peak, d < D)
+    tl.store(Offset + ci * BT + j, offset_k)
+    k_col = tl.where(peak == -float("inf"), 0., peak)
+    if K.dtype.element_ty == tl.float32:
+        weights = _exp_terms(k, -k_row[:, None], -k_col[None, :], 0., 0., 0., MASS_SHIFT=44)
+    else:
+        weights = _wide_weight_tile(centered - k_col[None, :], 44)
     tl.store(Weight + offset, weights, d[None, :] < D)
-    tl.store(Group + ci * BT + j, labels)
-    tl.store(Count + ci, count)
 
 
 def key_scales(k, route, chunk_size):
     batch, length, heads, features = k.shape
     chunks = batch * (length // chunk_size) * heads
     weights = k.new_empty((chunks, chunk_size, features), dtype=torch.float32)
-    maxima = torch.empty_like(weights)
-    groups = k.new_empty((chunks, chunk_size), dtype=torch.int32)
-    counts = k.new_empty((chunks,), dtype=torch.int32)
+    maxima = weights.new_empty((chunks, features))
+    offsets = weights.new_empty((chunks, chunk_size))
     key_scales_kernel[(chunks,)](
-        k, route, weights, maxima, groups, counts, heads, features,
+        k, route, weights, maxima, offsets, heads, features,
         max(16, triton.next_power_of_2(features)), chunk_size, num_warps=4,
     )
-    return KeyScales(weights, maxima, groups, counts)
+    return KeyScales(weights, maxima, offsets)
 
 
 @triton.jit
-def _exp_terms(a, b, c, d, e, f, MASS_SHIFT: tl.constexpr = 0):
+def _exp_terms(a, b, c, d, e, f, MASS_SHIFT: tl.constexpr = 0, ACCURATE: tl.constexpr = True):
     high = a
     low = tl.full(a.shape, 0.0, tl.float32)
     for term in tl.static_range(5):
@@ -402,7 +402,10 @@ def _exp_terms(a, b, c, d, e, f, MASS_SHIFT: tl.constexpr = 0):
         high = total
     # Halving keeps exp2 away from its subnormal flush range. Explicit RN
     # products preserve representable subnormals when reconstructing exp(high).
-    half = tl.exp(high * 0.5) * (2.0 ** (MASS_SHIFT / 2))
+    if MASS_SHIFT and ACCURATE:
+        half = libdevice.exp(high * 0.5) * (2.0 ** (MASS_SHIFT / 2))
+    else:
+        half = tl.exp(high * 0.5) * (2.0 ** (MASS_SHIFT / 2))
     whole = tl.inline_asm_elementwise(
         "mul.rn.f32 $0, $1, $1;",
         constraints="=f,f",
@@ -411,7 +414,7 @@ def _exp_terms(a, b, c, d, e, f, MASS_SHIFT: tl.constexpr = 0):
         is_pure=True,
         pack=1,
     )
-    if MASS_SHIFT:
+    if MASS_SHIFT and ACCURATE:
         # Use the full-accuracy exponential in its normal range. Squaring the
         # half exponential is needed only to avoid underflow of tiny masses.
         whole = tl.where(high > -80.0, libdevice.exp(high) * (2.0 ** MASS_SHIFT), whole)
@@ -429,29 +432,27 @@ def _exp_terms(a, b, c, d, e, f, MASS_SHIFT: tl.constexpr = 0):
 
 
 @triton.jit
-def scaled_operands_tile(q, keys, labels, Maxima, ci, group, D: tl.constexpr,
-                         BD: tl.constexpr, BT: tl.constexpr, GRAD: tl.constexpr):
+def scaled_query_tile(q, Maxima, ci, D: tl.constexpr, BD: tl.constexpr, PRECISE: tl.constexpr):
     d = tl.arange(0, BD)
-    peak = tl.load(Maxima + (ci * BT + group) * D + d, d < D, -float("inf"))
+    peak = tl.load(Maxima + ci * D + d, d < D, -float("inf"))
     scores = q + peak[None, :]
     maximum = tl.max(scores, 1)
     shift = tl.where(maximum == -float("inf"), 0., maximum)
-    if GRAD:
-        qw = _exp_terms(q, peak[None, :], -shift[:, None], 0., 0., 0.)
+    if PRECISE:
+        qw = _exp_terms(q, peak[None, :], -shift[:, None], 0., 0., 0., MASS_SHIFT=44)
     else:
-        qw = tl.exp(scores - shift[:, None])
-    kw = tl.where(labels[:, None] == group, keys, 0.)
-    return qw, kw, maximum
+        qw = _wide_weight_tile(scores - shift[:, None], 44)
+    return qw, maximum
 
 
 @triton.jit
-def grouped_score_tile(query_weights, key_weights, SCORE_PRECISION: tl.constexpr):
+def score_tile(query_weights, key_weights, SCORE_PRECISION: tl.constexpr):
     if SCORE_PRECISION == "tf32":
         key_weights = tl.inline_asm_elementwise(
             "cvt.rn.tf32.f32 $0, $1;", "=f,f", [key_weights],
             dtype=tl.float32, is_pure=True, pack=1,
         )
-    if SCORE_PRECISION == "bf16" or SCORE_PRECISION == "bf16x3" or SCORE_PRECISION == "nine":
+    if SCORE_PRECISION == "bf16x3" or SCORE_PRECISION == "nine":
         return dot_with_precision(query_weights, key_weights, SCORE_PRECISION)
     if SCORE_PRECISION == "ieee":
         return tl.dot(query_weights, key_weights, input_precision="ieee")
@@ -459,24 +460,18 @@ def grouped_score_tile(query_weights, key_weights, SCORE_PRECISION: tl.constexpr
 
 
 @triton.jit
-def readout_weights_tile(q, W, Maxima, Group, Count, Gate, E, P, L, ci, base, sh,
+def readout_weights_tile(q, W, Maxima, Offset, Gate, E, P, L, ci, base, sh,
                          HS: tl.constexpr, D: tl.constexpr, BD: tl.constexpr,
                          BT: tl.constexpr, BQ: tl.constexpr, qi, PREC: tl.constexpr):
     t = qi * BQ + tl.arange(0, BQ)
     j, d = tl.arange(0, BT), tl.arange(0, BD)
     tok = (base + t) * HS + sh
     col = (base + j) * HS + sh
-    labels = tl.load(Group + ci * BT + j)
-    count = tl.load(Count + ci)
+    offset = tl.load(Offset + ci * BT + j)
     keys = tl.load(W + (ci * BT + j[:, None]) * D + d[None, :], d[None, :] < D, 0.)
-    mass = tl.zeros((BQ, BT), tl.float32)
-    log_scale = tl.full((BQ, BT), -float("inf"), tl.float32)
-    for group in tl.range(0, count, num_stages=1):
-        qw, kw, maximum = scaled_operands_tile(q, keys, labels, Maxima, ci, group, D, BD, BT, PREC == "bf16x3" or PREC == "nine")
-        product = grouped_score_tile(qw, tl.trans(kw), PREC)
-        member = labels[None, :] == group
-        mass = tl.where(member, product, mass)
-        log_scale = tl.where(member, maximum[:, None], log_scale)
+    qw, maximum = scaled_query_tile(q, Maxima, ci, D, BD, PREC == "nine")
+    mass = score_tile(qw, tl.trans(keys), PREC)
+    log_scale = maximum[:, None] + offset[None, :]
 
     # Form g[j+1] + ... + g[i] directly. The reverse inclusive scan
     # avoids subtracting two nearly equal large decay prefixes.
@@ -492,17 +487,35 @@ def readout_weights_tile(q, W, Maxima, Group, Count, Gate, E, P, L, ci, base, sh
     peak = tl.maximum(tl.max(local, 1), tl.max(boundary, 1))
     shift = tl.where(peak == -float("inf"), 0., peak)
     if PREC == "bf16x3" or PREC == "nine":
-        factor = _exp_terms(tl.where(visible, log_scale, -float("inf")), decay, -shift[:, None], 0., 0., 0.)
+        factor = _exp_terms(tl.where(visible, maximum[:, None], -float("inf")), offset[None, :], decay, -shift[:, None], 0., 0.,
+                            MASS_SHIFT=24, ACCURATE=PREC == "nine")
         bw = _exp_terms(tl.where(epoch[:, None] == 0, q, -float("inf")),
-                        ell[None, :], prefix[:, None], -shift[:, None], 0., 0.)
+                        ell[None, :], prefix[:, None], -shift[:, None], 0., 0.,
+                        MASS_SHIFT=112, ACCURATE=PREC == "nine")
     else:
-        factor = tl.exp(local - shift[:, None])
-        bw = tl.exp(boundary - shift[:, None])
-    return mass * factor, bw, shift, factor
+        factor = _wide_weight_tile(local - shift[:, None], 24)
+        bw = _wide_weight_tile(boundary - shift[:, None], 112)
+    # Q and K carry 44 bits each. The pair factor needs 24 more to
+    # keep small relative weights normal. Remove all 112, keeping 32 bits
+    # of headroom for small rows before BF16 conversion and division.
+    local_mass = mass * factor
+    largest = tl.maximum(tl.max(local_mass, 1), tl.max(bw, 1))
+    exponent = (largest.to(tl.int32, bitcast=True) >> 23) - 127
+    exponent = tl.where(largest > 0., tl.minimum(112, tl.maximum(-126, exponent + 32)), 112)
+    gain = ((127 - exponent) << 23).to(tl.float32, bitcast=True)
+    old_shift = shift
+    power = (exponent - 112).to(tl.float32)
+    shift = old_shift + power * 0.6931471805599453
+    if PREC == "nine":
+        # Correct the rounding of the log shift in the FP32 VJP. Split
+        # ln(2) so the leading product is exact for these integer powers.
+        residual = ((old_shift - shift) + power * 0.693145751953125) + power * 1.4286068203094172e-6
+        gain *= 1. + residual
+    return local_mass * gain[:, None], bw * gain[:, None], shift, factor * gain[:, None]
 
 
 @triton.jit(do_not_specialize=["T"])
-def matrix_readout_kernel(Gate, W, Maxima, Group, Count, P, E, L, V, O, OL, AM, AL, Blend, T,
+def matrix_readout_kernel(Gate, W, Maxima, Offset, P, E, L, V, O, OL, AM, AL, Blend, T,
                           HQ: tl.constexpr, HS: tl.constexpr, D: tl.constexpr, DV: tl.constexpr,
                           BT: tl.constexpr, BQ: tl.constexpr, BV: tl.constexpr,
                           LS: tl.constexpr, SCORE_PRECISION: tl.constexpr, QueryView, StateView):
@@ -532,7 +545,7 @@ def matrix_readout_kernel(Gate, W, Maxima, Group, Count, P, E, L, V, O, OL, AM, 
         need_log = use_attention
     q = QueryView.load([b, chunk * BT + qi * BQ, h, 0]).reshape(BQ, D).to(tl.float32)
     w, b_w, peak, _ = readout_weights_tile(
-        q, W, Maxima, Group, Count, Gate, E, P, L, ci, base, sh, HS, D, D, BT, BQ, qi, SCORE_PRECISION,
+        q, W, Maxima, Offset, Gate, E, P, L, ci, base, sh, HS, D, D, BT, BQ, qi, SCORE_PRECISION,
     )
     lm = tl.full((BQ,), -float("inf"), tl.float32)
     if need_log:

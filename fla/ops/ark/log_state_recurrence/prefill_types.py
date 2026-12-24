@@ -37,8 +37,7 @@ class PrefillResult(NamedTuple):
 class KeyScales(NamedTuple):
     weights: torch.Tensor
     maxima: torch.Tensor
-    groups: torch.Tensor
-    counts: torch.Tensor
+    offsets: torch.Tensor
 
 
 class BackwardWorkspaces(NamedTuple):
