@@ -16,7 +16,6 @@ from .routing import routing_masks_from_logits
 from .qk_normalization import normalize_ark, normalize_for_cache_append
 from .packed_forgetting_attention.pack_kv import (
     _can_fuse_pack,
-    _launch_fused_pack_kv,
     _launch_fused_unpack_kv,
     compress_kv,
 )
@@ -34,16 +33,6 @@ def _inference_mode_enabled() -> bool:
     return torch.is_inference_mode_enabled()
 
 
-def eager_training_chunk_bounds(length):
-    chunks, remainder = divmod(length, EAGER_TRAINING_SHAPE.chunk_size)
-    if remainder:
-        return None
-    for bounds in (EAGER_TRAINING_SHAPE.short_bounds, (48, 64)):
-        if bounds[0] <= chunks <= bounds[1]:
-            return bounds
-    return None
-
-
 def enable_eager_cuda_launchers(
     hidden_states, config, *, training, use_cache, output_attentions, gradient_checkpointing,
 ):
@@ -56,25 +45,13 @@ def enable_eager_cuda_launchers(
         and not gradient_checkpointing
         and config.feature_map == "1+elu"
         and (config.num_heads, config.num_kv_heads, config.head_qk_dim) == (20, 4, 128)
-        and hidden_states.shape[0] == 1
         and hidden_states.shape[-1] == 2560
-        and eager_training_chunk_bounds(hidden_states.shape[1]) is not None
+        and EAGER_TRAINING_SHAPE.matches(hidden_states)
         and torch.is_autocast_enabled("cuda")
         and torch.get_autocast_dtype("cuda") == torch.bfloat16
     ):
         return eager_cuda_launchers.scope(hidden_states, EAGER_TRAINING_SHAPE)
     return nullcontext()
-
-
-def _eager_training_dimensions(operands, length):
-    chunk_size = EAGER_TRAINING_SHAPE.chunk_size
-    chunks = length // chunk_size
-    return tuple(
-        (1, chunk_size) if value is not None and value.ndim > 1 and value.shape[1] == length
-        else (1, 1) if value is not None and value.ndim > 1 and value.shape[1] == chunks
-        else None
-        for value in operands
-    )
 
 
 class GradientNeeds(NamedTuple):
@@ -100,7 +77,8 @@ def _joint_backward(saved, grad, scale, layer_idx, strict, needs):
     tensors = iter(saved)
     sparse = pc.BackwardState.from_tensors(tensors)
     recurrent = matrix.BackwardState.from_tensors(tensors)
-    need_packed = needs.q or needs.k or needs.v or needs.log_cum
+    sparse_needs = pc.GradientNeeds(needs.q, needs.k, needs.v, needs.log_cum)
+    need_packed = any(sparse_needs)
     prepared = sparse.prepare() if need_packed else None
     recurrent_gradients = matrix.backward(
         recurrent, grad, length=sparse.q.shape[1], scale=scale,
@@ -112,7 +90,7 @@ def _joint_backward(saved, grad, scale, layer_idx, strict, needs):
         packed_rows=prepared,
     )
     sparse_gradients = (pc.backward(
-        sparse, None, recurrent_gradients.attention_log, scale=scale, prepared=prepared,
+        sparse, None, recurrent_gradients.attention_log, scale=scale, prepared=prepared, needs=sparse_needs,
     ) if need_packed else pc.Gradients(None, None, None, None))
     result = [sparse_gradients.q, sparse_gradients.k, sparse_gradients.v,
               None, None, sparse_gradients.log_cum, None, None,
@@ -161,7 +139,7 @@ def _attention_forward(
     q, k, v, indices, position, log_cum, valid, counts,
     q_feature, k_feature, value, gate, route, *, scale, layer_idx,
     strict_positive, output_fp32, output_final_state=False,
-    packed_log_cum=None, joint_backward=False, direct_launch=False,
+    packed_log_cum=None, joint_backward=False,
 ):
     """Own the sparse -> recurrent/blend sequence.
 
@@ -172,7 +150,7 @@ def _attention_forward(
     if joint_backward:
         packed_forward = (
             torch.ops.ark.packed_attn_fwd
-            if not direct_launch and (torch.compiler.is_compiling() or is_in_torch_dispatch_mode())
+            if torch.compiler.is_compiling() or is_in_torch_dispatch_mode()
             else pc.forward_for_backward
         )
         sparse = packed_forward(
@@ -189,7 +167,6 @@ def _attention_forward(
         output, recurrent = matrix.forward_for_backward(
             q_feature, k_feature, value, gate, route, sparse[0], sparse[1],
             scale=scale, layer_idx=layer_idx, strict=strict_positive, output_fp32=output_fp32,
-            direct_launch=direct_launch,
         )
         state = None
         mean, log_mass, row_max, inv_sum, saved_mean = sparse
@@ -213,48 +190,12 @@ def _attention_forward(
     return output, state, sparse[1], saved
 
 
-def _joint_attention_packed_forward(
-    q, k, v, position, log_cum, q_log, k_log, value, gate, route, retain_mask,
-    *, scale, layer_idx, strict, output_fp32,
-):
-    k, v, indices, valid, counts = _launch_fused_pack_kv(k, v, retain_mask, return_causal_counts=True)
-    output, _, _, (sparse, recurrent) = _attention_forward(
-        q, k, v, indices, position, log_cum, valid, counts, q_log, k_log, value, gate, route,
-        scale=scale, layer_idx=layer_idx, strict_positive=strict, output_fp32=output_fp32,
-        joint_backward=True, direct_launch=True,
-    )
-    return output, *sparse, *recurrent.tensors(), indices, counts
-
-
 class _JointAttention(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, k, v, indices, position, log_cum, valid, counts,
                 q_log, k_log, value, gate, route, scale, layer_idx, strict, output_fp32,
                 retain_mask=None):
         ctx.packs_kv = retain_mask is not None
-        ctx.native_backward = False
-        if (ctx.packs_kv and eager_cuda_launchers.active(q) and q.shape[-2:] == (20, 128)
-                and k.shape[-2:] == (4, 128) and v.shape[-2:] == (4, 128)
-                and q.dtype == k.dtype == v.dtype == torch.bfloat16
-                and strict and output_fp32 and log_cum is not None):
-            bounds = eager_training_chunk_bounds(q.shape[1])
-            if bounds is not None:
-                options = dict(scale=scale, layer_idx=None, strict=strict, output_fp32=output_fp32)
-                operands = (q, k, v, position, log_cum, q_log, k_log, value, gate, route, retain_mask)
-                if all(x.data_ptr() % 16 == 0 for x in operands):
-                    run = eager_cuda_launchers.launcher(
-                        ("joint_attention_forward", scale),
-                        lambda *values: _joint_attention_packed_forward(*values, **options),
-                        operands, _eager_training_dimensions(operands, q.shape[1]), bounds,
-                    )
-                    result = run(*operands) if run is not None else None
-                    if result is not None:
-                        ctx.input_length = k.shape[1]
-                        ctx.native_backward = bounds == EAGER_TRAINING_SHAPE.short_bounds
-                        ctx.save_for_backward(*result[1:])
-                        ctx.scale, ctx.layer_idx, ctx.strict = scale, layer_idx, strict
-                        ctx.set_materialize_grads(False)
-                        return result[0]
         if ctx.packs_kv:
             ctx.input_length = k.shape[1]
             k, v, indices, valid, counts = compress_kv(
@@ -281,32 +222,9 @@ class _JointAttention(torch.autograd.Function):
         if ctx.packs_kv:
             indices, counts = saved[-2:]
             saved = saved[:-2]
-        gradients = None
-        needs = tuple(ctx.needs_input_grad[:13])
-        if (ctx.native_backward and not torch.compiler.is_compiling() and not torch.is_grad_enabled()
-                and not is_in_torch_dispatch_mode() and not torch.cuda.is_current_stream_capturing()):
-            slots = tuple(i for i, need in enumerate(needs) if need)
-            if slots == (0, 1, 2, 5, 8, 9, 10, 11):
-                scale, strict = ctx.scale, ctx.strict
-
-                def backward_operation(incoming, *state):
-                    values = _joint_backward(state, incoming, scale, None, strict, needs)
-                    return tuple(values[i] for i in slots)
-
-                operands = (grad, *saved)
-                run = eager_cuda_launchers.launcher(
-                    ("joint_attention_backward", scale), backward_operation, operands,
-                    _eager_training_dimensions(operands, grad.shape[1]), eager_training_chunk_bounds(grad.shape[1]),
-                )
-                result = run(*operands) if run is not None else None
-                if result is not None:
-                    gradients = [None] * len(needs)
-                    for index, value in zip(slots, result, strict=True):
-                        gradients[index] = value
-        if gradients is None:
-            gradients = torch.ops.ark.attention_bwd(
-                list(saved), grad, ctx.scale, ctx.layer_idx, ctx.strict, list(needs),
-            )
+        gradients = torch.ops.ark.attention_bwd(
+            list(saved), grad, ctx.scale, ctx.layer_idx, ctx.strict, list(ctx.needs_input_grad[:13]),
+        )
         if ctx.packs_kv:
             unpack = (
                 torch.ops.ark.pack_kv_bwd

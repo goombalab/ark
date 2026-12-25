@@ -729,10 +729,10 @@ def layer_norm_bwd(
         raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
     # each program handles one group only
     NS = triton.cdiv(_CONV_MP_COUNT, G) * G
-    if is_rms_norm and G == 1 and D == 2560 and T >= 16 * NS and is_hopper_device(x.device):
+    if is_rms_norm and G == 1 and (BD <= 1024 or D == 2560) and T >= 16 * NS and is_hopper_device(x.device):
         # More independent row blocks give the full-width RMSNorm enough
         # work per SM while reducing each program's serial row loop.
-        NS *= 3
+        NS *= 4 if BD <= 1024 else 3
     BS = triton.cdiv(T, NS)
     GS = NS // G
 

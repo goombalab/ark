@@ -544,7 +544,7 @@ def test_log_feature_common_positive_gauge_preserves_mean_and_vjp(
         base_aux,
         grad_mean,
         grad_log,
-        q_log=q_log, raw_gate=raw_gate, linear_log=base_log, scale=scale,
+        q_log=q_log, raw_gate=raw_gate, scale=scale,
     )
     shifted_vjp = chunk_log_state_gla_bwd(
         shifted_k,
@@ -553,7 +553,7 @@ def test_log_feature_common_positive_gauge_preserves_mean_and_vjp(
         shifted_aux,
         grad_mean,
         grad_log,
-        q_log=shifted_q, raw_gate=raw_gate, linear_log=shifted_log, scale=scale,
+        q_log=shifted_q, raw_gate=raw_gate, scale=scale,
     )
     from tests.ark_low_precision_baseline import low_precision_log_feature_reference
 

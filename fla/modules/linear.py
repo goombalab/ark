@@ -38,7 +38,7 @@ except ImportError:
 
 from fla.debug_utils import debug_enabled
 from fla.ops.utils import eager_cuda_launchers
-from fla.ops.utils.matmul import matmul_fp32_bf16, matmul_tile, prepare_fp32_bf16_parts
+from fla.ops.utils.matmul import matmul_fp32_bf16, matmul_tile
 from fla.ops.utils.pack import pack_tensors_kernel
 from fla.utils import host_cdiv, is_hopper_device
 
@@ -1245,10 +1245,20 @@ def _packed_projection_forward(x, layout, params, packed=None, materialize_indic
         else:
             outputs = split_packed_outputs(ys, layout.widths, materialize_indices)
         return outputs, xb, wb
-    ys = torch.mm(xb.reshape(-1, xb.shape[-1]), wb.t(), out_dtype=torch.float32).reshape(*x.shape[:-1], -1)
-    if bias is None and layout.fp32_last and len(layout.widths) == 1 and layout.widths == layout.pads:
-        return (ys,), xb, wb
-    return finish_packed_outputs(ys, bias, layout.widths, layout.pads, layout.fp32_last), xb, wb
+    flat = xb.reshape(-1, xb.shape[-1])
+    # The unbiased FP32 gate already has its final dtype. Write it directly
+    # from GEMM instead of streaming it through the BF16 packing epilogue.
+    widths, pads = layout.widths, layout.pads
+    tail = ()
+    if layout.fp32_last and layout.bias_ids[-1] is None and widths[-1] == pads[-1]:
+        gate = torch.mm(flat, wb[-widths[-1]:].t(), out_dtype=torch.float32)
+        tail = (gate.reshape(*x.shape[:-1], widths[-1]),)
+        if len(widths) == 1:
+            return tail, xb, wb
+        widths, pads = widths[:-1], pads[:-1]
+    ys = torch.mm(flat, wb[:sum(pads)].t(), out_dtype=torch.float32).reshape(*x.shape[:-1], -1)
+    outputs = finish_packed_outputs(ys, bias, widths, pads, layout.fp32_last and not tail)
+    return outputs + tail, xb, wb
 
 
 @triton.jit(do_not_specialize=["rows"])
@@ -1285,9 +1295,7 @@ def _fp32_gradient_products(gradient, x, weight, need_input, need_weight, *,
         # Rounding the incoming FP32 gradient to BF16 here compounds
         # across residual blocks. Keep three more mantissa bits for dX
         # and add any other projection's contribution in FP32.
-        dx = matmul_fp32_bf16(
-            gradient, weight, existing=existing, token_axis=0, use_tf32=True,
-        ) if need_input else None
+        dx = matmul_fp32_bf16(gradient, weight, existing=existing) if need_input else None
         dw = None
         if need_weight:
             g = torch.empty(gradient.shape, device=gradient.device, dtype=torch.bfloat16)

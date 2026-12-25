@@ -330,8 +330,16 @@ def test_matrix_forward_fp32_prefix_storage_contract():
     assert aux[0].shape == (1, 2, 2, 64, 64)  # Two 64-token chunks.
     assert aux[4].dtype == torch.float32
     assert all(t.dtype != torch.float64 for t in aux)
-    # Derivative-only statistics are recomputed in backward.
-    assert len(aux) == 7  # No serial slots or empty derivative placeholders.
+    # Backward reuses the forward log scores. All eight slots hold real
+    # tensors, with no serial slots or empty derivative placeholders.
+    assert len(aux) == 8 and all(t.numel() for t in aux)
+    scores = aux.log_scores
+    assert scores.shape == (1, 128, 4, 64) and scores.dtype == torch.float32
+    causal = torch.ones(64, 64, device=q.device, dtype=torch.bool).tril()
+    active = route.unflatten(1, (2, 64)).repeat_interleave(2, dim=3).transpose(2, 3)
+    visible = active[:, :, None, :, :] & causal[:, None, :]
+    assert torch.equal(scores.isfinite(), visible.flatten(1, 2))
+    assert torch.equal(scores.isneginf(), ~visible.flatten(1, 2))
 
 
 @pytest.mark.parametrize("T,D", [(65, 16), (129, 128)])

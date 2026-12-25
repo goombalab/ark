@@ -44,7 +44,7 @@ def _bf16_truncate(x):
 
 
 @triton.jit
-def _three_term_product(probability, value, TRANSPOSE: tl.constexpr):
+def _three_term_product(probability, value):
     # Exact split: 8 + 8 + 8 significand bits cover the FP32 probability, and
     # individual normal-range BF16 products fit FP32; accumulation still rounds.
     # The caller scales exponent bands to avoid subnormal split components.
@@ -52,10 +52,6 @@ def _three_term_product(probability, value, TRANSPOSE: tl.constexpr):
     rem = probability - hi
     mid = _bf16_truncate(rem)
     lo = rem - mid
-    if TRANSPOSE:
-        return (tl.dot(value.T, hi.to(tl.bfloat16).T)
-                + tl.dot(value.T, mid.to(tl.bfloat16).T)
-                + tl.dot(value.T, lo.to(tl.bfloat16).T)).T
     return (tl.dot(hi.to(tl.bfloat16), value)
             + tl.dot(mid.to(tl.bfloat16), value)
             + tl.dot(lo.to(tl.bfloat16), value))
@@ -96,10 +92,7 @@ def _grouped_retained_scan_load_tile(
 
 @triton.jit
 def _grouped_retained_scan_tile(
-    logits, vb, lk, vm, lq, maxima, masses, acc, scale, VALUE_BF16: tl.constexpr, TRANSPOSE_PV: tl.constexpr = False,
-    ORDER_DECAY_TERMS: tl.constexpr = False,
-    INITIALIZE_SCAN_TILE: tl.constexpr = False,
-    first_tile=False,
+    logits, vb, lk, vm, lq, maxima, masses, acc, scale, VALUE_BF16: tl.constexpr,
 ):
     logits = logits * scale
     if VALUE_BF16:
@@ -107,41 +100,20 @@ def _grouped_retained_scan_tile(
         # Recover the low bits lost when subtracting cumulative logs.
         # Each instruction rounds explicitly; reassociation would erase
         # the error-free subtraction residual.
-        if ORDER_DECAY_TERMS:
-            # FastTwoSum with the larger-magnitude signed operand first.
-            query_first = tl.abs(lq[:, None]) >= tl.abs(lk[None, :])
-            large_term = tl.where(query_first, lq[:, None], -lk[None, :])
-            small_term = tl.where(query_first, -lk[None, :], lq[:, None])
-            recovered = tl.inline_asm_elementwise(
-                "sub.rn.f32 $0, $1, $2;", "=f,f,f", [decay, large_term],
-                dtype=tl.float32, is_pure=True, pack=1,
-            )
-            decay_error = tl.inline_asm_elementwise(
-                "sub.rn.f32 $0, $1, $2;", "=f,f,f", [small_term, recovered],
-                dtype=tl.float32, is_pure=True, pack=1,
-            )
-        else:
-            virtual_b = tl.inline_asm_elementwise("sub.rn.f32 $0, $1, $2;", "=f,f,f", [lq[:,None], decay], dtype=tl.float32, is_pure=True, pack=1)
-            reconstructed = tl.inline_asm_elementwise("add.rn.f32 $0, $1, $2;", "=f,f,f", [decay, virtual_b], dtype=tl.float32, is_pure=True, pack=1)
-            error_a = tl.inline_asm_elementwise("sub.rn.f32 $0, $1, $2;", "=f,f,f", [lq[:,None], reconstructed], dtype=tl.float32, is_pure=True, pack=1)
-            error_b = tl.inline_asm_elementwise("sub.rn.f32 $0, $1, $2;", "=f,f,f", [virtual_b, lk[None,:]], dtype=tl.float32, is_pure=True, pack=1)
-            decay_error = error_a + error_b
+        virtual_b = tl.inline_asm_elementwise("sub.rn.f32 $0, $1, $2;", "=f,f,f", [lq[:,None], decay], dtype=tl.float32, is_pure=True, pack=1)
+        reconstructed = tl.inline_asm_elementwise("add.rn.f32 $0, $1, $2;", "=f,f,f", [decay, virtual_b], dtype=tl.float32, is_pure=True, pack=1)
+        error_a = tl.inline_asm_elementwise("sub.rn.f32 $0, $1, $2;", "=f,f,f", [lq[:,None], reconstructed], dtype=tl.float32, is_pure=True, pack=1)
+        error_b = tl.inline_asm_elementwise("sub.rn.f32 $0, $1, $2;", "=f,f,f", [virtual_b, lk[None,:]], dtype=tl.float32, is_pure=True, pack=1)
+        decay_error = error_a + error_b
         decay_error = tl.where(vm & (tl.abs(decay_error) <= _MAX_DECAY_CORRECTION), decay_error, 0.)
         logits = tl.where(vm,logits+decay,-float('inf'))
     else:
         logits = tl.where(vm,logits+(lq[:,None]-lk[None,:]),-float("inf"))
     mc = tl.max(logits,1)
     mn = tl.maximum(maxima,mc)
-    if INITIALIZE_SCAN_TILE and first_tile:
-        # The first tile sees no prior mass. The new tile's rescaling is
-        # exp(0) for finite maxima, and follows the generic path's neutral
-        # and invalid behavior for empty and positive-infinite maxima.
-        alpha = tl.full(mc.shape, 0., tl.float32)
-        beta = tl.where(mc == float('inf'), float('nan'), (mc > -float('inf')).to(tl.float32))
-    else:
-        safe = tl.where(mn>-float('inf'),mn,0.)
-        alpha = tl.where(maxima>-float('inf'),libdevice.exp(maxima-safe),0.)
-        beta = tl.where(mc>-float('inf'),libdevice.exp(mc-safe),0.)
+    safe = tl.where(mn>-float('inf'),mn,0.)
+    alpha = tl.where(maxima>-float('inf'),libdevice.exp(maxima-safe),0.)
+    beta = tl.where(mc>-float('inf'),libdevice.exp(mc-safe),0.)
     p = tl.where(vm,libdevice.exp(logits-tl.where(mc>-float('inf'),mc,0.)[:,None]),0.)
     if VALUE_BF16:
         p = p * libdevice.exp(decay_error)
@@ -156,8 +128,8 @@ def _grouped_retained_scan_tile(
             args=[tl.where(large, 0., p), _SMALL_PROBABILITY_SCALE],
             dtype=tl.float32, is_pure=True, pack=1)
         vb16 = vb.to(tl.bfloat16)
-        product = _three_term_product(p_large, vb16, TRANSPOSE_PV)
-        product = product + _three_term_product(p_small, vb16, TRANSPOSE_PV) * _SMALL_PROBABILITY_INV_SCALE
+        product = _three_term_product(p_large, vb16)
+        product = product + _three_term_product(p_small, vb16) * _SMALL_PROBABILITY_INV_SCALE
     else:
         product = tl.dot(p, vb, input_precision="ieee")
     acc = acc*alpha[:,None] + product*beta[:,None]
@@ -226,10 +198,7 @@ def _grouped_retained_scan(
     # covers both endpoints of a score difference. Leave rounding headroom.
     SCORE_SPAN_FACTOR: tl.constexpr = 1.25,
     RECENT_UNDERFLOW_MARGIN: tl.constexpr = 128.,
-    TRANSPOSE_PV: tl.constexpr = False,
     ELIDE_NEUTRAL_PAYLOAD: tl.constexpr = False,
-    ORDER_DECAY_TERMS: tl.constexpr = False,
-    INITIALIZE_TMA_TAIL: tl.constexpr = False,
     OMIT_NEUTRAL_COMPACT_PARTITIONS: tl.constexpr = False,
     INDEX32: tl.constexpr = False,
     SCAN_WIDTH: tl.constexpr = 128,
@@ -425,7 +394,7 @@ def _grouped_retained_scan(
                 lk = tl.load(logk_cache + b*s_logk_cache_b + tt*s_logk_cache_t + hk*s_logk_cache_h)
                 vm = tl.broadcast_to(gg[:, None] < G_KV, (Q, BLOCK_TK))
                 maxima, masses, acc = _grouped_retained_scan_tile(
-                    tl.dot(q, kb), vb, lk, vm, lq, maxima, masses, acc, scale, True, TRANSPOSE_PV, ORDER_DECAY_TERMS,
+                    tl.dot(q, kb), vb, lk, vm, lq, maxima, masses, acc, scale, True,
                 )
 
             tail_start = start + full_tiles * BLOCK_TK
@@ -441,7 +410,7 @@ def _grouped_retained_scan(
                     k_cache, b, hk, tt, dd, valid, s_k_cache_b, s_k_cache_t, s_k_cache_h, s_k_cache_d, K,
                 )
                 maxima, masses, acc = _grouped_retained_scan_tile(
-                    tl.dot(q, kb), vb, lk, vm, lq, maxima, masses, acc, scale, True, TRANSPOSE_PV, ORDER_DECAY_TERMS, INITIALIZE_TMA_TAIL, full_tiles == 0,
+                    tl.dot(q, kb), vb, lk, vm, lq, maxima, masses, acc, scale, True,
                 )
         elif PIPELINE_STAGES is None or start < end:
             if RELEASE_AFTER_SETUP:
@@ -482,7 +451,7 @@ def _grouped_retained_scan(
                     else:
                         logits = tl.inline_asm_elementwise("add.rn.f32 $0, $1, $2;", constraints="=f,f,f", args=[logits,partial_logits], dtype=tl.float32, is_pure=True, pack=1)
                 maxima, masses, acc = _grouped_retained_scan_tile(
-                    logits, vb, lk, vm, lq, maxima, masses, acc, scale, v_cache.dtype.element_ty == tl.bfloat16, TRANSPOSE_PV, ORDER_DECAY_TERMS,
+                    logits, vb, lk, vm, lq, maxima, masses, acc, scale, v_cache.dtype.element_ty == tl.bfloat16,
                 )
         bhq = b*HQ+hh
         vi = vv//BV

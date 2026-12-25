@@ -94,32 +94,33 @@ def _validate_decode_attention(
     return kv_heads
 
 
-TMA_MIN_CAPACITY = {2: 2048, 4: 2048, 8: 2048, 16: 2048}
+TMA_MIN_CAPACITY = 2048
 
 
-def _omit_neutral_compact_partitions(batch, capacity):
-    return (
+class _CompactScan(NamedTuple):
+    recent_tiles: int
+    splits: int
+    elide_payload: bool
+    omit_partitions: bool
+
+
+def _compact_scan(batch, capacity, *, bounded, has_decay):
+    """Schedule a dense TMA cache with one decay stream per KV head."""
+    short = batch in (2, 8) and capacity <= 2312
+    if not (bounded or short or (has_decay and capacity < MIN_RETAINED_SCAN_CAPACITY)):
+        return None
+    elide = batch == 16 and 16384 <= capacity < 32768
+    smaller_window = elide or (batch == 8 and 16384 <= capacity < 65536)
+    omit = bounded and (
         batch == 8 and 16384 <= capacity <= 16648
         or batch == 16 and 8192 <= capacity <= 8456
     )
-
-
-def _use_single_merge_group(batch, capacity):
-    return (
-        batch == 8 and 2048 <= capacity <= 2312
-        or batch == 4 and 32768 <= capacity <= 33032
-    )
-
-
-def _short_readout_blend(batch: int, capacity: int) -> tuple[bool, bool]:
-    b16_mid = batch == 16 and 4096 <= capacity <= 4360
-    b16_short = batch == 16 and (1024 <= capacity <= 1288 or 2048 <= capacity <= 2312)
-    return b16_mid, b16_short
+    return _CompactScan(4 if smaller_window else 8, 3 if batch == 8 else 4, elide, omit)
 
 
 def _scan_schedule(
     batch, kv_heads, query_heads, key_dim, value_dim, capacity, *,
-    native_kv, contiguous_kv, capability, bfloat16, owned_causal_prefix=False,
+    native_kv, contiguous_kv, capability, bfloat16, owned_causal_prefix=False, fixed_short=False,
 ):
     """Return token tile, stages, warps, split budget/head, and partition cap.
 
@@ -129,13 +130,15 @@ def _scan_schedule(
     BF16 probability/value contraction uses the shared tensor-core scan.
     Long histories use the common capacity/parallelism schedule.
     """
+    if fixed_short:
+        return 64, 2, 4, 4, False
     grid = batch * kv_heads
     eligible = capability == (9, 0) and native_kv and contiguous_kv and query_heads // kv_heads <= 8
     padded_key = max(16, 1 << (key_dim - 1).bit_length())
     padded_value = min(128, 1 << (max(16, value_dim) - 1).bit_length())
     if (
         owned_causal_prefix and eligible and bfloat16 and batch in (2, 4, 16)
-        and capacity >= TMA_MIN_CAPACITY[batch]
+        and capacity >= TMA_MIN_CAPACITY
         and (query_heads, kv_heads, key_dim, value_dim) == (20, 4, 128, 128)
     ):
         # Small batches need more work per head to fill the GPU.
@@ -330,7 +333,92 @@ def prepare_log_decode_state(
     )
 
 
-def _fused_decode_step_logstate(
+class _DecodePlan(NamedTuple):
+    BK: int
+    BV: int
+    recurrent_warps: int
+    BLOCK_TK: int
+    pipeline_stages: int | None
+    scan_warps: int
+    per_head_splits: int
+    cap_partitions: bool
+    scan_width: int
+    can_overlap: bool
+    causal_prefix: bool
+    tuned_tma_scan: bool
+    bounded: bool
+    compact: _CompactScan | None
+    adaptive: bool
+
+
+def _decode_plan(q_scan, k_buf, v_buf, H, V, *, owned_cache, single_position,
+                 shared_decay, has_bound, has_decay, fp32_state):
+    B, HQ, K = q_scan.shape
+    capacity, HK = k_buf.shape[1:3]
+    capability = torch.cuda.get_device_capability(q_scan.device)
+    BK, BV, recurrent_warps = _recurrent_schedule(B, H, HQ, K, V, capability)
+    native_kv = q_scan.dtype == k_buf.dtype == v_buf.dtype and k_buf.element_size() == 2
+    contiguous_kv = k_buf.stride(-1) == v_buf.stride(-1) == 1
+    owned_causal_prefix = owned_cache and single_position
+    hopper_kv = capability == (9, 0) and native_kv and q_scan.dtype == torch.bfloat16
+    can_overlap = owned_causal_prefix and hopper_kv
+    full_width = hopper_kv and (HQ, HK, K, V) == (20, 4, 128, 128)
+    causal_prefix = owned_causal_prefix and full_width
+    short = 1024 <= capacity <= 1536
+    fixed_short = owned_cache and full_width and contiguous_kv and short and B in (2, 8)
+    BLOCK_TK, pipeline_stages, scan_warps, per_head_splits, cap_partitions = _scan_schedule(
+        B, HK, HQ, K, V, capacity,
+        native_kv=native_kv, contiguous_kv=contiguous_kv, capability=capability,
+        bfloat16=q_scan.dtype == torch.bfloat16, owned_causal_prefix=owned_causal_prefix,
+        fixed_short=fixed_short,
+    )
+    k_descriptor, v_descriptor = None, None
+    grouped_values = causal_prefix and fp32_state and H == 4
+    if grouped_values and short and B in (2, 4):
+        BV = 16
+    split_values = grouped_values and B in (1, 2, 4, 8) and 512 <= capacity <= 8192
+    scan_width = 128
+    if split_values:
+        scan_width = 32 if B >= 2 and capacity >= 4096 else 64
+    # The allocated history must fit one complete tile per scheduled split.
+    if owned_causal_prefix and capacity >= BLOCK_TK * per_head_splits:
+        k_descriptor, v_descriptor = _retained_kv_descriptors(
+            k_buf, v_buf, q_scan, tile=BLOCK_TK, capability=capability, scan_width=scan_width,
+        )
+    tuned_tma_scan = (
+        k_descriptor is not None and causal_prefix and B in (2, 4, 8, 16)
+        and capacity >= TMA_MIN_CAPACITY and k_buf.is_contiguous() and v_buf.is_contiguous()
+    )
+    bounded = has_bound and can_overlap and shared_decay
+    compact = _compact_scan(
+        B, capacity, bounded=bounded, has_decay=has_decay,
+    ) if tuned_tma_scan and shared_decay else None
+    if compact is not None:
+        per_head_splits, pipeline_stages = compact.splits, (2 if split_values else 1)
+    return _DecodePlan(
+        BK, BV, recurrent_warps, BLOCK_TK, pipeline_stages, scan_warps,
+        per_head_splits, cap_partitions, scan_width, can_overlap, causal_prefix,
+        tuned_tma_scan, bounded, compact, capacity > 512 and not fixed_short and compact is None,
+    ), k_descriptor, v_descriptor
+
+
+class _DecodeInputs(NamedTuple):
+    """Tensor order at the in-place custom-op boundary."""
+    q_feature_log: torch.Tensor
+    k_feature_log: torch.Tensor
+    v_linear: torch.Tensor
+    linear_route: torch.Tensor
+    logf_linear: torch.Tensor
+    q_attn: torch.Tensor
+    k_buf: torch.Tensor
+    v_buf: torch.Tensor
+    key_idx: torch.Tensor
+    q_pos_start: torch.Tensor
+    logf_cumsum: torch.Tensor
+    logk_buf: torch.Tensor
+
+
+def fused_decode_step_logstate(
     q_feature_log: torch.Tensor,
     k_feature_log: torch.Tensor,
     v_linear: torch.Tensor,
@@ -359,30 +447,46 @@ def _fused_decode_step_logstate(
     load_output_weights_early: bool = False,
     _recurrent_coefficients: Optional[RecurrentDecodeCoefficients] = None,
 ) -> tuple[torch.Tensor, LogArkState]:
-    """Decode one token while preserving the log linear-state contract."""
+    """Decode, optionally mutating the BF16 or FP32 recurrent state in place.
 
+    In-place failures after launch do not preserve the previous state. Callers
+    must discard/reconstruct that cache. A small log-mass snapshot prevents
+    cross-value-tile races; means are read and written directly, once per tile.
+    """
     if not isinstance(initial_state, LogArkState):
         raise TypeError("log-state decode requires LogArkState initial_state")
     if final_state_buffers is not None and not isinstance(final_state_buffers, LogArkState):
         raise TypeError("log-state decode requires LogArkState final_state_buffers")
 
-    tensors = (
-        q_feature_log,
-        k_feature_log,
-        v_linear,
-        logf_linear,
-        q_attn,
-        k_buf,
-        v_buf,
-        key_idx,
-        q_pos_start,
-        logf_cumsum,
-        logk_buf,
-        linear_route,
-        *((n_valid,) if n_valid is not None else ()),
-        initial_state.mean,
-        initial_state.log_mass,
+    inputs = _DecodeInputs(
+        q_feature_log, k_feature_log, v_linear, linear_route, logf_linear,
+        q_attn, k_buf, v_buf, key_idx, q_pos_start, logf_cumsum, logk_buf,
     )
+    if torch.compiler.is_compiling() and inplace_state:
+        if _recurrent_coefficients is not None:
+            raise ValueError("prepared recurrent coefficients require direct decode graph capture")
+        if final_state_buffers is not None:
+            raise ValueError("in-place decode cannot use output buffers")
+        if log_mass_scratch is None:
+            log_mass_scratch = torch.empty_like(initial_state.log_mass)
+        output = _log_decode_inplace(
+            list(inputs),
+            initial_state.mean,
+            initial_state.log_mass,
+            log_mass_scratch,
+            n_valid,
+            _retained_norm_bound,
+            attention_scale,
+            linear_scale,
+            _retained_cache_is_causal,
+            _retained_has_decay,
+            _snapshot_ready,
+            _append_released,
+            load_output_weights_early,
+        )
+        return output, initial_state
+
+    tensors = (*inputs, *((n_valid,) if n_valid is not None else ()), *initial_state)
     if not all(tensor.is_cuda for tensor in tensors):
         raise RuntimeError("log-state Ark decode is CUDA-only")
     if q_feature_log.ndim != 4 or q_feature_log.shape[1] != 1:
@@ -448,100 +552,26 @@ def _fused_decode_step_logstate(
     _validate_decode_inputs(q_log, k_log, gate, mean0, log0)
     output = torch.empty((B, HQ, V), device=q_attn.device, dtype=q_attn.dtype)
 
-    capability = torch.cuda.get_device_capability(q_attn.device)
-    BK, BV, recurrent_warps = _recurrent_schedule(B, H, HQ, K, V, capability)
-    BLOCK_D = max(16, host_next_power_of_2(K))
-    native_kv = q_attn.dtype == k_buf.dtype == v_buf.dtype and k_buf.element_size() == 2
-    contiguous_kv = k_buf.stride(-1) == v_buf.stride(-1) == 1
-    owned_causal_prefix = _retained_cache_is_causal and inplace_state and n_valid is not None and q_pos_start.ndim == 1
-    # With a short owned cache, four equal partitions give each KV head
-    # enough parallel work without allocating or computing split counts.
-    fixed_short = (
-        _retained_cache_is_causal and inplace_state and n_valid is not None
-        and capability == (9, 0) and native_kv and contiguous_kv
-        and q_attn.dtype == torch.bfloat16 and (HQ, HK, K, V) == (20, 4, 128, 128)
-        and B in (2, 8) and 1024 <= k_buf.shape[1] <= 1536
-    )
-    if fixed_short:
-        BLOCK_TK, pipeline_stages, scan_warps, per_head_splits, cap_partitions = 64, 2, 4, 4, False
-    else:
-        BLOCK_TK, pipeline_stages, scan_warps, per_head_splits, cap_partitions = _scan_schedule(
-            B, HK, HQ, K, V, k_buf.shape[1],
-            native_kv=native_kv, contiguous_kv=contiguous_kv, capability=capability,
-            bfloat16=q_attn.dtype == torch.bfloat16, owned_causal_prefix=owned_causal_prefix,
-        )
-    k_descriptor, v_descriptor = None, None
-    causal_prefix = (
-        owned_causal_prefix and capability == (9, 0) and native_kv and q_attn.dtype == torch.bfloat16
-        and (HQ, HK, K, V) == (20, 4, 128, 128)
-    )
-    if causal_prefix and mean0.dtype == torch.float32 and H == 4 and (
-        (B in (2, 4) and 1024 <= k_buf.shape[1] <= 1536)
-        or (B == 2 and 32768 <= k_buf.shape[1] <= 33032)
-    ):
-        # Use more independent value tiles when few requests occupy the GPU.
-        BV = 16
-    NV = host_cdiv(V, BV)
-    # Narrower value tiles expose more parallelism for the two BF16 bands.
     capacity = k_buf.shape[1]
-    split_values = (
-        causal_prefix and mean0.dtype == torch.float32 and H == 4
-        and B in (1, 2, 4, 8) and 512 <= capacity <= 8192
+    shared_decay = logf_cumsum.shape[2] == HK
+    plan, k_descriptor, v_descriptor = _decode_plan(
+        q_scan, k_buf, v_buf, H, V,
+        owned_cache=_retained_cache_is_causal and inplace_state and n_valid is not None,
+        single_position=q_pos_start.ndim == 1, shared_decay=shared_decay,
+        has_bound=_retained_norm_bound is not None, has_decay=_retained_has_decay,
+        fp32_state=mean0.dtype == torch.float32,
     )
-    scan_width = 128
-    if split_values:
-        scan_width = 32 if B >= 2 and capacity >= 4096 else 64
-    # The allocated history must fit one complete tile per scheduled split.
-    if owned_causal_prefix and k_buf.shape[1] >= BLOCK_TK * per_head_splits:
-        k_descriptor, v_descriptor = _retained_kv_descriptors(
-            k_buf, v_buf, q_scan, tile=BLOCK_TK, capability=capability, scan_width=scan_width,
-        )
-    # Keep the existing cutoff, merge, and overlap schedule independent of
-    # whether the retained scan can issue descriptor loads.
-    tuned_tma_scan = (
-        k_descriptor is not None and causal_prefix
-        and k_buf.shape[1] >= TMA_MIN_CAPACITY.get(B, math.inf)
-        and k_buf.is_contiguous() and v_buf.is_contiguous()
-    )
-    bounded = (
-        _retained_norm_bound is not None and owned_causal_prefix
-        and capability == (9, 0) and native_kv and q_attn.dtype == torch.bfloat16
-        and logf_cumsum.shape[2] == HK
-    )
-    # Keep the already tuned compact schedule. On other schedules, including
-    # newly eligible TMA layouts, omit only whole existing partitions.
-    compact_cutoff = bounded and tuned_tma_scan
-    whole_partitions = bounded and not compact_cutoff
-    recent_tiles = 0
-    elide_neutral_payload = False
-    short_compact_scan = (
-        tuned_tma_scan and logf_cumsum.shape[2] == HK
-        and B in (2, 8) and 2048 <= k_buf.shape[1] <= 2312
-    )
-    compact_scan = tuned_tma_scan and logf_cumsum.shape[2] == HK and (
-        compact_cutoff or short_compact_scan
-        or (_retained_has_decay and k_buf.shape[1] < MIN_RETAINED_SCAN_CAPACITY)
-    )
-    if compact_scan:
-        midrange_b8 = B == 8 and 16384 <= k_buf.shape[1] < 65536
-        elide_neutral_payload = B == 16 and 16384 <= k_buf.shape[1] < 32768
-        recent_tiles = 4 if midrange_b8 or elide_neutral_payload else 8
-        per_head_splits = 3 if B == 8 else 4
-    shared_query_decay = causal_prefix and recent_tiles > 0
-    if shared_query_decay:
-        # With smaller value panels, prefetch the next tile while both
-        # exponent bands of the current tile are being contracted.
-        pipeline_stages = 2 if split_values else 1
-    # The tuned long-context windows use fixed per-head splits to avoid
-    # rebuilding the same partition metadata for each tile.
-    adaptive = k_buf.shape[1] > 512 and not fixed_short and recent_tiles == 0
-    splits = per_head_splits * HK
-    merge_tile = (1 if splits <= 4 else 8) if adaptive else min(8, host_next_power_of_2(per_head_splits))
-    scratch_splits = splits if adaptive else per_head_splits
-    split_counts = torch.empty((B, HK), device=q_attn.device, dtype=torch.int32) if adaptive else None
-    m_part = torch.empty((scratch_splits, B * HQ, NV), device=q_attn.device, dtype=torch.float32)
+    value_tiles = host_cdiv(V, plan.BV)
+    split_values = plan.scan_width < 128
+    recent_tiles = plan.compact.recent_tiles if plan.compact else 0
+    elide_payload = plan.compact is not None and plan.compact.elide_payload
+    splits = plan.per_head_splits * HK
+    scratch_splits = splits if plan.adaptive else plan.per_head_splits
+    merge_tile = (1 if splits <= 4 else 8) if plan.adaptive else min(8, host_next_power_of_2(plan.per_head_splits))
+    split_counts = torch.empty((B, HK), device=q_attn.device, dtype=torch.int32) if plan.adaptive else None
+    m_part = torch.empty((scratch_splits, B * HQ, value_tiles), device=q_attn.device, dtype=torch.float32)
     l_part = torch.empty_like(m_part)
-    acc_part = torch.empty((scratch_splits, B * HQ, NV, BV), device=q_attn.device, dtype=torch.float32)
+    acc_part = torch.empty((scratch_splits, B * HQ, value_tiles, plan.BV), device=q_attn.device, dtype=torch.float32)
 
     # Dense batches of aligned token rows have aligned pitches at every capacity.
     kv_batch_scale = 16 if all(
@@ -550,28 +580,20 @@ def _fused_decode_step_logstate(
     ) else 1
     # PDL only changes the producer/consumer ordering. The retained scan's
     # causal shortcut, tile geometry and TMA eligibility are independent.
-    can_overlap = owned_causal_prefix and capability == (9, 0) and native_kv and q_attn.dtype == torch.bfloat16
-    dependent_launch = _snapshot_ready and can_overlap
-    release_after_setup = adaptive or tuned_tma_scan
+    dependent_launch = _snapshot_ready and plan.can_overlap
+    release_after_setup = plan.adaptive or plan.tuned_tma_scan
     if _recurrent_coefficients is not None and not dependent_launch:
         raise ValueError("prepared recurrent coefficients require an owned in-place log-state decode")
-    wait_for_append = _append_released and can_overlap
-    # For these dense owned caches, element offsets including padded
-    # token/head tails and split scratch fit in signed 32 bits.
-    narrow_offsets = tuned_tma_scan and (
-        (B in (2, 4) and 32768 <= capacity <= 33032)
-        or (B == 4 and 16384 <= capacity <= 16648)
-        or (B == 8 and 2048 <= capacity <= 2312)
-    )
+    wait_for_append = _append_released and plan.can_overlap
     index32 = (
-        (split_values or narrow_offsets) and logf_cumsum.shape[2] == HK
+        split_values and shared_decay
         and all(tensor.is_contiguous() and tensor.numel() < 2**27 for tensor in (
             q_scan, k_buf, v_buf, key_idx, q_pos_start, logf_cumsum, logk_buf,
             n_valid, m_part, l_part, acc_part,
         ))
     )
     # One grouped scan dataflow, tiled over query groups and value columns.
-    _grouped_retained_scan[(host_cdiv(V, scan_width), B * splits, host_cdiv(HQ // HK, 16))](
+    _grouped_retained_scan[(host_cdiv(V, plan.scan_width), B * splits, host_cdiv(HQ // HK, 16))](
         q_attn=q_scan,
         k_cache=k_buf,
         v_cache=v_buf,
@@ -629,62 +651,48 @@ def _fused_decode_step_logstate(
         G_KV=HQ // HK,
         K=K,
         V=V,
-        BV=BV,
-        BLOCK_TK=BLOCK_TK,
-        BLOCK_D=BLOCK_D,
+        BV=plan.BV,
+        BLOCK_TK=plan.BLOCK_TK,
+        BLOCK_D=max(16, host_next_power_of_2(K)),
         SPLITS=splits,
-        ADAPTIVE=adaptive,
-        T_K=k_buf.shape[1],
-        PIPELINE_STAGES=pipeline_stages,
-        CAP_PARTITIONS=cap_partitions,
+        ADAPTIVE=plan.adaptive,
+        T_K=capacity,
+        PIPELINE_STAGES=plan.pipeline_stages,
+        CAP_PARTITIONS=plan.cap_partitions,
         KV_BATCH_SCALE=kv_batch_scale,
         K_DESC=k_descriptor,
         V_DESC=v_descriptor,
         # Inductor needs explicit values for unused Triton arguments.
-        NORM_BOUND=_retained_norm_bound if bounded else None,
+        NORM_BOUND=_retained_norm_bound if plan.bounded else None,
         RECENT_TILES=recent_tiles,
-        WHOLE_PARTITIONS=whole_partitions,
+        WHOLE_PARTITIONS=plan.bounded and plan.compact is None,
         MERGE_TILE=merge_tile,
         LOG_STATE=log0,
         LOG_SNAPSHOT=state.log_mass_scratch,
         SNAPSHOT_LOG=inplace_state and not dependent_launch,
         USE_N_VALID=n_valid is not None,
-        CAUSAL_PREFIX=causal_prefix,
+        CAUSAL_PREFIX=plan.causal_prefix,
         INDEX32=index32,
-        SCAN_WIDTH=scan_width,
-        SHARED_QUERY_DECAY=shared_query_decay,
-        ORDER_DECAY_TERMS=B == 8 and short_compact_scan,
-        INITIALIZE_TMA_TAIL=tuned_tma_scan and B == 8 and short_compact_scan,
-        TRANSPOSE_PV=causal_prefix and B == 8 and (fixed_short or 4096 <= k_buf.shape[1] <= 4360),
+        SCAN_WIDTH=plan.scan_width,
+        SHARED_QUERY_DECAY=plan.compact is not None,
         RELEASE_READOUT=dependent_launch, WAIT_FOR_APPEND=wait_for_append,
         RELEASE_AFTER_SETUP=release_after_setup and dependent_launch,
         launch_pdl=dependent_launch or wait_for_append,
-        num_warps=scan_warps,
+        num_warps=plan.scan_warps,
         num_stages=3,
         # Separate FP32 score bias additions to retain the error budget.
         enable_fp_fusion=q_attn.dtype != torch.float32,
         # The tighter span regresses the four-request compact schedule.
         SCORE_SPAN_FACTOR=4. if B == 4 and recent_tiles else 1.25,
         # A gap of 108 covers FP32 exponential underflow with rounding headroom.
-        RECENT_UNDERFLOW_MARGIN=108. if B == 16 and recent_tiles and k_buf.shape[1] < 32768 else 128.,
-        OMIT_NEUTRAL_COMPACT_PARTITIONS=(
-            compact_cutoff and recent_tiles > 0 and not adaptive
-            and per_head_splits <= 8 and _omit_neutral_compact_partitions(B, k_buf.shape[1])
-        ),
-        ELIDE_NEUTRAL_PAYLOAD=elide_neutral_payload,
-        maxnreg=200 if recent_tiles and (
-            (B == 4 and 65536 <= k_buf.shape[1] <= 65800)
-            or (B == 16 and 16384 <= k_buf.shape[1] < 32768)
-        ) else None,
+        RECENT_UNDERFLOW_MARGIN=108. if B == 16 and recent_tiles and capacity < 32768 else 128.,
+        ELIDE_NEUTRAL_PAYLOAD=elide_payload,
+        OMIT_NEUTRAL_COMPACT_PARTITIONS=plan.compact is not None and plan.compact.omit_partitions,
     )
 
     read_log_mass = state.log_mass_scratch if inplace_state else log0
-    early_first_partial, shared_blend = (False, False)
-    if causal_prefix and dependent_launch and mean0.dtype == torch.float32:
-        early_first_partial, shared_blend = _short_readout_blend(B, k_buf.shape[1])
-    shared_readout = split_values or (B == 8 and short_compact_scan)
     # Each state tile is updated once and consumed by its full query group.
-    _grouped_recurrent_update_readout[(NV, B * H, 1)](
+    _grouped_recurrent_update_readout[(value_tiles, B * H, 1)](
         q_log,
         k_log,
         v_new,
@@ -739,18 +747,16 @@ def _fused_decode_step_logstate(
         K=K,
         V=V,
         G=HQ // H,
-        BK=BK,
-        BV=BV,
-        SPLITS=0 if adaptive else per_head_splits,
+        BK=plan.BK,
+        BV=plan.BV,
+        SPLITS=0 if plan.adaptive else plan.per_head_splits,
         MERGE_TILE=merge_tile,
-        ADAPTIVE=adaptive,
-        SINGLE_MERGE_GROUP=(
-            not adaptive and 0 < per_head_splits <= merge_tile and (split_values or _use_single_merge_group(B, capacity))
-        ),
+        ADAPTIVE=plan.adaptive,
+        SINGLE_MERGE_GROUP=split_values and not plan.adaptive and plan.per_head_splits <= merge_tile,
         INPLACE=inplace_state,
-        ELIDE_NEUTRAL_PAYLOAD=elide_neutral_payload,
-        INITIALIZE_FROM_FIRST=shared_readout or early_first_partial or elide_neutral_payload,
-        SHARE_BLEND_STATISTICS=shared_readout or shared_blend,
+        ELIDE_NEUTRAL_PAYLOAD=elide_payload,
+        INITIALIZE_FROM_FIRST=split_values or elide_payload,
+        SHARE_BLEND_STATISTICS=split_values,
         COEFF_PROB=None if _recurrent_coefficients is None else _recurrent_coefficients.probability,
         COEFF_FLAGS=None if _recurrent_coefficients is None else _recurrent_coefficients.flags,
         WAIT_FOR_SCAN=dependent_launch,
@@ -758,7 +764,7 @@ def _fused_decode_step_logstate(
         launch_pdl=dependent_launch or load_output_weights_early,
         split_counts=split_counts,
         HK=HK,
-        num_warps=recurrent_warps,
+        num_warps=plan.recurrent_warps,
         num_stages=1,
         debug=decode_validation_enabled(),
     )
@@ -766,6 +772,7 @@ def _fused_decode_step_logstate(
     return output[:, None], state.destination
 
 
+_fused_decode_step_logstate = fused_decode_step_logstate
 __all__ = ["fused_decode_step_logstate"]
 
 
@@ -806,107 +813,6 @@ def _log_decode_inplace_fake(
     inputs, mean, log_mass, scratch, n_valid, retained_bound, attention_scale, linear_scale,
     retained_cache_is_causal, retained_has_decay, snapshot_ready, append_released, load_output_weights_early,
 ):
-    q_attn, v = inputs[5], inputs[2]
+    decoded = _DecodeInputs(*inputs)
+    q_attn, v = decoded.q_attn, decoded.v_linear
     return q_attn.new_empty((q_attn.shape[0], 1, q_attn.shape[2], v.shape[-1]))
-
-
-def fused_decode_step_logstate(
-    q_feature_log: torch.Tensor,
-    k_feature_log: torch.Tensor,
-    v_linear: torch.Tensor,
-    linear_route: torch.Tensor,
-    logf_linear: torch.Tensor,
-    q_attn: torch.Tensor,
-    k_buf: torch.Tensor,
-    v_buf: torch.Tensor,
-    key_idx: torch.Tensor,
-    q_pos_start: torch.Tensor,
-    logf_cumsum: torch.Tensor,
-    logk_buf: torch.Tensor,
-    *,
-    attention_scale: float,
-    linear_scale: float,
-    initial_state: LogArkState,
-    final_state_buffers: Optional[LogArkState] = None,
-    n_valid: Optional[torch.Tensor] = None,
-    inplace_state: bool = False,
-    log_mass_scratch: Optional[torch.Tensor] = None,
-    _retained_cache_is_causal: bool = False,
-    _retained_has_decay: bool = False,
-    _retained_norm_bound: Optional[torch.Tensor] = None,
-    _snapshot_ready: bool = False,
-    _append_released: bool = False,
-    load_output_weights_early: bool = False,
-    _recurrent_coefficients: Optional[RecurrentDecodeCoefficients] = None,
-) -> tuple[torch.Tensor, LogArkState]:
-    """Decode, optionally mutating the BF16 or FP32 recurrent state in place.
-
-    In-place failures after launch do not preserve the previous state. Callers
-    must discard/reconstruct that cache. A small log-mass snapshot prevents
-    cross-value-tile races; means are read and written directly, once per tile.
-    """
-    if torch.compiler.is_compiling() and inplace_state:
-        if _recurrent_coefficients is not None:
-            raise ValueError("prepared recurrent coefficients require direct decode graph capture")
-        if not isinstance(initial_state, LogArkState):
-            raise TypeError("log-state decode requires LogArkState initial_state")
-        if final_state_buffers is not None:
-            raise ValueError("in-place decode cannot use output buffers")
-        if log_mass_scratch is None:
-            log_mass_scratch = torch.empty_like(initial_state.log_mass)
-        output = _log_decode_inplace(
-            [
-                q_feature_log,
-                k_feature_log,
-                v_linear,
-                linear_route,
-                logf_linear,
-                q_attn,
-                k_buf,
-                v_buf,
-                key_idx,
-                q_pos_start,
-                logf_cumsum,
-                logk_buf,
-            ],
-            initial_state.mean,
-            initial_state.log_mass,
-            log_mass_scratch,
-            n_valid,
-            _retained_norm_bound,
-            attention_scale,
-            linear_scale,
-            _retained_cache_is_causal,
-            _retained_has_decay,
-            _snapshot_ready,
-            _append_released,
-            load_output_weights_early,
-        )
-        return output, initial_state
-    return _fused_decode_step_logstate(
-        q_feature_log=q_feature_log,
-        k_feature_log=k_feature_log,
-        v_linear=v_linear,
-        linear_route=linear_route,
-        logf_linear=logf_linear,
-        q_attn=q_attn,
-        k_buf=k_buf,
-        v_buf=v_buf,
-        key_idx=key_idx,
-        q_pos_start=q_pos_start,
-        logf_cumsum=logf_cumsum,
-        logk_buf=logk_buf,
-        attention_scale=attention_scale,
-        linear_scale=linear_scale,
-        initial_state=initial_state,
-        final_state_buffers=final_state_buffers,
-        n_valid=n_valid,
-        inplace_state=inplace_state,
-        log_mass_scratch=log_mass_scratch,
-        _retained_cache_is_causal=_retained_cache_is_causal,
-        _retained_has_decay=_retained_has_decay,
-        _retained_norm_bound=_retained_norm_bound, _snapshot_ready=_snapshot_ready,
-        _append_released=_append_released,
-        load_output_weights_early=load_output_weights_early,
-        _recurrent_coefficients=_recurrent_coefficients,
-    )

@@ -219,7 +219,11 @@ def _packed_attn_inference_fake(
     )
 
 
-@torch.library.custom_op("ark::packed_attn_bwd", mutates_args=())
+@torch.library.custom_op("ark::packed_attn_bwd", mutates_args=(), schema=(
+    "(Tensor q, Tensor k, Tensor v, Tensor key_idx, Tensor q_pos_start, Tensor out, Tensor saved_max, "
+    "Tensor inv_sum, Tensor grad_out, Tensor? grad_log_norm, Tensor? logf_cumsum, Tensor? n_valid, "
+    "float scaling, bool[]? needs=None) -> (Tensor?, Tensor?, Tensor?, Tensor)"
+))
 def _packed_attn_bwd_op(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -234,7 +238,8 @@ def _packed_attn_bwd_op(
     logf_cumsum: Optional[torch.Tensor],
     n_valid: Optional[torch.Tensor],
     scaling: float,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    needs: Optional[list[bool]] = None,
+) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor], torch.Tensor]:
     dQ, dK, dV, d_log_cum = _launch_packed_attention_backward(
         q, k, v, key_idx, q_pos_start,
         out, saved_max,
@@ -243,6 +248,7 @@ def _packed_attn_bwd_op(
         n_valid=n_valid,
         logf_cumsum=logf_cumsum, inv_sum=inv_sum,
         output_dtypes=(q.dtype, k.dtype, v.dtype),
+        needs=GradientNeeds(*needs) if needs is not None else None,
     )
     if d_log_cum is None:
         d_log_cum = q.new_empty(0, dtype=torch.float32)
@@ -251,15 +257,16 @@ def _packed_attn_bwd_op(
 
 @_packed_attn_bwd_op.register_fake
 def _packed_attn_bwd_fake(q, k, v, key_idx, q_pos_start, out, saved_max, inv_sum,
-                        grad_out, grad_log_norm, logf_cumsum, n_valid, scaling):
+                        grad_out, grad_log_norm, logf_cumsum, n_valid, scaling, needs=None):
+    need_q, need_k, need_v, need_log = needs or (True, True, True, True)
     _validate_packed_attention_qkv_dtypes(q, k, v)
     B, T_q, H, D = q.shape
     _, T_k, H_k, _ = k.shape
     D_v = v.shape[-1]
-    dQ = q.new_empty((B, T_q, H, D))
-    dK = k.new_empty((B, T_k, H_k, D))
-    dV = v.new_empty((B, T_k, H_k, D_v))
-    if logf_cumsum is not None:
+    dQ = q.new_empty((B, T_q, H, D)) if need_q else None
+    dK = k.new_empty((B, T_k, H_k, D)) if need_k else None
+    dV = v.new_empty((B, T_k, H_k, D_v)) if need_v else None
+    if need_log and logf_cumsum is not None:
         d_log_cum = q.new_empty(logf_cumsum.shape, dtype=torch.float32)
     else:
         d_log_cum = q.new_empty(0, dtype=torch.float32)
@@ -290,9 +297,9 @@ def _packed_attn_backward(ctx, grad_out, grad_log_norm, _grad_saved_max, _grad_i
     dQ, dK, dV, d_log_cum = torch.ops.ark.packed_attn_bwd(
         q, k, v, key_idx, q_pos_start, out, saved_max, inv_sum,
         grad_out, grad_log_norm, logf_cumsum, n_valid,
-        ctx.scaling,
+        ctx.scaling, [ctx.needs_input_grad[i] for i in (0, 1, 2, 5)],
     )
-    d_logf_cumsum = d_log_cum if logf_cumsum is not None else None
+    d_logf_cumsum = d_log_cum if ctx.needs_input_grad[5] else None
     # Grad order matches op inputs:
     # (q, k, v, key_idx, q_pos_start, logf_cumsum, n_valid, scaling)
     return (dQ, dK, dV, None, None, d_logf_cumsum, None, None) + (None,) * (ctx.input_count - 8)
@@ -301,15 +308,6 @@ def _packed_attn_backward(ctx, grad_out, grad_log_norm, _grad_saved_max, _grad_i
 torch.library.register_autograd(
     "ark::packed_attn_fwd", _packed_attn_backward, setup_context=_packed_attn_setup_context
 )
-
-def _launch_meta(**kwargs):
-    # Provide fixed constexprs when running under the interpreter.
-    if USE_TRITON_INTERPRET:
-        kwargs.setdefault("BLOCK_Q", 64)
-        kwargs.setdefault("BLOCK_K", 64)
-        kwargs.setdefault("num_warps", 4)
-    return kwargs
-
 
 def _packed_attention_device_name(device: torch.device) -> str:
     if device.type != "cuda":
@@ -343,25 +341,6 @@ def _hopper_backward():
     return packed_backward_hopper
 
 
-def _packed_attention_launch_meta(
-    *,
-    block_q: int,
-    block_k: int,
-    num_warps: int,
-    num_stages: int,
-    block_d: int,
-    block_dv: int,
-):
-    return _launch_meta(
-        BLOCK_Q=block_q,
-        BLOCK_K=block_k,
-        BLOCK_D=block_d,
-        BLOCK_DV=block_dv,
-        num_warps=num_warps,
-        num_stages=num_stages,
-    )
-
-
 @lru_cache(maxsize=None)
 def _packed_attention_sm_count(device: torch.device) -> int:
     return torch.cuda.get_device_properties(device).multi_processor_count
@@ -375,61 +354,42 @@ def _packed_attention_fwd_launch_meta(
     dtype: torch.dtype | None = None,
     query_length: int | None = None,
     batch_heads: int | None = None,
+    profile=None,
+    single_tile_keys=None,
+    compact_registers=None,
+    small_training=False,
 ):
-    profile = _packed_attention_device_profile(device)
-    if dtype == torch.float32:
-        # Compensated FP32 contractions hold several operand components live.
-        # Single-token decode needs only the minimum 16-query tensor-core tile;
-        # a 64-query tile wastes masked products and spills at D128. Keep the
-        # key traversal and numerical operations unchanged.
-        return _packed_attention_launch_meta(
-            block_q=16 if query_length == 1 or max(block_d, block_dv) > 128 else 64,
-            block_k=32 if max(block_d, block_dv) > 128 else 64,
-            num_warps=4,
-            num_stages=2,
-            block_d=block_d,
-            block_dv=block_dv,
-        )
-    if profile == "GB300":
-        # Best measured GB300 full-model B=16 split-query setting:
-        # fwd128x256w8s3_dq128x64w4s3_dkdv64x64w4s3.
-        return _packed_attention_launch_meta(
-            block_q=128,
-            block_k=256,
-            num_warps=8,
-            num_stages=3,
-            block_d=block_d,
-            block_dv=block_dv,
-        )
-    # H100: reuse each 64-key tile across twice as many queries for the
-    # measured BF16 64-wide feature tiles. Keep the key-block order unchanged
-    # to preserve the online normalization and probability rounding. Wider
-    # feature tiles retain 64 queries: 128 queries regressed at D=V=128.
-    block_q = 128 if dtype == torch.bfloat16 and block_d == block_dv == 64 else 64
-    # Keep the same key-block order and kernel. A 64-query tile avoids
-    # masked work on short prompts and adds blocks when 128-query tiles
-    # supply at most one block per SM. Larger workloads retain query reuse.
-    if (
-        block_q == 128
-        and query_length is not None
-        and batch_heads is not None
-        and batch_heads * host_cdiv(query_length, 128) <= _packed_attention_sm_count(device)
-    ):
-        block_q = 64
-    return _packed_attention_launch_meta(
-        block_q=block_q,
-        block_k=64,
-        num_warps=4,
-        num_stages=3,
-        block_d=block_d,
-        block_dv=block_dv,
-    )
-
-
-
-
-
-
+    """Resolve the complete forward tile before building the launch grid."""
+    if profile is None:
+        profile = _packed_attention_device_profile(device)
+    wide = max(block_d, block_dv) > 128
+    if compact_registers is not None:
+        tile = 64, 32, 4, 2
+    elif single_tile_keys is not None:
+        stages = 2 if dtype == torch.float32 or (
+            profile == "H100" and dtype == torch.bfloat16 and block_d == block_dv == 128
+        ) else 3
+        tile = 64, host_next_power_of_2(single_tile_keys), 4, stages
+    elif small_training:
+        tile = 64, 32, 4, 3
+    elif dtype == torch.float32:
+        # Compensated FP32 contractions need smaller tiles for wide features.
+        tile = (16 if query_length == 1 or wide else 64), (32 if wide else 64), 4, 2
+    elif profile == "GB300":
+        tile = 128, 256, 8, 3
+    else:
+        # Wider query tiles reuse keys if the grid still fills the H100.
+        reuse = dtype == torch.bfloat16 and block_d == block_dv == 64
+        if reuse and query_length is not None and batch_heads is not None:
+            reuse = batch_heads * host_cdiv(query_length, 128) > _packed_attention_sm_count(device)
+        stages = 2 if dtype == torch.bfloat16 and block_d == block_dv == 128 else 3
+        tile = (128 if reuse else 64), 64, 4, stages
+    q, k, warps, stages = tile
+    meta = dict(BLOCK_Q=q, BLOCK_K=k, BLOCK_D=block_d, BLOCK_DV=block_dv,
+                num_warps=warps, num_stages=stages)
+    if compact_registers is not None:
+        meta["maxnreg"] = compact_registers
+    return meta
 
 
 def _ensure_contiguous(*tensors):
@@ -835,7 +795,6 @@ def _packed_attention_fwd_tile(
     USE_INT32_OFFSETS: tl.constexpr = False,
     OUT_DESC=None,
     PRODUCER_MIN_KEYS: tl.constexpr = 0,
-    REVERSE_QUERY_CTAS: tl.constexpr = False,
     COMPACT_DECAY_TILE: tl.constexpr = False,
     FULL_FEATURES: tl.constexpr = False,
     FULL_QUERIES: tl.constexpr = False,
@@ -1188,7 +1147,7 @@ def _packed_attention_fwd_kernel(
                 BLOCK_Q, BLOCK_K, BLOCK_D, BLOCK_DV, ROW_END, COUNT_HEADS, PACKED_LOG, PLB,
                 PLT, PLH, BATCH_STRIDE_SCALE, CENTER_DO, CENTER_MASKED, CENTER_DELTA,
                 CENTER_DQ, CENTER_DQLEN, CENTER_DQB, CENTER_DQT, CENTER_DQH, CENTER_DQD, SINGLE_TILE, USE_INT32_OFFSETS,
-                OUT_DESC, PRODUCER_MIN_KEYS, REVERSE_QUERY_CTAS, COMPACT_DECAY_TILE, True, True,
+                OUT_DESC, PRODUCER_MIN_KEYS, COMPACT_DECAY_TILE, True, True,
             )
         else:
             _packed_attention_fwd_tile(
@@ -1201,7 +1160,7 @@ def _packed_attention_fwd_kernel(
                 BLOCK_Q, BLOCK_K, BLOCK_D, BLOCK_DV, ROW_END, COUNT_HEADS, PACKED_LOG, PLB,
                 PLT, PLH, BATCH_STRIDE_SCALE, CENTER_DO, CENTER_MASKED, CENTER_DELTA,
                 CENTER_DQ, CENTER_DQLEN, CENTER_DQB, CENTER_DQT, CENTER_DQH, CENTER_DQD, SINGLE_TILE, USE_INT32_OFFSETS,
-                OUT_DESC, PRODUCER_MIN_KEYS, REVERSE_QUERY_CTAS, COMPACT_DECAY_TILE, False, False,
+                OUT_DESC, PRODUCER_MIN_KEYS, COMPACT_DECAY_TILE, False, False,
             )
     else:
         _packed_attention_fwd_tile(
@@ -1214,7 +1173,7 @@ def _packed_attention_fwd_kernel(
             BLOCK_Q, BLOCK_K, BLOCK_D, BLOCK_DV, ROW_END, COUNT_HEADS, PACKED_LOG, PLB,
             PLT, PLH, BATCH_STRIDE_SCALE, CENTER_DO, CENTER_MASKED, CENTER_DELTA,
             CENTER_DQ, CENTER_DQLEN, CENTER_DQB, CENTER_DQT, CENTER_DQH, CENTER_DQD, SINGLE_TILE, USE_INT32_OFFSETS,
-            OUT_DESC, PRODUCER_MIN_KEYS, REVERSE_QUERY_CTAS, COMPACT_DECAY_TILE, FULL_FEATURES, FULL_QUERIES,
+            OUT_DESC, PRODUCER_MIN_KEYS, COMPACT_DECAY_TILE, FULL_FEATURES, FULL_QUERIES,
         )
 
 
@@ -1372,6 +1331,8 @@ def _ark_bwd_dq_dk_dv(
     WIDE_INDEX: tl.constexpr = True,
     KEY_SINGLE_TILE: tl.constexpr = False,
     QUERY_FAST: tl.constexpr = False,
+    NEED_Q: tl.constexpr = True, NEED_K: tl.constexpr = True,
+    NEED_V: tl.constexpr = True, NEED_LOG: tl.constexpr = True,
 ):
     """Fused head-parallel sparse backward.
 
@@ -1523,10 +1484,12 @@ def _ark_bwd_dq_dk_dv(
                 grad_log = tl.load(GRAD_LOG + (b.to(index_type) * T_Q + q_offs) * HQ + hq, q_mask, 0.0)
                 ds += grad_log[:, None]
             ds = tl.where(allowed, ds, zero_f32)
-            dp = p * ds
+            # Round the score gradient before reducing it even when dQ,
+            # dK and dV are unused.
+            dp = libdevice.mul_rn(p, ds)
 
             dp_t = tl.trans(dp)
-            if HAS_LOGF:
+            if HAS_LOGF and NEED_LOG:
                 decay_heads = tl.arange(0, DECAY_HEADS)
                 for gh in tl.static_range(DECAY_HEADS):
                     head_mask = tl.full((BLOCK_Q,), True, tl.int1) if DECAY_HEADS == 1 else hq % G == gh
@@ -1572,10 +1535,11 @@ def _ark_bwd_dq_dk_dv(
                 else:
                     dq_part = _score_cotangent(dp,k_block)
             # Key partitions contribute to the same dQ rows via FP32 atomics.
-            tl.atomic_add(dq_ptr, dq_part, q_mask[:,None]&d_mask[None,:], sem="relaxed")
+            if NEED_Q:
+                tl.atomic_add(dq_ptr, dq_part, q_mask[:,None]&d_mask[None,:], sem="relaxed")
 
 
-        if HAS_LOGF:
+        if HAS_LOGF and NEED_LOG:
             gh = tl.arange(0, triton.next_power_of_2(G))
             base_k = (b*HQ+hk*G+gh)*T_K
             values = tl.where((gh == head_group)[:, None], tl.where(single_key, sum_dp_k_acc, sum_dp_k_acc + sum_dp_k_error), 0.)
@@ -1583,17 +1547,19 @@ def _ark_bwd_dq_dk_dv(
             if single_key:
                 tl.store(SUM_DP_K+BHK*G*T_K+base_k[:,None]+k_offs[None,:],tl.where((gh == head_group)[:,None],sum_dp_k_error,0.),((gh<G) if DECAY_PARTS == QUERY_SPLITS else (gh==head_group))[:,None]&k_mask[None,:])
         # Each partial output uses dense batch and key rows.
-        dk_acc = dk_acc * scaling_f32
-        dk_ptrs = DK + (b * tl.cast(T_K, index_type) + k_offs[:, None]) * tl.full((), stride_dkt, tl.int64 if stride_dkt >= 2**31 else index_type) + hk * tl.full((), stride_dkh, tl.int64 if stride_dkh >= 2**31 else index_type) + d_offs[None, :] * tl.full((), stride_dkd, tl.int64 if stride_dkd >= 2**31 else index_type)
-        if KV_PARTS < QUERY_SPLITS:
-            tl.atomic_add(dk_ptrs, dk_acc, mask=k_mask[:, None] & d_mask[None, :], sem="relaxed")
-        else:
-            tl.store(dk_ptrs, dk_acc, mask=k_mask[:, None] & d_mask[None, :])
-        dv_ptrs = DV + (b * tl.cast(T_K, index_type) + k_offs[:, None]) * tl.full((), stride_dvt, tl.int64 if stride_dvt >= 2**31 else index_type) + hk * tl.full((), stride_dvh, tl.int64 if stride_dvh >= 2**31 else index_type) + dv_offs[None, :] * tl.full((), stride_dvd, tl.int64 if stride_dvd >= 2**31 else index_type)
-        if KV_PARTS < QUERY_SPLITS:
-            tl.atomic_add(dv_ptrs, dv_acc, mask=k_mask[:, None] & dv_mask[None, :], sem="relaxed")
-        else:
-            tl.store(dv_ptrs, dv_acc, mask=k_mask[:, None] & dv_mask[None, :])
+        if NEED_K:
+            dk_acc = dk_acc * scaling_f32
+            dk_ptrs = DK + (b * tl.cast(T_K, index_type) + k_offs[:, None]) * tl.full((), stride_dkt, tl.int64 if stride_dkt >= 2**31 else index_type) + hk * tl.full((), stride_dkh, tl.int64 if stride_dkh >= 2**31 else index_type) + d_offs[None, :] * tl.full((), stride_dkd, tl.int64 if stride_dkd >= 2**31 else index_type)
+            if KV_PARTS < QUERY_SPLITS:
+                tl.atomic_add(dk_ptrs, dk_acc, mask=k_mask[:, None] & d_mask[None, :], sem="relaxed")
+            else:
+                tl.store(dk_ptrs, dk_acc, mask=k_mask[:, None] & d_mask[None, :])
+        if NEED_V:
+            dv_ptrs = DV + (b * tl.cast(T_K, index_type) + k_offs[:, None]) * tl.full((), stride_dvt, tl.int64 if stride_dvt >= 2**31 else index_type) + hk * tl.full((), stride_dvh, tl.int64 if stride_dvh >= 2**31 else index_type) + dv_offs[None, :] * tl.full((), stride_dvd, tl.int64 if stride_dvd >= 2**31 else index_type)
+            if KV_PARTS < QUERY_SPLITS:
+                tl.atomic_add(dv_ptrs, dv_acc, mask=k_mask[:, None] & dv_mask[None, :], sem="relaxed")
+            else:
+                tl.store(dv_ptrs, dv_acc, mask=k_mask[:, None] & dv_mask[None, :])
 
 
 
@@ -1843,10 +1809,11 @@ def _finalize_fused_backward(
     HEAD_DQ: tl.constexpr = False,
     SKIP_DQ: tl.constexpr = False,
     TAIL_DQ: tl.constexpr = False,
+    NEED_K: tl.constexpr = True, NEED_V: tl.constexpr = True,
 ):
     Q_BLOCKS = 0 if SKIP_DQ else tl.cdiv(tl.cast(TQ, tl.int64) * (B * HQ), max(1, QBLOCK // triton.next_power_of_2(D)))
-    NK = tl.cast(TK, tl.int64) * (B * HK * D)
-    NV = tl.cast(TK, tl.int64) * (B * HK * DV_DIM)
+    NK = tl.cast(TK, tl.int64) * (B * HK * D) if NEED_K else 0
+    NV = tl.cast(TK, tl.int64) * (B * HK * DV_DIM) if NEED_V else 0
     NP = tl.cast(TK, tl.int64) * (B * HQ) * tl.where(TK == 1, 2, 1) if HAS_LOG else 1
     R_BLOCKS = tl.cdiv(NK + NV + NP, RBLOCK) if QS > 1 else 0
     if SHARED_LOG and TK != 1 and tl.program_id(0)>=Q_BLOCKS+R_BLOCKS:
@@ -1948,49 +1915,39 @@ def _launch_packed_attention_forward(
     inv_sum = torch.empty_like(log_norm) if save_stats else None
     saved_mean = (torch.empty_like(out, dtype=torch.float32)
                   if save_stats and not remat_mean and output_dtype == torch.bfloat16 else None)
-    meta = _packed_attention_fwd_launch_meta(
-        query_length=T_q, batch_heads=BH, device=device,
-        block_d=BLOCK_D, block_dv=BLOCK_DV, dtype=Q.dtype,
-    )
-    # The bounded loop is software-pipelined. Two stages avoid the measured
-    # D128 regression on Hopper; D64 retains three stages and the same math.
-    if (
-        Q.dtype == torch.bfloat16 and BLOCK_D == BLOCK_DV == 128
-        and _packed_attention_device_profile(device) == "H100"
-    ):
-        meta["num_stages"] = 2
-    if (save_normalization and not has_logf and T_q >= 8192 and T_k <= 128
-            and Q.dtype == torch.bfloat16 and D == D_v == 64
-            and _packed_attention_device_profile(device) == "H100"):
-        meta.update(BLOCK_Q=64, BLOCK_K=32)
-    compact_decay_tile = (
-        D == D_v == 64 and has_logf
-        and Q.dtype == K.dtype == V.dtype == torch.bfloat16
-        and 129 <= T_k <= 320 and T_q >= 8192
-        and _packed_attention_device_profile(device) == "H100"
-    )
-    compact_training = compact_decay_tile and (saved_mean is not None or remat_mean or center is not None)
-    compact_inference = compact_decay_tile and center is None and not save_normalization
-    if compact_training or compact_inference:
-        max_registers = 96
-        if compact_inference:
-            if B == 1 and T_q % 64 != 0:
-                max_registers = 128
-            elif B >= 4:
-                max_registers = 80
-        meta.update(BLOCK_Q=64, BLOCK_K=32, num_stages=2, maxnreg=max_registers)
+    profile = _packed_attention_device_profile(device)
+    h100_bf16 = profile == "H100" and Q.dtype == K.dtype == V.dtype == torch.bfloat16
+    inference = not save_normalization and center is None
+    compact = h100_bf16 and D == D_v == 64 and has_logf and 129 <= T_k <= 320 and T_q >= 8192
+    compact_training = compact and (saved_mean is not None or remat_mean or center is not None)
+    compact_inference = compact and inference
     single_tile = (remat_mean or center is not None) and not compact_training
-    if single_tile:
-        meta.update(BLOCK_Q=64, BLOCK_K=host_next_power_of_2(T_k), num_warps=4)
+    registers = None
+    if compact_training or compact_inference:
+        registers = 96
+        if compact_inference and B == 1 and T_q % 64:
+            registers = 128
+        elif compact_inference and B >= 4:
+            registers = 80
+    meta = _packed_attention_fwd_launch_meta(
+        query_length=T_q, batch_heads=BH, device=device, profile=profile,
+        block_d=BLOCK_D, block_dv=BLOCK_DV, dtype=Q.dtype,
+        compact_registers=registers, single_tile_keys=T_k if single_tile else None,
+        small_training=(
+            save_normalization and not has_logf and T_q >= 8192 and T_k <= 128
+            and Q.dtype == torch.bfloat16 and D == D_v == 64 and profile == "H100"
+        ),
+    )
     grid = (host_cdiv(T_q, meta["BLOCK_Q"]), BH)
-
-    d64_resident = (
-        D == D_v == 64 and 16 <= T_k <= 128 and T_q >= 8192
-        and has_logf and not save_normalization and center is None
-        and not USE_TRITON_INTERPRET and not torch.compiler.is_compiling()
-        and Q.dtype == K.dtype == V.dtype == torch.bfloat16
-        and _packed_attention_device_profile(device) == "H100"
-        and all(t.is_contiguous() for t in (Q, K, V))
+    dense_decay = (
+        h100_bf16 and has_logf and center is None and not USE_TRITON_INTERPRET
+        and not torch.compiler.is_compiling() and all(t.is_contiguous() for t in (Q, K, V))
+    )
+    resident = dense_decay and inference and 16 <= T_k <= 128 and T_q >= 8192
+    d64_resident = resident and D == D_v == 64
+    hopper_decay = (
+        dense_decay and T_q >= 4096 and version.parse(triton.__version__) >= version.parse("3.8.0")
+        and all(t.data_ptr() % 16 == 0 for t in (Q, K, V))
     )
     inline_d64_metadata = d64_resident and T_k <= 32 and causal_counts is None and packed_log_cum is None
     row_end = packed_log = None
@@ -2038,15 +1995,7 @@ def _launch_packed_attention_forward(
             num_warps=4,
         )
 
-    if (
-        D == D_v == 128 and 16 <= T_k <= 128 and T_q >= 8192
-        and has_logf and not save_normalization and center is None
-        and not USE_TRITON_INTERPRET and not torch.compiler.is_compiling()
-        and Q.dtype == K.dtype == V.dtype == torch.bfloat16
-        and _packed_attention_device_profile(device) == "H100"
-        and version.parse(triton.__version__) >= version.parse("3.8.0")
-        and all(t.is_contiguous() and t.data_ptr() % 16 == 0 for t in (Q, K, V))
-    ):
+    if resident and D == D_v == 128 and hopper_decay:
         from .packed_small_decay_hopper import launch
 
         launch(
@@ -2085,14 +2034,8 @@ def _launch_packed_attention_forward(
 
     producer_min_keys = 0
     if (
-        has_logf and not save_normalization and center is None
-        and not USE_TRITON_INTERPRET and not torch.compiler.is_compiling()
-        and D == D_v == 64 and T_q >= 32768 and T_k >= host_cdiv(T_q, 4)
-        and 0.03125 <= float(scaling) <= 1.0
-        and Q.dtype == K.dtype == V.dtype == torch.bfloat16
-        and _packed_attention_device_profile(device) == "H100"
-        and version.parse(triton.__version__) >= version.parse("3.8.0")
-        and all(t.is_contiguous() and t.data_ptr() % 16 == 0 for t in (Q, K, V))
+        hopper_decay and inference and D == D_v == 64
+        and T_q >= 32768 and T_k >= host_cdiv(T_q, 4) and 0.03125 <= float(scaling) <= 1.0
     ):
         from .packed_decay_hopper import launch
 
@@ -2102,16 +2045,9 @@ def _launch_packed_attention_forward(
             q_pos_start, float(scaling), 128, 128, 8, min_live_keys=producer_min_keys,
         )
 
-    if (
-        has_logf and (not save_normalization or saved_mean is not None) and center is None
-        and not USE_TRITON_INTERPRET and not torch.compiler.is_compiling()
-        and D == D_v == 128
-        and ((save_normalization and T_q >= 8192 and T_k >= 512)
-             or (not save_normalization and T_q >= 4096 and T_k >= 256))
-        and Q.dtype == K.dtype == V.dtype == torch.bfloat16
-        and _packed_attention_device_profile(device) == "H100"
-        and version.parse(triton.__version__) >= version.parse("3.8.0")
-        and all(t.is_contiguous() and t.data_ptr() % 16 == 0 for t in (Q, K, V))
+    if hopper_decay and D == D_v == 128 and (
+        (save_normalization and saved_mean is not None and T_q >= 8192 and T_k >= 512)
+        or (inference and T_k >= 256)
     ):
         from .packed_decay_hopper import launch
 
@@ -2150,8 +2086,7 @@ def _launch_packed_attention_forward(
             D == D_v == 64 and has_logf and (center is None or compact_training)
             and (compact_training or not save_normalization
                  or (saved_mean is not None and T_q >= 8192 and T_k >= 128))
-            and Q.dtype == K.dtype == V.dtype == torch.bfloat16
-            and _packed_attention_device_profile(device) == "H100"
+            and h100_bf16
             and all(t.is_contiguous() and t.numel() <= 2**30
                     for t in (Q, K, V, out, log_norm, row_end, packed_log, n_valid, q_pos_start))
         )
@@ -2215,6 +2150,28 @@ def _launch_packed_attention_forward(
     return out, log_norm
 
 
+def _hopper_query_tile(q, k, v, *, has_decay, joint):
+    """Return the query tile shared by allocation and launch, or zero for Triton."""
+    batch, queries, heads, width = q.shape
+    keys = k.shape[1]
+    decay_inputs = keys >= 512 and k.dtype == v.dtype == torch.bfloat16
+    if joint and not (has_decay and decay_inputs):
+        return 0
+    if width == v.shape[-1] == 128 and keys >= 512 and (decay_inputs if has_decay else queries % 32 == 0):
+        tile = 32
+    elif width == v.shape[-1] == 64:
+        tile = 128
+    else:
+        return 0
+    if (USE_TRITON_INTERPRET or q.dtype != torch.bfloat16 or queries < 8192 or keys < 32
+            or not q.is_contiguous() or q.data_ptr() % 16
+            or batch * host_cdiv(queries, 128) * 128 * heads * width >= 2**31
+            or k.numel() + v.numel() + batch * heads * keys + 15 >= 2**31
+            or _packed_attention_device_profile(q.device) != "H100"):
+        return 0
+    return tile
+
+
 class BackwardState(NamedTuple):
     q: torch.Tensor
     k: torch.Tensor
@@ -2234,17 +2191,8 @@ class BackwardState(NamedTuple):
 
     def prepare(self):
         q, k, v = self.q, self.k, self.v
-        queries, features = q.shape[1], q.shape[-1]
-        query_tile = 32 if features == 128 else 128
-        tail_tile = None
-        if (
-            queries >= 8192 and queries % query_tile != 0 and k.shape[1] >= 512
-            and features in (64, 128) and features == k.shape[-1] == v.shape[-1]
-            and self.log_cum is not None and q.dtype == k.dtype == v.dtype == torch.bfloat16
-            and q.is_contiguous() and not USE_TRITON_INTERPRET
-            and _packed_attention_device_profile(q.device) == "H100"
-        ):
-            tail_tile = query_tile
+        tile = _hopper_query_tile(q, k, v, has_decay=self.log_cum is not None, joint=True)
+        tail_tile = tile if tile and q.shape[1] % tile else None
         return PackedBackwardPreparation.allocate(q, self.output, self.row_max, tail_tile=tail_tile)
 
 
@@ -2262,13 +2210,13 @@ class Gradients(NamedTuple):
     log_cum: torch.Tensor | None
 
 
-def backward(state, grad_output, grad_log_mass, *, scale, prepared=None):
+def backward(state, grad_output, grad_log_mass, *, scale, prepared=None, needs=None):
     """Packed attention VJP, sharing row preparation with a preceding blend."""
     return Gradients(*_launch_packed_attention_backward(
         state.q, state.k, state.v, state.key_indices, state.position,
         state.output, state.row_max, grad_output, grad_log_mass, scale,
         n_valid=state.valid, logf_cumsum=state.log_cum, inv_sum=state.inv_sum,
-        output_dtypes=(state.q.dtype, state.k.dtype, state.v.dtype), prepared=prepared,
+        output_dtypes=(state.q.dtype, state.k.dtype, state.v.dtype), prepared=prepared, needs=needs,
     ))
 
 
@@ -2489,7 +2437,7 @@ def _backward_query_stops(
     first = tl.maximum(relative // BQ * BQ, span_begin)
     active = valid_tile & (first < stop)
     inactive = valid_tile & ~active
-    if tl.sum(inactive.to(tl.int32), 0) > 0:
+    if DP is not None and tl.sum(inactive.to(tl.int32), 0) > 0:
         keys = first_key[:, None] + tl.arange(0, BK)[None, :]
         partial = DP + span.to(tl.int64) * PART_STRIDE + head.to(tl.int64) * TK
         tl.store(partial + keys, 0., inactive[:, None] & (keys < n))
@@ -2503,6 +2451,7 @@ def _initialize_partial_gradients(
     D: tl.constexpr, DV: tl.constexpr, STRIDE,
     SN0: tl.constexpr, SN1: tl.constexpr, GRID,
     BLOCK: tl.constexpr, BD: tl.constexpr, BV: tl.constexpr,
+    NEED_K: tl.constexpr = True, NEED_V: tl.constexpr = True,
 ):
     # Only live packed keys are accumulated into. Finalization writes zeros
     # for unused capacity without reading its uninitialized scratch.
@@ -2516,10 +2465,66 @@ def _initialize_partial_gradients(
     for start in range(tl.program_id(2) * BLOCK, nv, GRID * BLOCK):
         k = start + tl.arange(0, BLOCK)
         key = (b * TK + k[:, None]) * HK + h
-        tl.store(K + part * STRIDE + key * D + d[None, :],
-                 0., (k[:, None] < nv) & (d[None, :] < D))
-        tl.store(V + part * STRIDE + key * DV + v[None, :],
-                 0., (k[:, None] < nv) & (v[None, :] < DV))
+        if NEED_K:
+            tl.store(K + part * STRIDE + key * D + d[None, :],
+                     0., (k[:, None] < nv) & (d[None, :] < D))
+        if NEED_V:
+            tl.store(V + part * STRIDE + key * DV + v[None, :],
+                     0., (k[:, None] < nv) & (v[None, :] < DV))
+
+
+def _backward_schedule(B, T_q, T_k, D, D_v, G, dtypes, device, hopper, wide_hopper, direct_dq):
+    """Choose tiles and query/key partitions once, in order of precedence."""
+    short = T_q <= 64 and T_k <= 64
+    bf16 = all(dtype == torch.bfloat16 for dtype in dtypes)
+    wide = max(D, D_v) > 128
+    tuned = bf16 and not wide
+    long_d64 = (
+        tuned and D == D_v == 64 and T_q >= 8192 and T_k >= 512
+        and _packed_attention_device_profile(device) == "H100"
+    )
+    if hopper:
+        key_block = 64 if direct_dq and T_k <= 64 else hopper.BLOCK_K
+        tile = (32 if wide_hopper else hopper.BLOCK_Q, key_block, 8, 1)
+        return tile, G * hopper.QUERY_PARTS, hopper.KEY_PARTS, tuned, long_d64
+    if long_d64:
+        return (64, 64, 4, 1), G * 12, 32, tuned, long_d64
+
+    if tuned:
+        if T_q <= 64:
+            tile = (64, 16, 4, 2)
+        elif T_q <= 256:
+            tile = (64 if D <= 64 else 32, 16, 4, 1)
+        elif T_q <= 1024:
+            tile = (64, 16, 4, 2) if D <= 64 else (32, 32, 4, 2)
+        else:
+            tile = (32, 64, 4, 3 if D <= 64 else 2)
+    elif wide and torch.float32 in dtypes:
+        # Wider FP32 contractions exceed shared memory with a 64-key tile.
+        tile = (32, 32, 4, 1)
+    elif short:
+        tile = (64, 16, 4, 1)
+    elif D >= 128 and T_q > 4096:
+        tile = (32, 64, 4, 2 if bf16 else 1)
+    elif torch.float32 in dtypes:
+        tile = (32, 32, 4, 1)
+    else:
+        tile = (32, 64, 4, 2)
+
+    if short:
+        return tile, G, 1 if tuned else host_cdiv(T_k, tile[1]), tuned, long_d64
+    if tuned and T_q > 4096:
+        parts = 12
+    elif D >= 128 and T_q >= 4096:
+        parts = 5 if tuned and B > 1 else min(8, 4 + host_cdiv(T_q, 2048))
+    else:
+        parts = 4
+    if tuned and D == D_v == 128 and parts == 5 and _packed_attention_device_profile(device) == "H100":
+        key_parts = 36
+    else:
+        key_parts = 16 if T_q > 4096 else 8
+    key_parts = min(key_parts, host_next_power_of_2(max(1, host_cdiv(T_k, tile[1]))))
+    return tile, G * parts, key_parts, tuned, long_d64
 
 
 def _launch_packed_attention_backward(
@@ -2539,7 +2544,10 @@ def _launch_packed_attention_backward(
     inv_sum: torch.Tensor,
     output_dtypes=None,
     prepared: PackedBackwardPreparation | None = None,
+    needs: GradientNeeds | None = None,
 ):
+    if needs is None:
+        needs = GradientNeeds(True, True, True, logf_cumsum is not None)
     _validate_packed_attention_qkv_dtypes(Q, K, V)
 
     # Public layout: (B, T, H, D)
@@ -2604,25 +2612,15 @@ def _launch_packed_attention_backward(
     if grad_log_norm is not None:
         grad_log_norm = grad_log_norm.contiguous()
     hopper = None
-    wide_hopper = (
-        D == D_v == 128 and T_k >= 512 and (has_logf or T_q % 32 == 0)
-        and (not has_logf or K.dtype == V.dtype == torch.bfloat16)
-    )
-    prepared_query_block = 32 if wide_hopper else 128
-    prepared_hopper = (
-        prepared is not None and has_logf and T_k >= 512 and K.dtype == V.dtype == torch.bfloat16
-        and prepared.dq.is_contiguous()
-        and prepared.dq.numel() == B * host_cdiv(T_q, prepared_query_block) * prepared_query_block * H * D
-        and prepared.masked.is_contiguous() and prepared.masked.data_ptr() % 16 == 0
-    )
+    tile = _hopper_query_tile(Q, K, V, has_decay=has_logf, joint=prepared is not None)
+    wide_hopper = tile == 32
+    prepared_query_block = tile or 128
     if (
-        (prepared is None or prepared_hopper) and not USE_TRITON_INTERPRET
-        and Q.dtype == torch.bfloat16 and (D == D_v == 64 or wide_hopper)
-        and T_q >= 8192 and T_k >= 32
-        and Q.is_contiguous() and Q.data_ptr() % 16 == 0
-        and _packed_attention_device_profile(device) == "H100"
-        and B * host_cdiv(T_q, 128) * 128 * H * D < 2**31
-        and K.numel() + V.numel() + B * H * T_k + 15 < 2**31
+        tile and (prepared is None or (
+            prepared.dq.is_contiguous()
+            and prepared.dq.numel() == B * host_cdiv(T_q, tile) * tile * H * D
+            and prepared.masked.is_contiguous() and prepared.masked.data_ptr() % 16 == 0
+        ))
         and all(t is None or t.untyped_storage().nbytes() < 2**31
                 for t in (K, V, key_idx, q_pos_start, log_cum, grad_log_norm, saved_max, inv_sum))
     ):
@@ -2675,57 +2673,9 @@ def _launch_packed_attention_backward(
     BLOCK_D = max(16, host_next_power_of_2(D))
     BLOCK_DV = max(16, host_next_power_of_2(D_v))
 
-    short = T_q <= 64 and T_k <= 64
-    tile_config = (32,32,4,1) if short else (32,64,4,2)
-    if T_q > 4096 and D >= 128:
-        tile_config = (32,128,8,1)
-    if Q.dtype == torch.float32 or K.dtype == torch.float32 or V.dtype == torch.float32:
-        tile_config = (32,32,4,1)
-    if short:
-        tile_config = (64,16,4,1)
-    if D >= 128 and T_q > 4096:
-        # Two stages improve operand overlap for BF16 without changing products.
-        stages = 2 if Q.dtype == K.dtype == V.dtype == torch.bfloat16 else 1
-        tile_config = (32,64,4,stages)
-    if (BLOCK_D > 128 or BLOCK_DV > 128) and (
-        Q.dtype == torch.float32 or K.dtype == torch.float32 or V.dtype == torch.float32
-    ):
-        # Wide FP32 contractions exceed shared memory with the D128 key tile.
-        tile_config = (32, 32, 4, 1)
-    tuned_bf16 = Q.dtype == K.dtype == V.dtype == torch.bfloat16 and BLOCK_D <= 128 and BLOCK_DV <= 128
-    if tuned_bf16:
-        if T_q <= 64:
-            tile_config = (64, 16, 4, 2)
-        elif T_q <= 256:
-            tile_config = (64 if D <= 64 else 32, 16, 4, 1)
-        elif T_q <= 1024:
-            tile_config = (64, 16, 4, 2) if D <= 64 else (32, 32, 4, 2)
-        else:
-            tile_config = (32, 64, 4, 3 if D <= 64 else 2)
-    long_h100_d64 = (
-        tuned_bf16 and D == D_v == 64 and T_q >= 8192 and T_k >= 512
-        and _packed_attention_device_profile(device) == "H100"
+    tile_config, query_splits, key_parts, tuned_bf16, long_h100_d64 = _backward_schedule(
+        B, T_q, T_k, D, D_v, G, (Q.dtype, K.dtype, V.dtype), device, hopper, wide_hopper, direct_dq,
     )
-    if long_h100_d64:
-        tile_config = (64, 64, 4, 1)
-    if hopper:
-        key_block = 64 if direct_dq and T_k <= 64 else hopper.BLOCK_K
-        query_block = 32 if wide_hopper else hopper.BLOCK_Q
-        tile_config = (query_block, key_block, 8, 1)
-    # Each split owns one query head; tune partitions per head without changing
-    # the fused computation. Fewer long-query partitions reduce finalizer traffic.
-    query_splits = G * (1 if short else (min(8, 4 + host_cdiv(T_q, 2048)) if D >= 128 and T_q >= 4096 else 4))
-    # Query/head producer parallelism is unchanged. Long sequences share one
-    # FP32 KV accumulation partition; small workloads retain separate owners
-    # so that no initialization/atomic stage is needed.
-    # D64 at intermediate lengths does not amortize atomic initialization.
-    # This tunes ownership partition counts, not the fused computation.
-    if tuned_bf16 and D >= 128 and B > 1 and T_q >= 4096:
-        query_splits = G * 5
-    if tuned_bf16 and T_q > 4096:
-        query_splits = G * 12
-    if hopper:
-        query_splits = G * hopper.QUERY_PARTS
     share_kv_parts = T_q >= 4096 and (D >= 128 or T_q >= 8192)
     kv_parts = 1 if share_kv_parts else query_splits
     decay_parts = query_splits // G if share_kv_parts else query_splits
@@ -2734,12 +2684,13 @@ def _launch_packed_attention_backward(
     # Finalization writes every dQ row. Direct dK/dV stores leave unused
     # packed capacity untouched, so those buffers start at zero.
     dQ = torch.empty(B, T_q, H, D, device=device, dtype=torch.float32 if output_dtypes is None else output_dtypes[0])
-    dK = allocate_partial_output(B, T_k, H_k, D, device=device, dtype=torch.float32 if output_dtypes is None else output_dtypes[1])
-    dV = allocate_partial_output(B, T_k, H_k, D_v, device=device, dtype=torch.float32 if output_dtypes is None else output_dtypes[2])
+    dK = allocate_partial_output(B, T_k if needs.k else 0, H_k, D, device=device, dtype=torch.float32 if output_dtypes is None else output_dtypes[1])
+    dV = allocate_partial_output(B, T_k if needs.v else 0, H_k, D_v, device=device, dtype=torch.float32 if output_dtypes is None else output_dtypes[2])
 
-    shared_log = has_logf and log_cum.shape[-1] == H_k and G != 1
+    write_log = has_logf and needs.log_cum
+    shared_log = write_log and log_cum.shape[-1] == H_k and G != 1
     merge_shared_log = shared_log and T_k > 1
-    if has_logf:
+    if write_log:
         d_log_cum = (torch.empty if merge_shared_log else torch.zeros)(B, T_logf, H_k if merge_shared_log else H, device=device, dtype=torch.float32)
         sum_dp_k_buf = allocate_partial_output(BH, T_k * (2 if T_k == 1 else 1), device=device, dtype=torch.float32)
         d_log_cum, sum_dp_k_buf = _ensure_contiguous(d_log_cum, sum_dp_k_buf)
@@ -2748,25 +2699,6 @@ def _launch_packed_attention_backward(
         sum_dp_k_buf = torch.empty(1, device=device, dtype=torch.float32)
 
     key_tiles = host_cdiv(T_k, tile_config[1])
-    key_parts = key_tiles if short else 8
-    if T_q > 4096:
-        key_parts = 16
-    if tuned_bf16 and short:
-        key_parts = 1
-    if (tuned_bf16 and D == D_v == 128 and share_kv_parts and query_splits == G * 5
-            and _packed_attention_device_profile(device) == "H100"):
-        # Keep key slices short when five query partitions share dK and dV.
-        key_parts = 36
-    if long_h100_d64:
-        # Keep one compiled partition count and trim the launch grid for
-        # compact KV buffers. Larger buffers distribute live tiles at runtime.
-        key_parts = 32
-    else:
-        key_parts = min(key_parts, host_next_power_of_2(max(1, key_tiles)))
-
-    if hopper:
-        key_parts = hopper.KEY_PARTS
-
     part_size = part_stride = 0
     target_k, target_v, target_p = dK, dV, sum_dp_k_buf
     if query_splits > 1:
@@ -2782,7 +2714,7 @@ def _launch_packed_attention_backward(
         init_grid = min(32, host_cdiv(T_k, 32))
         _initialize_partial_gradients[(B*H_k,kv_parts,init_grid)](
             target_k,target_v,n_valid,H_k,T_k,D,D_v,part_stride,
-            *n_valid.stride(),init_grid,BLOCK=32,
+            *n_valid.stride(),init_grid,BLOCK=32, NEED_K=needs.k, NEED_V=needs.v,
             BD=host_next_power_of_2(D),
             BV=host_next_power_of_2(D_v),
             num_warps=4,
@@ -2799,6 +2731,7 @@ def _launch_packed_attention_backward(
     pos_batch = position_strides[0]
     pos_head = position_strides[1] if len(position_strides) == 2 and q_pos_start.shape[1] != 1 else 0
     if hopper:
+        query_block, key_block = tile_config[:2]
         q_desc, do_desc, dq_dst = hopper.descriptors(
             Q, grad_out, dQ if direct_dq else dq_parts, tail_q=tail_q, direct=direct_dq, block_q=query_block,
         )
@@ -2830,7 +2763,7 @@ def _launch_packed_attention_backward(
             )
             stop_key_tiles = 8
             _backward_query_stops[(host_cdiv(nk, stop_key_tiles), BH, spans)](
-                q_bounds, k_bounds, query_stops, screen_heads, target_p, key_idx, n_valid, q_pos_start,
+                q_bounds, k_bounds, query_stops, screen_heads, target_p if write_log else None, key_idx, n_valid, q_pos_start,
                 nq, nk, span, T_q, T_k, part_stride, float(scaling),
                 key_strides, valid_strides, (pos_batch, pos_head), H, G,
                 query_block, key_block, spans, host_next_power_of_2(span), stop_key_tiles, num_warps=4,
@@ -2843,6 +2776,7 @@ def _launch_packed_attention_backward(
             K.stride(), V.stride(), key_strides, (pos_batch, pos_head), log_cum.stride(),
             dK.stride()[1:], dV.stride()[1:], saved_max.stride(), delta.stride(), valid_strides,
             HQ=H, HK=H_k, G=G, HAS_DECAY=has_logf,
+            NEED_Q=needs.q, NEED_K=needs.k, NEED_V=needs.v, NEED_LOG=write_log,
             KV_DECAY=has_logf and log_cum.shape[-1] == H_k,
             SINGLE_KEY_TILE=selected_meta["KEY_SINGLE_TILE"], TAIL_Q=tail_q, DIRECT=direct_dq,
             BK=key_block, BQ=query_block, FEATURES=D, QUERY_SPANS=query_splits // G, KEY_SPANS=key_parts,
@@ -2880,6 +2814,7 @@ def _launch_packed_attention_backward(
             HAS_LOGF=has_logf,
             KV_DECAY=has_logf and log_cum.shape[-1] == H_k,
             DQ_PART=dq_parts, KEY_PARTS=key_parts,
+            NEED_Q=needs.q, NEED_K=needs.k, NEED_V=needs.v, NEED_LOG=write_log,
             WIDE_INDEX=any(t is not None and t.untyped_storage().nbytes() >= 2**31 for t in (Q,K,V,key_idx,q_pos_start,log_cum,grad_out,target_k,target_v,target_p,saved_max,delta,dq_parts)),
             **selected_meta,
         )
@@ -2895,27 +2830,29 @@ def _launch_packed_attention_backward(
     if kv_parts < query_splits:
         qblock, rblock, merge_warps, fetch = 8192, 2048, 4, 1
     q_rows = max(1, qblock // host_next_power_of_2(D))
-    q_blocks = 0 if direct_dq else host_cdiv(B * T_q * H, q_rows)
+    skip_dq = direct_dq or (not needs.q and (not write_log or merge_shared_log))
+    q_blocks = 0 if skip_dq else host_cdiv(B * T_q * H, q_rows)
     finalize_blocks = (q_blocks + (host_cdiv(part_size, rblock) if part_size else 0)
                        + (host_cdiv(B * T_logf * H_k, 256) if merge_shared_log else 0))
     query_span = host_cdiv(host_cdiv(T_q, tile_config[0]), query_splits // G) * tile_config[0]
     # Keep the reciprocal's ABI signed i32 across the singleton boundary.
     key_reciprocal = -1 if T_k <= 1 else 0xFFFFFFFF // T_k
     query_reciprocal = -1 if query_span <= 1 else 0xFFFFFFFF // query_span
-    _finalize_fused_backward[(finalize_blocks,)](
-        dq_parts,dQ,d_log_cum,grad_log_norm,saved_max,q_pos_start,key_idx,n_valid,arena if part_stride else dq_parts,dK,dV,sum_dp_k_buf,
-        B,T_q,T_k,H,H_k,D,D_v,T_logf,
-        pos_batch,pos_head,
-        *key_strides,*valid_strides,float(scaling),has_logf,tile_config[0],query_splits,qblock,part_stride,
-        key_reciprocal, query_reciprocal, rblock,fetch,KV_PARTS=kv_parts, DECAY_PARTS=decay_parts, SHARED_LOG=shared_log,
-        WIDE_TIME=max(B * H * T_k + rblock, T_q + tile_config[0] * query_splits) >= 2**32,
-        num_warps=merge_warps, HEAD_DQ=hopper is not None, TAIL_DQ=tail_q, SKIP_DQ=direct_dq,
-    )
+    if finalize_blocks:
+        _finalize_fused_backward[(finalize_blocks,)](
+            dq_parts,dQ,d_log_cum,grad_log_norm,saved_max,q_pos_start,key_idx,n_valid,arena if part_stride else dq_parts,dK,dV,sum_dp_k_buf,
+            B,T_q,T_k,H,H_k,D,D_v,T_logf,
+            pos_batch,pos_head,
+            *key_strides,*valid_strides,float(scaling),write_log,tile_config[0],query_splits,qblock,part_stride,
+            key_reciprocal, query_reciprocal, rblock,fetch,KV_PARTS=kv_parts, DECAY_PARTS=decay_parts, SHARED_LOG=shared_log,
+            WIDE_TIME=max(B * H * T_k + rblock, T_q + tile_config[0] * query_splits) >= 2**32,
+            num_warps=merge_warps, HEAD_DQ=hopper is not None, TAIL_DQ=tail_q, SKIP_DQ=skip_dq, NEED_K=needs.k, NEED_V=needs.v,
+        )
     assert_finite("bwd_kernel_dk_dv", "dK", dK, kind="output")
     assert_finite("bwd_kernel_dk_dv", "dV", dV, kind="output")
     # GQA heads are accumulated inside the kernel; dK/dV remain KV-head wide.
 
-    if has_logf:
+    if write_log:
         BLOCK = 256
         grid_scatter = (host_cdiv(T_k, BLOCK), BH)
         _bwd_forget_gate_scatter_atomic[grid_scatter](
@@ -2949,7 +2886,7 @@ def _launch_packed_attention_backward(
     else:
         d_log_cum_out = None
 
-    return dQ, dK, dV, d_log_cum_out
+    return dQ if needs.q else None, dK if needs.k else None, dV if needs.v else None, d_log_cum_out
 
 
 

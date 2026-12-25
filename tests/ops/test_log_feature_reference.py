@@ -15,7 +15,6 @@ from fla.modules.activations import one_plus_elu_log_feature
 from fla.ops.ark.log_state_recurrence.chunk_fwd import chunk_log_state_gla_fwd
 from tests.precision_policy import PrecisionPolicy
 from tests.ark_low_precision_baseline import low_precision_log_feature_reference
-from fla.ops.ark.log_state_recurrence.chunk_bwd_common import (_exclusive_cumsum)
 from tests.ops.ark_log_feature_reference import (
     decay_log_barycenter,
     merge_log_barycenters,
@@ -118,6 +117,20 @@ def _mean_center_cotangent(
         grad_mean.float() * output_mean.float(),
         dim=-1,
         dtype=torch.float32,
+    )
+
+
+def _exclusive_cumsum(value: torch.Tensor) -> torch.Tensor:
+    """Return a shifted prefix without inclusive-minus-self cancellation."""
+
+    if value.shape[-1] == 0:
+        return torch.cumsum(value, dim=-1)
+    return torch.cat(
+        (
+            torch.zeros_like(value[..., :1]),
+            torch.cumsum(value[..., :-1], dim=-1),
+        ),
+        dim=-1,
     )
 
 

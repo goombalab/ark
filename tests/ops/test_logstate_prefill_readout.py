@@ -2,14 +2,85 @@
 
 import pytest
 import torch
-from fla.ops.ark.log_state_recurrence.chunk_o import chunk_log_state_fwd_kernel_o
-import triton
-from fla.ops.ark.log_state_recurrence.chunk_o import chunk_log_state_fwd_A_kernel_intra_sub_intra
-import math
-from fla.ops.ark.log_state_recurrence.chunk_o import chunk_log_state_fwd_A_kernel_intra_sub_inter
+from fla.ops.ark.log_state_recurrence.chunk_o import chunk_log_state_fwd_o
 from tests.ops.logstate_blend_reference import blend_log_fwd
 from fla.ops.ark.log_state_recurrence.chunk import chunk_log_state_fwd_blend
 from fla.ops.ark.log_state_recurrence.chunk_fwd import chunk_log_state_gla_fwd
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_disjoint_visible_features_match_precision_policy(precision_policy):
+    from fla.ops.ark.log_state_recurrence.chunk import normalized_ark_log_feature_prefill
+
+    # Two keys have complementary dominant features and equal total mass.
+    # Later keys raise the shared scale but are invisible to the first two rows.
+    q = torch.full((1, 64, 1, 64), -1000., device="cuda", dtype=torch.bfloat16)
+    q[..., 0] = 0
+    k = torch.zeros_like(q)
+    k[:, 0, :, 0] = -1000
+    k[:, 0, :, 1::2] = -1000
+    k[:, 1, :, ::2] = -1000
+    k[:, 1, :, 0] = -2000
+    v = torch.ones_like(q)
+    v[:, 1] = -1
+    gate = torch.zeros(q.shape[:-1], device=q.device)
+    incoming = torch.zeros_like(v[:, :2])
+    incoming[..., 0] = 1
+
+    def evaluate(mode):
+        reference = mode == "reference"
+        inputs = tuple((x.float() if reference else x).detach().requires_grad_() for x in (q, k, v, gate))
+        query, key, value, decay = inputs
+        if mode == "kernel":
+            output = normalized_ark_log_feature_prefill(
+                query, key, value, decay, torch.ones_like(decay, dtype=torch.bool),
+                torch.zeros_like(value), torch.full_like(decay, -torch.inf), scale=1.,
+            )[:, :2]
+        else:
+            # Normalize over all visible (key, feature) pairs directly.
+            # The baseline rounds the weights and value product to BF16.
+            terms = query[0, :2, 0, None, :].float() + key[0, None, :2, 0, :].float()
+            prefix = decay[0, :2, 0].cumsum(0)
+            terms = terms + (prefix[:, None] - prefix[None, :])[..., None]
+            future = torch.ones(2, 2, device=q.device, dtype=torch.bool).triu(1)
+            probs = terms.masked_fill(future[..., None], -torch.inf).flatten(1).softmax(-1)
+            weights = probs.reshape(2, 2, 64).sum(-1).to(value.dtype)
+            output = (weights @ value[0, :2, 0])[None, :, None]
+        grad = incoming.float() if reference else incoming
+        return (output, *torch.autograd.grad(output, inputs, grad))
+
+    reference, baseline, actual = map(evaluate, ("reference", "baseline", "kernel"))
+    for i, (result, expected, eager) in enumerate(zip(actual, reference, baseline)):
+        assert result.dtype == eager.dtype == (torch.float32 if i == 4 else torch.bfloat16)
+        precision_policy.assert_close(
+            result.float(), expected, baseline=eager.float(), kind="forward" if i == 0 else "backward",
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("gap", [10, 1000])
+def test_future_key_cannot_erase_visible_value_or_gradient(dtype, gap):
+    from fla.ops.ark.log_state_recurrence.chunk import normalized_ark_log_feature_prefill
+
+    # At t=0 the sole visible key has q + k = -gap in every feature.
+    # A later key raises the block maximum but must have no effect on row 0.
+    q = torch.full((1, 64, 1, 64), -float(gap), device="cuda", dtype=dtype)
+    q[..., 0] = 0
+    k = torch.zeros_like(q)
+    k[:, 0, :, 0] = -gap
+    v = torch.ones_like(q, requires_grad=True)
+    gate = torch.zeros(q.shape[:-1], device="cuda")
+    out = normalized_ark_log_feature_prefill(
+        q.requires_grad_(), k.requires_grad_(), v, gate, torch.ones_like(gate, dtype=torch.bool),
+        torch.zeros_like(v), torch.full_like(gate, -torch.inf), scale=1., output_fp32=True,
+    )
+    dq, dk, dv = torch.autograd.grad(out[0, 0, 0, 0], (q, k, v))
+    expected = torch.zeros_like(v)
+    expected[0, 0, 0, 0] = 1
+    assert out[0, 0, 0, 0].item() == 1
+    assert torch.equal(dv, expected)
+    assert torch.count_nonzero(dq) == torch.count_nonzero(dk) == 0
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
@@ -23,21 +94,18 @@ def test_readout_preserves_value_dtype(dtype, source, precision_policy):
     decay = torch.zeros(1, 64, 1, device="cuda")
     epoch = torch.zeros(1, 64, 1, device="cuda", dtype=torch.int32)
     log_state = torch.full((1, 1, 1, 16), -torch.inf, device="cuda")
-    pair = torch.full((1, 1, 1, 64, 64), -torch.inf, device="cuda")
+    k = torch.full_like(q, -torch.inf)
+    route = torch.zeros_like(decay, dtype=torch.bool)
     values = (1 + torch.arange(16, device="cuda").float() / 1024).to(dtype)
     value = values.expand(1, 64, 1, 16).contiguous()
     state = values.float().expand(1, 1, 1, 16, 16).contiguous()
     if source == "within_chunk":
-        pair[..., 0] = 0
+        k[:, 0, :, 0] = 0
+        route[:, 0] = True
     else:
         log_state[..., 0] = 0
-    output = torch.empty(1, 64, 1, 16, device="cuda")
-    log_mass = torch.empty(1, 64, 1, device="cuda")
-    chunk_log_state_fwd_kernel_o[(1, 1, 1)](
-        q, decay, epoch, log_state, pair, state, value, output, log_mass,
-        None, None, None,
-        64, 1, 1, 16, 16, 64, 16, 16, 0.0,
-        num_warps=4, num_stages=3,
+    output, log_mass, _ = chunk_log_state_fwd_o(
+        q, k, value, route, decay, epoch, state, log_state, 1., chunk_size=64, gates=decay,
     )
     expected = values.double().expand_as(output)
     # An eager single-source weighted mean has zero error in this construction.
@@ -54,14 +122,14 @@ def test_readout_preserves_value_dtype(dtype, source, precision_policy):
 @pytest.mark.parametrize(
     "mode", ["normal", "resets", "empty", "absent", "extreme", "disjoint"]
 )
-@pytest.mark.parametrize("head_tile,pairs", [(1, 16), (4, 8)])
+@pytest.mark.parametrize("chunk_size", [64, 128])
 @pytest.mark.parametrize("query_heads,state_heads", [(4, 2), (16, 4), (20, 4)])
 @torch.inference_mode()
 def test_diagonal_pairs_against_independent_equation(
     dimension,
     mode,
-    head_tile,
-    pairs,
+    chunk_size,
+    precision_policy,
     query_heads,
     state_heads,
 ):
@@ -87,71 +155,66 @@ def test_diagonal_pairs_against_independent_equation(
         k.fill_(-1000)
         q[..., 0] = 0
         k[..., -1] = 0
-    n = t // 64
-    a = torch.full((b, n, hq, 64, 64), float("nan"), device="cuda")
-    warps = 1
-    args = (
-        q,
-        k,
-        route,
-        p,
-        e,
-        a,
-        t,
-        hq,
-        hs,
-        dimension,
-        max(16, triton.next_power_of_2(dimension)),
-        warps,
-        pairs,
-        head_tile,
-    )
-    chunk_log_state_fwd_A_kernel_intra_sub_intra[
-        (4 * triton.cdiv(136, pairs), n, b * hs * triton.cdiv(hq // hs, head_tile))
-    ](*args, num_warps=warps)
-    for sub in range(4):
-        indices = (
-            torch.arange(n, device="cuda")[:, None] * 64
-            + sub * 16
-            + torch.arange(16, device="cuda")
-        )
-        qt = q[:, indices].permute(0, 1, 3, 2, 4)
-        kt = k[:, indices].repeat_interleave(hq // hs, 3).permute(0, 1, 3, 2, 4)
-        expected = torch.logsumexp(qt[..., :, None, :] + kt[..., None, :, :], -1)
-        pt = p[:, indices].repeat_interleave(hq // hs, 3).permute(0, 1, 3, 2)
-        et = e[:, indices].repeat_interleave(hq // hs, 3).permute(0, 1, 3, 2)
-        rt = route[:, indices].repeat_interleave(hq // hs, 3).permute(0, 1, 3, 2)
-        causal = (
-            torch.arange(16, device="cuda")[:, None]
-            >= torch.arange(16, device="cuda")[None, :]
-        )
-        expected = expected + (pt[..., :, None] - pt[..., None, :]).clamp(max=0)
-        expected = torch.where(
-            causal & (et[..., :, None] == et[..., None, :]) & rt[..., None, :],
-            expected,
-            -torch.inf,
-        )
-        actual = a[..., sub * 16 : (sub + 1) * 16, sub * 16 : (sub + 1) * 16]
-        torch.testing.assert_close(actual, expected, atol=5e-4, rtol=2e-6)
-    # No writes may leak from diagonal subtiles into the off-diagonal producer's area.
-    diagonal = (
-        torch.arange(64, device="cuda")[:, None] // 16
-        == torch.arange(64, device="cuda")[None, :] // 16
-    )
-    assert torch.isnan(a[..., ~diagonal]).all()
-    before = a.clone()
-    chunk_log_state_fwd_A_kernel_intra_sub_intra[
-        (4 * triton.cdiv(136, pairs), n, b * hs * triton.cdiv(hq // hs, head_tile))
-    ](*args, num_warps=warps)
-    torch.testing.assert_close(a, before, atol=0, rtol=0, equal_nan=True)
+    _check_readout(q, k, route, p, e, chunk_size, precision_policy, atol=5e-4, rtol=2e-6)
+
+
+def _check_readout(q, k, route, prefix, epoch, chunk_size, policy, *, atol, rtol):
+    # Identity values expose the complete normalized pair matrix, including
+    # the causal diagonal and the inter-tile region, through the real launcher.
+    b, t, hq, d = q.shape
+    hs = k.shape[2]
+    n = t // chunk_size
+    width = max(16, 1 << (d - 1).bit_length())
+    q, k = (torch.nn.functional.pad(x, (0, width - d), value=-torch.inf) for x in (q, k))
+    gates = prefix.diff(dim=1, prepend=torch.zeros_like(prefix[:, :1]))
+    gates[:, 1:].masked_fill_(epoch[:, 1:] != epoch[:, :-1], -torch.inf)
+    values = torch.eye(chunk_size, device=q.device).repeat(b, n, 1)
+    values = values.unsqueeze(2).expand(-1, -1, hs, -1).contiguous()
+    state = q.new_zeros((b, n, hs, width, chunk_size), dtype=torch.float32)
+    logs = q.new_full(state.shape[:-1], -torch.inf, dtype=torch.float32)
+
+    def run():
+        return chunk_log_state_fwd_o(
+            q, k, values, route, prefix, epoch, state, logs, 1., chunk_size=chunk_size, gates=gates,
+        )[:2]
+
+    output, mass = run()
+    repeated = run()
+    assert torch.equal(output, repeated[0]) and torch.equal(mass, repeated[1])
+
+    def grouped(x):
+        return x.repeat_interleave(hq // hs, 2).unflatten(1, (n, chunk_size)).transpose(2, 3)
+
+    queries = q.unflatten(1, (n, chunk_size)).transpose(2, 3).double()
+    keys = grouped(k).double()
+    active = grouped(route)
+    epochs = grouped(epoch)
+    p = grouped(prefix).double()
+    actual = output.unflatten(1, (n, chunk_size)).transpose(2, 3)
+    actual_mass = mass.unflatten(1, (n, chunk_size)).transpose(2, 3)
+    positions = torch.arange(chunk_size, device=q.device)
+    for start in range(0, chunk_size, 16):
+        rows = slice(start, start + 16)
+        terms = queries[..., rows, None, :] + keys[..., None, :, :]
+        scores = torch.logsumexp(terms, dim=-1)
+        causal = positions[rows, None] >= positions[None, :]
+        valid = causal & active[..., None, :] & (epochs[..., rows, None] == epochs[..., None, :])
+        scores += p[..., rows, None] - p[..., None, :]
+        scores.masked_fill_(~valid, -torch.inf)
+        expected_mass = torch.logsumexp(scores, -1)
+        policy.assert_close(actual_mass[..., rows], expected_mass, kind="log")
+        expected = torch.exp(scores - expected_mass.masked_fill(expected_mass.isneginf(), 0.)[..., None])
+        weights = actual[..., rows, :]
+        assert (weights[scores.isneginf()] == 0).all()
+        torch.testing.assert_close(weights.double(), expected, atol=atol, rtol=rtol)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
-@pytest.mark.parametrize("input_precision", ["tf32", "tf32x3"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("dimension", [1, 7, 16, 31, 64, 128, 129])
 @pytest.mark.parametrize("mode", ["normal", "empty", "resets", "absent", "extreme"])
 @torch.inference_mode()
-def test_inter_tile_ownership_and_equation(dimension, mode, input_precision):
+def test_inter_tile_ownership_and_equation(dimension, mode, dtype, precision_policy):
     b, t, hq, hs = 2, 128, 4, 2
     q = torch.zeros(b, t, hq, dimension, device="cuda")
     k = torch.zeros(b, t, hs, dimension, device="cuda")
@@ -168,50 +231,7 @@ def test_inter_tile_ownership_and_equation(dimension, mode, input_precision):
     if mode == "extreme":
         q.fill_(1000)
         k.fill_(-1000)
-    a = torch.full((b, t // 64, hq, 64, 64), float("nan"), device="cuda")
-    idx = torch.arange(64, device="cuda")
-    qt = q.reshape(b, t // 64, 64, hq, dimension).permute(0, 1, 3, 2, 4)
-    kt = (
-        k.repeat_interleave(hq // hs, 2)
-        .reshape(b, t // 64, 64, hq, dimension)
-        .permute(0, 1, 3, 2, 4)
-    )
-    et = (
-        e.repeat_interleave(hq // hs, 2).reshape(b, t // 64, 64, hq).permute(0, 1, 3, 2)
-    )
-    rt = (
-        r.repeat_interleave(hq // hs, 2).reshape(b, t // 64, 64, hq).permute(0, 1, 3, 2)
-    )
-    expected = qt[..., 0, None] + kt[..., None, :, 0] + math.log(dimension)
-    valid = (
-        (idx[:, None] > idx[None, :])
-        & (et[..., :, None] == et[..., None, :])
-        & rt[..., None, :]
-    )
-    expected = torch.where(valid, expected, -torch.inf)
-    mask = idx[:, None] // 16 != idx[None, :] // 16
-    for _ in range(2):
-        a.fill_(float("nan"))
-        chunk_log_state_fwd_A_kernel_intra_sub_inter[(6, t // 64, b * hq)](
-            q,
-            k,
-            r,
-            p,
-            e,
-            a,
-            t,
-            hq,
-            hs,
-            dimension,
-            max(16, triton.next_power_of_2(dimension)),
-            INPUT_PRECISION=input_precision,
-            num_warps=4 if dimension >= 128 else 2,
-            num_stages=3,
-        )
-        torch.testing.assert_close(
-            a[..., mask], expected[..., mask], rtol=1e-5, atol=1e-6
-        )
-        assert torch.isnan(a[..., ~mask]).all()
+    _check_readout(q.to(dtype), k.to(dtype), r, p, e, 64, precision_policy, atol=1e-6, rtol=1e-5)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

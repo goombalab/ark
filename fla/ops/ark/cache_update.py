@@ -192,34 +192,12 @@ def _static_cache_step_kernel(
     RELEASE_SCAN: tl.constexpr = False,
     WAIT_FOR_NORM: tl.constexpr = False,
     EARLY_SNAPSHOT: tl.constexpr = False,
-    PAIRED_KV: tl.constexpr = False,
-    prefetch_mean=None,
 ):
     if RELEASE_SCAN and not WAIT_FOR_NORM:
         tl.extra.cuda.gdc_launch_dependents()
     b = tl.program_id(0).to(tl.int64)
     h = tl.program_id(1) * HEAD_TILE + tl.arange(0, HEAD_TILE).to(tl.int64)
     live_head = h < H_kv
-    if prefetch_mean is not None:
-        # Bring the first contiguous state rows for each head into L2
-        # while append and normalization are still running.
-        for head in tl.static_range(H_kv):
-            for block in tl.static_range(2):
-                state_offset = (b * H_kv + head) * 128 * 128 + block * 32 * 128
-                tl.inline_asm_elementwise(
-                    """{
-                        .reg .u32 thread;
-                        .reg .pred issue;
-                        mov.u32 thread, %tid.x;
-                        setp.eq.u32 issue, thread, 0;
-                        @issue cp.async.bulk.prefetch.L2.global [$1], $2;
-                        mov.u32 $0, 0;
-                    }""",
-                    constraints="=r,l,r",
-                    args=[(prefetch_mean + state_offset).to(tl.uint64), tl.full((), 16384, tl.int32)],
-                    dtype=tl.int32, is_pure=False, pack=1,
-                )
-
     # Per-request timeline position: pos_ptr is [B], so each request writes its log_cum / key_idx
     # at its OWN position. Required for dynamic-batching decode, where requests in one step are at
     # different sequence positions. A static / lockstep batch simply has all pos[b] equal, so this
@@ -298,40 +276,22 @@ def _static_cache_step_kernel(
         tl.extra.cuda.gdc_wait()
         if RELEASE_SCAN:
             tl.extra.cuda.gdc_launch_dependents()
-    if PAIRED_KV:
-        tl.static_assert(FUSE_POST and retained_bound is None and BLOCK_D == BLOCK_Dv)
-        tl.static_assert(k_new_ptr.dtype.element_ty == v_new_ptr.dtype.element_ty)
-        tl.static_assert(k_buf_ptr.dtype.element_ty == v_buf_ptr.dtype.element_ty)
-        lanes = tl.arange(0, 2 * BLOCK_D)
-        is_value = lanes >= BLOCK_D
-        feature = lanes % BLOCK_D
-        k_src = k_new_ptr + k_new_base[:, None] + feature[None, :] * k_s2
-        v_new_base = b * v_s0 + h * v_s1
-        v_src = v_new_ptr + v_new_base[:, None] + feature[None, :] * v_s2
-        source = tl.where(is_value[None, :], v_src, k_src)
-        mask = write_kv[:, None] & (feature[None, :] < tl.where(is_value[None, :], Dv, D))
-        payload = tl.load(source, mask, 0.)
-        v_buf_base = ((b * max_len + safe_slot) * H_kv + h) * Dv
-        k_dst = k_buf_ptr + k_buf_base[:, None] + feature[None, :]
-        v_dst = v_buf_ptr + v_buf_base[:, None] + feature[None, :]
-        tl.store(tl.where(is_value[None, :], v_dst, k_dst), payload, mask)
-    else:
-        k_vals = tl.load(
-            k_new_ptr + k_new_base[:, None] + d_offs[None, :] * k_s2,
-            mask=(d_offs[None, :] < D) & write_kv[:, None],
-            other=0.0,
-        )
-        tl.store(k_buf_ptr + k_buf_base[:, None] + d_offs[None, :], k_vals, mask=(d_offs[None, :] < D) & write_kv[:, None])
+    k_vals = tl.load(
+        k_new_ptr + k_new_base[:, None] + d_offs[None, :] * k_s2,
+        mask=(d_offs[None, :] < D) & write_kv[:, None],
+        other=0.0,
+    )
+    tl.store(k_buf_ptr + k_buf_base[:, None] + d_offs[None, :], k_vals, mask=(d_offs[None, :] < D) & write_kv[:, None])
 
-        dv_offs = tl.arange(0, BLOCK_Dv)
-        v_new_base = b * v_s0 + h * v_s1
-        v_buf_base = ((b * max_len + safe_slot) * H_kv + h) * Dv
-        v_vals = tl.load(
-            v_new_ptr + v_new_base[:, None] + dv_offs[None, :] * v_s2,
-            mask=(dv_offs[None, :] < Dv) & write_kv[:, None],
-            other=0.0,
-        )
-        tl.store(v_buf_ptr + v_buf_base[:, None] + dv_offs[None, :], v_vals, mask=(dv_offs[None, :] < Dv) & write_kv[:, None])
+    dv_offs = tl.arange(0, BLOCK_Dv)
+    v_new_base = b * v_s0 + h * v_s1
+    v_buf_base = ((b * max_len + safe_slot) * H_kv + h) * Dv
+    v_vals = tl.load(
+        v_new_ptr + v_new_base[:, None] + dv_offs[None, :] * v_s2,
+        mask=(dv_offs[None, :] < Dv) & write_kv[:, None],
+        other=0.0,
+    )
+    tl.store(v_buf_ptr + v_buf_base[:, None] + dv_offs[None, :], v_vals, mask=(dv_offs[None, :] < Dv) & write_kv[:, None])
 
     if retained_bound is not None:
         # The appended row is already in registers. Publish its contribution
@@ -429,7 +389,6 @@ def _call_cache_step_kernel_eager(
     snapshot_dst: Optional[torch.Tensor] = None,
     release_scan: bool = False,
     wait_for_norm: bool = False,
-    prefetch_mean: Optional[torch.Tensor] = None,
 ) -> None:
     (
         log_cum,
@@ -515,9 +474,6 @@ def _call_cache_step_kernel_eager(
     if wait_for_norm:
         options["launch_pdl"] = True
 
-    if prefetch_mean is not None and prefetch_mean.data_ptr() % 16:
-        prefetch_mean = None
-
     # One block owns a KV head and its shared decay timeline entry.
     _static_cache_step_kernel[(B, 1 if fused else H_kv)](
         log_cum,
@@ -564,13 +520,6 @@ def _call_cache_step_kernel_eager(
         retained_bound=retained_bound, snapshot_src=snapshot_src, snapshot_dst=snapshot_dst,
         RELEASE_SCAN=release_scan, WAIT_FOR_NORM=wait_for_norm,
         EARLY_SNAPSHOT=wait_for_norm and snapshot_dst is not None,
-        prefetch_mean=prefetch_mean,
-        PAIRED_KV=(
-            fused and wait_for_norm and retained_bound is None
-            and B == 16 and H_kv == 4 and D == Dv == 128
-            and 1024 <= max_len <= 1288
-            and k_new.dtype == v_new.dtype == k_buf.dtype == v_buf.dtype == torch.bfloat16
-        ),
         **options,
     )
 
@@ -599,7 +548,6 @@ def _cache_decode_step(
     snapshot_dst: Optional[torch.Tensor],
     release_scan: bool,
     wait_for_norm: bool,
-    prefetch_mean: Optional[torch.Tensor],
 ) -> None:
     _call_cache_step_kernel_eager(
         CacheStepBuffers(*buffers),
@@ -609,7 +557,7 @@ def _cache_decode_step(
         linear_mask_out=linear_mask_out, normalizer=normalizer,
         threshold=threshold, check_capacity=check_capacity, retained_bound=retained_bound,
         snapshot_src=snapshot_src, snapshot_dst=snapshot_dst, release_scan=release_scan,
-        wait_for_norm=wait_for_norm, prefetch_mean=prefetch_mean,
+        wait_for_norm=wait_for_norm,
     )
 
 
@@ -617,7 +565,7 @@ def _cache_decode_step(
 def _cache_decode_step_fake(
     buffers, decay, keys, values, route, query_heads,
     raw_decay, router_logits, decay_out, softmax_mask_out, linear_mask_out,
-    normalizer, threshold, check_capacity, retained_bound, snapshot_src, snapshot_dst, release_scan, wait_for_norm, prefetch_mean,
+    normalizer, threshold, check_capacity, retained_bound, snapshot_src, snapshot_dst, release_scan, wait_for_norm,
 ):
     return None
 
@@ -643,7 +591,6 @@ def cache_decode_step(
     snapshot_dst: Optional[torch.Tensor] = None,
     release_scan: bool = False,
     wait_for_norm: bool = False,
-    prefetch_mean: Optional[torch.Tensor] = None,
 ) -> None:
     """Update cache storage from completed inputs or fused raw logits.
 
@@ -660,12 +607,12 @@ def cache_decode_step(
             linear_mask_out=linear_mask_out, normalizer=normalizer,
             threshold=threshold, check_capacity=check_capacity, retained_bound=retained_bound,
             snapshot_src=snapshot_src, snapshot_dst=snapshot_dst, release_scan=release_scan,
-            wait_for_norm=wait_for_norm, prefetch_mean=prefetch_mean,
+            wait_for_norm=wait_for_norm,
         )
     # Flatten only the persistent cache structure at the compiler boundary.
     _cache_decode_step(
         list(buffers), decay, keys, values, route,
         query_heads, raw_decay, router_logits, decay_out,
         softmax_mask_out, linear_mask_out, normalizer, threshold, check_capacity,
-        retained_bound, snapshot_src, snapshot_dst, release_scan, wait_for_norm, prefetch_mean,
+        retained_bound, snapshot_src, snapshot_dst, release_scan, wait_for_norm,
     )

@@ -1,14 +1,12 @@
 """Packed attention with cumulative log-decay and independent H100 compute warpgroups."""
 import torch
 import triton
-import triton.language as tl
 from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 from triton.experimental.gluon.language.nvidia.ampere import async_copy
 from triton.experimental.gluon.language.nvidia.hopper import fence_async_shared, mbarrier, tma, warpgroup_mma, warpgroup_mma_wait
 from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 
-from .screening_bounds import FORWARD_SPREAD_FACTOR, MAX_ABS_COMPONENT, MAX_ABS_LOG_SCORE
 
 
 TILE_LAYOUT: gl.constexpr = gl.NVMMASharedLayout(128, 16, rank=3)
@@ -71,10 +69,10 @@ def _tail_first_tile(iteration, tiles):
 
 
 @gluon.jit
-def _stage_key(KDESC, k, decay_tiles, k_ready, k_free, decay_base, cols, tile, tiles, first_key,
+def _stage_key(KDESC, k, decay_tiles, k_ready, k_free, decay_base, cols, tile, tiles,
                b, hk, num_valid, origin, decay_scale, BK: gl.constexpr, DIM: gl.constexpr,
                KEY_STRIDE: gl.constexpr, K_STAGES: gl.constexpr, PRODUCER_BIAS: gl.constexpr):
-    key_start = first_key + (_tail_first_tile(tile, tiles) if PRODUCER_BIAS else tile) * BK
+    key_start = (_tail_first_tile(tile, tiles) if PRODUCER_BIAS else tile) * BK
     slot = tile % K_STAGES
     phase = tile // K_STAGES % 2
     if tile >= K_STAGES:
@@ -92,7 +90,7 @@ def _stage_key(KDESC, k, decay_tiles, k_ready, k_free, decay_base, cols, tile, t
 
 @gluon.jit
 def _load_tiles(QDESC, KDESC, VDESC, q, k, v, decay_tiles, qbar, k_ready, v_ready, k_free, v_free, v_tail, TK,
-                b, begin, hq, hk, tiles, first_key, KEY_DECAY, batch_offset, lh, num_valid,
+                b, begin, hq, hk, tiles, KEY_DECAY, batch_offset, lh, num_valid,
                 DECAY, POS, VALUE, T, TLOG, scale, DS: gl.constexpr, PS: gl.constexpr, KS: gl.constexpr,
                 BQ: gl.constexpr, BK: gl.constexpr, DIM: gl.constexpr, HK: gl.constexpr, paired, PRODUCER_BIAS: gl.constexpr,
                 K_LEAD: gl.constexpr, K_STAGES: gl.constexpr):
@@ -112,21 +110,21 @@ def _load_tiles(QDESC, KDESC, VDESC, q, k, v, decay_tiles, qbar, k_ready, v_read
         tma.async_load(QDESC, [b, begin + BQ, hq * DIM], qbar, q.index(1))
     if K_LEAD:
         if tiles > 0:
-            _stage_key(KDESC, k, decay_tiles, k_ready, k_free, decay_base, cols, 0, tiles, first_key,
+            _stage_key(KDESC, k, decay_tiles, k_ready, k_free, decay_base, cols, 0, tiles,
                        b, hk, num_valid, origin, decay_scale, BK, DIM, KS[1], K_STAGES, PRODUCER_BIAS)
     for tile in range(tiles):
-        key_start = first_key + (_tail_first_tile(tile, tiles) if PRODUCER_BIAS else tile) * BK
+        key_start = (_tail_first_tile(tile, tiles) if PRODUCER_BIAS else tile) * BK
         slot = tile % 2
         phase = tile // 2 % 2
         if K_LEAD:
             if tile + 1 < tiles:
-                _stage_key(KDESC, k, decay_tiles, k_ready, k_free, decay_base, cols, tile + 1, tiles, first_key,
+                _stage_key(KDESC, k, decay_tiles, k_ready, k_free, decay_base, cols, tile + 1, tiles,
                            b, hk, num_valid, origin, decay_scale, BK, DIM, KS[1], K_STAGES, PRODUCER_BIAS)
         elif PRODUCER_BIAS:
-            _stage_key(KDESC, k, decay_tiles, k_ready, k_free, decay_base, cols, tile, tiles, first_key,
+            _stage_key(KDESC, k, decay_tiles, k_ready, k_free, decay_base, cols, tile, tiles,
                        b, hk, num_valid, origin, decay_scale, BK, DIM, KS[1], K_STAGES, True)
         else:
-            _stage_key(KDESC, k, decay_tiles, k_ready, k_free, decay_base, cols, tile, tiles, first_key,
+            _stage_key(KDESC, k, decay_tiles, k_ready, k_free, decay_base, cols, tile, tiles,
                        b, hk, num_valid, 0., 0., BK, DIM, KS[1], K_STAGES, False)
         if tile >= 2:
             mbarrier.wait(v_free.index(slot), phase ^ 1)
@@ -166,17 +164,17 @@ def _load_tiles(QDESC, KDESC, VDESC, q, k, v, decay_tiles, qbar, k_ready, v_read
 
 
 @gluon.jit
-def _compute(VALUE, ROW_END, VALID, OUT, OUT_DESC, LOG, ROW_MAX, INV_SUM, MEAN, DECAY, KEY_DECAY, POS, TLOG,
-             HL: gl.constexpr, DS: gl.constexpr, KS: gl.constexpr, PS: gl.constexpr,
+def _compute(VALUE, ROW_END, OUT, OUT_DESC, LOG, ROW_MAX, INV_SUM, MEAN, DECAY, POS, TLOG,
+             DS: gl.constexpr, PS: gl.constexpr,
              T, TK, scale, HQ: gl.constexpr, HK: gl.constexpr, COUNTS: gl.constexpr,
              BQ: gl.constexpr, BK: gl.constexpr, DIM: gl.constexpr, NW: gl.constexpr,
-             VB: gl.constexpr, VH: gl.constexpr, OVERLAP: gl.constexpr, HAS_PREFIXES: gl.constexpr, UNSCALED: gl.constexpr,
-             q, k, v, decay_tiles, qbar, k_ready, v_ready, k_free, v_free, tiles, first_key,
-             b, batch_offset, begin, origin_row, hq, hk, ch, lh, min_visible, max_visible, K_STAGES: gl.constexpr):
+             UNSCALED: gl.constexpr,
+             q, k, v, decay_tiles, qbar, k_ready, v_ready, k_free, v_free, tiles,
+             b, batch_offset, begin, origin_row, hq, hk, ch, lh, K_STAGES: gl.constexpr):
     TRAIN: gl.constexpr = ROW_MAX is not None
     BASE2: gl.constexpr = DIM == 128
     LOCAL_SUM: gl.constexpr = (BASE2 and (TRAIN or UNSCALED)) or (DIM == 64 and not TRAIN)
-    PRELOAD_BIAS: gl.constexpr = UNSCALED and (not TRAIN or (DIM == 128 and not HAS_PREFIXES))
+    PRELOAD_BIAS: gl.constexpr = UNSCALED and (not TRAIN or DIM == 128)
     decay_scale = gl.div_rn(1.4426950216, scale) if UNSCALED else 0.
     score_layout: gl.constexpr = gl.NVMMADistributedLayout([3, 0], [NW, 1], [16, BK, 16])
     value_layout: gl.constexpr = gl.NVMMADistributedLayout([3, 0], [NW, 1], [16, DIM, 16])
@@ -196,13 +194,8 @@ def _compute(VALUE, ROW_END, VALID, OUT, OUT_DESC, LOG, ROW_MAX, INV_SUM, MEAN, 
     origin = gl.load(DECAY + batch_offset * DS[0] + first_pos * DS[1] + lh * DS[2],
                      (origin_row < T) & (first_pos < TLOG), 0.)
     origin = gl.where(gl.abs(origin) < float("inf"), origin, 0.)
-    if HAS_PREFIXES:
-        # Bounds cover both consumers and exclude nonexistent query rows.
-        first_masked = (min_visible - first_key) // BK
-        max_end = max_visible
-    else:
-        first_masked = (gl.min(end, 0) - first_key) // BK
-        max_end = gl.max(end, 0)
+    first_masked = gl.min(end, 0) // BK
+    max_end = gl.max(end, 0)
     mbarrier.wait(qbar, 0)
     q_tile = q.reshape((BQ, DIM))
     if DIM == 64 and not TRAIN:
@@ -233,7 +226,7 @@ def _compute(VALUE, ROW_END, VALID, OUT, OUT_DESC, LOG, ROW_MAX, INV_SUM, MEAN, 
         mbarrier.arrive(k_free.index(0))
         first_tile = tiles - 1 if PRELOAD_BIAS else 0
         p_float, alpha, beta, maximum, total = _decayed_probabilities(
-            score, first_key + first_tile * BK + cols, end, origin, query_decay, d, maximum, total, scale, decay_scale,
+            score, first_tile * BK + cols, end, origin, query_decay, d, maximum, total, scale, decay_scale,
             first_tile >= first_masked, TRAIN, BASE2, UNSCALED, LOCAL_SUM, PRELOAD_BIAS,
         )
         p = gl.convert_layout(p_float.to(gl.bfloat16), left)
@@ -251,17 +244,12 @@ def _compute(VALUE, ROW_END, VALID, OUT, OUT_DESC, LOG, ROW_MAX, INV_SUM, MEAN, 
                 else:
                     score_init = zero
                 kt = k.index(next_slot).reshape((BK, DIM))
-                if OVERLAP:
-                    pending_score = warpgroup_mma(q_operand, kt.permute((1, 0)), score_init, precision="tf32x3", is_async=True)
-                    mbarrier.wait(v_ready.index(slot), tile // 2 % 2)
-                    pending_value = warpgroup_mma(p, vt, value_zero if TRAIN and not BASE2 else acc, precision="tf32x3", is_async=True)
-                    score, _, _ = warpgroup_mma_wait(1, deps=(pending_score, q_operand, kt))
-                else:
-                    mbarrier.wait(v_ready.index(slot), tile // 2 % 2)
-                    tile_value = warpgroup_mma(p, vt, value_zero if TRAIN and not BASE2 else acc, precision="tf32x3")
-                    score = warpgroup_mma(q_operand, kt.permute((1, 0)), score_init, precision="tf32x3")
+                pending_score = warpgroup_mma(q_operand, kt.permute((1, 0)), score_init, precision="tf32x3", is_async=True)
+                mbarrier.wait(v_ready.index(slot), tile // 2 % 2)
+                pending_value = warpgroup_mma(p, vt, value_zero if TRAIN and not BASE2 else acc, precision="tf32x3", is_async=True)
+                score, _, _ = warpgroup_mma_wait(1, deps=(pending_score, q_operand, kt))
                 next_key_tile = _tail_first_tile(tile + 1, tiles) if PRELOAD_BIAS else tile + 1
-                col = first_key + next_key_tile * BK + cols
+                col = next_key_tile * BK + cols
                 if not PRELOAD_BIAS:
                     d = decay_tiles.index(next_slot).load(score_cols)
                 mbarrier.arrive(k_free.index(next_slot))
@@ -272,16 +260,14 @@ def _compute(VALUE, ROW_END, VALID, OUT, OUT_DESC, LOG, ROW_MAX, INV_SUM, MEAN, 
                     # Reduce the next tile's rescale flags while the current PV
                     # is outstanding. The result stays live across the drain.
                     needs_rescale = gl.max((alpha != 1.0).to(gl.int32), 0)
-                if OVERLAP:
-                    if PRELOAD_BIAS:
-                        flag_layout: gl.constexpr = gl.BlockedLayout([1], [32], [NW], [0])
-                        rescale_flag = gl.full((1,), 0, gl.int32, flag_layout) + needs_rescale
-                        tile_value, _, rescale_flag = warpgroup_mma_wait(
-                            0, deps=(pending_value, vt, rescale_flag),
-                        )
-                        needs_rescale = gl.sum(rescale_flag, 0)
-                    else:
-                        tile_value, _ = warpgroup_mma_wait(0, deps=(pending_value, vt))
+                    flag_layout: gl.constexpr = gl.BlockedLayout([1], [32], [NW], [0])
+                    rescale_flag = gl.full((1,), 0, gl.int32, flag_layout) + needs_rescale
+                    tile_value, _, rescale_flag = warpgroup_mma_wait(
+                        0, deps=(pending_value, vt, rescale_flag),
+                    )
+                    needs_rescale = gl.sum(rescale_flag, 0)
+                else:
+                    tile_value, _ = warpgroup_mma_wait(0, deps=(pending_value, vt))
                 mbarrier.arrive(v_free.index(slot))
                 if TRAIN and not BASE2:
                     acc += tile_value * gl.convert_layout(beta, value_rows)[:, None]
@@ -366,80 +352,12 @@ def _compute(VALUE, ROW_END, VALID, OUT, OUT_DESC, LOG, ROW_MAX, INV_SUM, MEAN, 
         tma.store_wait(0, read_only=False)
 
 
-@triton.jit(do_not_specialize=["TQ", "TLOG", "QB", "CB", "PLB"])
-def _packed_decay_prefixes(
-    Q, ROW_END, QUERY_DECAY, PACKED_LOG, POS, DECAY_BOUNDS, PREFIXES,
-    TQ, TLOG, TK, QB, CB, PLB, HQ: tl.constexpr, HK: tl.constexpr, HL: tl.constexpr,
-    COUNTS: tl.constexpr, QT: tl.constexpr, QH: tl.constexpr, QD: tl.constexpr,
-    CT: tl.constexpr, CH: tl.constexpr, PLT: tl.constexpr, PLH: tl.constexpr,
-    PB: tl.constexpr, PH: tl.constexpr, scale, BQ: tl.constexpr, BLOCK_K: tl.constexpr, SHARE: tl.constexpr, DIM: tl.constexpr,
-):
-    block = tl.program_id(0)
-    bh = tl.program_id(1).to(tl.int64)
-    head = bh * (2 if SHARE else 1)
-    b, hq = head // HQ, head % HQ
-    kh = hq // (HQ // HK)
-    lh = kh if HL == HK else hq
-    ch = kh if COUNTS == HK else hq
-    rows = block.to(tl.int64) * BQ + tl.arange(0, BQ)
-    row_end = tl.load(ROW_END + (b * TQ + rows) * COUNTS + ch, rows < TQ, 0)
-    scaling_f32 = scale.to(tl.float32)
-    first_key = 0
-    min_end = tl.min(tl.where(rows < TQ, row_end, TK), 0)
-    bounds_ptr = DECAY_BOUNDS + 2 * (b * HL + lh)
-    bound = tl.load(bounds_ptr)
-    margin = tl.load(bounds_ptr + 1)
-    if (min_end > BLOCK_K) & (bound < float("inf")):
-        kb = PACKED_LOG + b.to(tl.int64) * PLB + lh * PLH
-        anchor_decay = tl.load(kb + (min_end - 1) * PLT)
-        first_decay = tl.load(kb + (BLOCK_K - 1) * PLT)
-        if first_decay - anchor_decay > margin:
-            features = tl.arange(0, DIM)
-            q_block = tl.load(Q + b * QB + hq * QH + rows[:, None] * QT + features[None, :] * QD,
-                              (rows < TQ)[:, None], 0.)
-            qabs = tl.abs(q_block.to(tl.float32))
-            if SHARE:
-                next_head = tl.load(Q + b * QB + (hq + 1) * QH + rows[:, None] * QT + features[None, :] * QD,
-                                    (rows < TQ)[:, None], 0.)
-                next_abs = tl.abs(next_head.to(tl.float32))
-                qabs = tl.where(
-                    (qabs <= MAX_ABS_COMPONENT) & (next_abs <= MAX_ABS_COMPONENT),
-                    tl.maximum(qabs, next_abs), float("inf"),
-                )
-            qnorm = tl.sqrt(tl.max(tl.sum(tl.where(qabs <= MAX_ABS_COMPONENT, qabs * qabs, float("inf")), 1), 0))
-            spread = FORWARD_SPREAD_FACTOR * tl.abs(scaling_f32) * qnorm * bound
-            offset = tl.load(POS + b * PB + hq * PH).to(tl.int64)
-            query_pos = rows.to(tl.int64) + offset
-            log_cum_t = tl.load(QUERY_DECAY + b * CB + query_pos * CT + lh * CH,
-                                (rows < TQ) & (query_pos < TLOG), 0.)
-            safe_q = tl.min((tl.abs(log_cum_t) < MAX_ABS_LOG_SCORE).to(tl.int32), 0) != 0
-            # This anchor is visible to every row in the query tile.
-            required = margin + spread
-            if safe_q & (first_decay - anchor_decay > required):
-                lower = 1
-                upper = tl.cdiv(min_end, BLOCK_K)
-                while lower + 1 < upper:
-                    stride = tl.cdiv(upper - lower, 16)
-                    middle = lower + stride * (1 + tl.arange(0, 16))
-                    boundary = tl.load(kb + (middle * BLOCK_K - 1) * PLT,
-                                       middle < upper, anchor_decay)
-                    certified = (middle < upper) & (boundary - anchor_decay > required)
-                    lower = tl.max(tl.where(certified, middle, lower), 0)
-                    upper = tl.minimum(upper, lower + stride)
-                first_key = lower * BLOCK_K
-    metadata = PREFIXES + 3 * (bh * tl.num_programs(0) + block)
-    tl.store(metadata, first_key)
-    tl.store(metadata + 1, min_end)
-    tl.store(metadata + 2, tl.max(row_end, 0))
-
-
-
 @gluon.jit(do_not_specialize=["T"])
-def packed_decay_forward(QDESC, KDESC, VDESC, QUERY, BOUNDS, PREFIXES, VALUE, ROW_END, VALID, OUT, OUT_DESC, LOG, ROW_MAX, INV_SUM, MEAN, DECAY, KEY_DECAY, POS,
+def packed_decay_forward(QDESC, KDESC, VDESC, VALUE, ROW_END, VALID, OUT, OUT_DESC, LOG, ROW_MAX, INV_SUM, MEAN, DECAY, KEY_DECAY, POS,
                          TLOG, HL: gl.constexpr, DS: gl.constexpr, KS: gl.constexpr, PS: gl.constexpr,
                         T, TK, scale, HQ: gl.constexpr, HK: gl.constexpr, COUNTS: gl.constexpr,
                         BQ: gl.constexpr, BK: gl.constexpr, DIM: gl.constexpr, NW: gl.constexpr,
-                        VB: gl.constexpr, VH: gl.constexpr, OVERLAP: gl.constexpr, SHARE_KV: gl.constexpr, REVERSE_INTERLEAVED: gl.constexpr, UNSCALED: gl.constexpr, GROUP_KV: gl.constexpr, SKIP_COMPACT_LIVE: gl.constexpr, MIN_LIVE_KEYS: gl.constexpr):
+                        VB: gl.constexpr, VH: gl.constexpr, SHARE_KV: gl.constexpr, REVERSE_INTERLEAVED: gl.constexpr, UNSCALED: gl.constexpr, GROUP_KV: gl.constexpr, MIN_LIVE_KEYS: gl.constexpr):
     TILE_Q: gl.constexpr = BQ // 2 if SHARE_KV else BQ
     if REVERSE_INTERLEAVED:
         query_blocks = gl.num_programs(1)
@@ -471,9 +389,9 @@ def packed_decay_forward(QDESC, KDESC, VDESC, QUERY, BOUNDS, PREFIXES, VALUE, RO
         b = h // HQ
         hq = h % HQ
         hk = hq // (HQ // HK)
-    if SKIP_COMPACT_LIVE or MIN_LIVE_KEYS > 0:
+    if MIN_LIVE_KEYS > 0:
         valid_count = gl.load(VALID + b.to(gl.int64) * VB + hk * VH)
-        if valid_count < (256 if SKIP_COMPACT_LIVE else MIN_LIVE_KEYS):
+        if valid_count < MIN_LIVE_KEYS:
             return
     batch_offset = b.to(gl.int64)
     ch = hk if COUNTS == HK else hq
@@ -481,81 +399,29 @@ def packed_decay_forward(QDESC, KDESC, VDESC, QUERY, BOUNDS, PREFIXES, VALUE, RO
 
     row_layout: gl.constexpr = gl.BlockedLayout([1], [32], [NW], [0])
     rows = begin + gl.arange(0, TILE_Q, layout=row_layout)
-    first_key = 0
     if GROUP_KV:
         # Shared positions and counts make visibility monotonic for both heads.
         row_end = ROW_END + (batch_offset * T) * COUNTS + ch
-        least_visible = gl.load(row_end + begin * COUNTS)
         last_row = gl.minimum(begin + tile_rows - 1, T - 1)
         max_visible = gl.load(row_end + last_row * COUNTS)
-    elif PREFIXES is not None:
-        metadata = PREFIXES + 3 * (head_block * query_blocks + query_block)
-        first_key = gl.load(metadata)
-        least_visible = gl.load(metadata + 1)
-        max_visible = gl.load(metadata + 2)
-    elif DIM == 128 and ROW_MAX is not None and BOUNDS is None:
+    elif DIM == 128 and ROW_MAX is not None:
         # Causal counts are monotone for a fixed head and query offset.
         row_end = ROW_END + (batch_offset * T) * COUNTS + ch
-        least_visible = gl.load(row_end + begin * COUNTS)
         last_row = gl.minimum(begin + TILE_Q - 1, T - 1)
         max_visible = gl.load(row_end + last_row * COUNTS)
     else:
         visible = gl.load(ROW_END + (batch_offset * T + rows) * COUNTS + ch, rows < T, 0)
-        least_visible = gl.min(gl.where(rows < T, visible, TK), 0)
         max_visible = gl.max(visible, 0)
-    if PREFIXES is None and BOUNDS is not None:
-        if least_visible > BK:
-            bounds_ptr = BOUNDS + 2 * (b * HL + lh)
-            bound = gl.load(bounds_ptr)
-            margin = gl.load(bounds_ptr + 1)
-            packed_decay = KEY_DECAY + batch_offset * KS[0] + lh * KS[2]
-            first_boundary = gl.load(packed_decay + (BK - 1) * KS[1])
-            anchor = gl.load(packed_decay + (least_visible - 1) * KS[1])
-            if (bound < float("inf")) & (first_boundary - anchor > margin):
-                q_layout: gl.constexpr = gl.BlockedLayout([1, 4], [4, 8], [NW, 1], [1, 0])
-                qr = begin + gl.arange(0, TILE_Q, layout=gl.SliceLayout(1, q_layout))
-                qc = gl.arange(0, DIM, layout=gl.SliceLayout(0, q_layout))
-                row_ptr = ((batch_offset * T + qr) * HQ + hq) * DIM
-                qabs = gl.abs(gl.load(QUERY + row_ptr[:, None] + qc[None, :],
-                                     qr[:, None] < T, 0.).to(gl.float32))
-                if SHARE_KV:
-                    next_q = gl.abs(gl.load(QUERY + (row_ptr[:, None] + DIM) + qc[None, :],
-                                           qr[:, None] < T, 0.).to(gl.float32))
-                    qabs = gl.where(
-                        (qabs <= MAX_ABS_COMPONENT) & (next_q <= MAX_ABS_COMPONENT),
-                        gl.maximum(qabs, next_q), float("inf"),
-                    )
-                qnorm = gl.sqrt(gl.max(gl.sum(gl.where(qabs <= MAX_ABS_COMPONENT, qabs * qabs, float("inf")), 1), 0))
-                offset = gl.load(POS + b * PS[0] + hq * PS[1]).to(gl.int64)
-                q_pos = rows + offset
-                q_decay = gl.load(DECAY + batch_offset * DS[0] + q_pos * DS[1] + lh * DS[2],
-                                  (rows < T) & (q_pos < TLOG), 0.)
-                safe_q = gl.min((gl.abs(q_decay) < MAX_ABS_LOG_SCORE).to(gl.int32), 0) != 0
-                spread = (FORWARD_SPREAD_FACTOR * 0.69314718056) * gl.abs(scale) * qnorm * bound
-                required = margin + spread
-                if safe_q & (first_boundary - anchor > required):
-                    lower = 1
-                    upper = gl.cdiv(least_visible, BK)
-                    lane = 1 + gl.arange(0, 16, layout=row_layout)
-                    while lower + 1 < upper:
-                        stride = gl.cdiv(upper - lower, 16)
-                        middle = lower + stride * lane
-                        boundary = gl.load(packed_decay + (middle * BK - 1) * KS[1],
-                                           middle < upper, anchor)
-                        valid_boundary = (middle < upper) & (boundary - anchor > required)
-                        lower = gl.max(gl.where(valid_boundary, middle, lower), 0)
-                        upper = gl.minimum(upper, lower + stride)
-                    first_key = lower * BK
-    tiles = gl.cdiv(max_visible - first_key, BK)
+    tiles = gl.cdiv(max_visible, BK)
     q = gl.allocate_shared_memory(gl.bfloat16, [2, 1, BQ // 2, DIM], TILE_LAYOUT)
-    K_LEAD: gl.constexpr = DIM == 128 and ROW_MAX is None and UNSCALED and PREFIXES is None and OVERLAP
+    K_LEAD: gl.constexpr = DIM == 128 and ROW_MAX is None and UNSCALED
     K_STAGES: gl.constexpr = 2
     k = gl.allocate_shared_memory(gl.bfloat16, [K_STAGES, 1, BK, DIM], TILE_LAYOUT)
     v = gl.allocate_shared_memory(gl.bfloat16, [2, 1, BK, DIM], TILE_LAYOUT)
     decay_tiles = gl.allocate_shared_memory(gl.float32, [K_STAGES, BK], gl.SwizzledSharedLayout(1, 1, 1, [0]))
     num_valid = gl.load(VALID + b * VB + hk * VH)
     qbar = mbarrier.allocate_mbarrier()
-    PRODUCER_BIAS: gl.constexpr = UNSCALED and (ROW_MAX is None or (DIM == 128 and PREFIXES is None))
+    PRODUCER_BIAS: gl.constexpr = UNSCALED and (ROW_MAX is None or DIM == 128)
     k_ready = mbarrier.allocate_mbarrier(batch=K_STAGES)
     v_ready = mbarrier.allocate_mbarrier(batch=2)
     k_free = mbarrier.allocate_mbarrier(batch=K_STAGES)
@@ -577,17 +443,17 @@ def packed_decay_forward(QDESC, KDESC, VDESC, QUERY, BOUNDS, PREFIXES, VALUE, RO
         next_begin = begin if SHARE_KV else begin + BQ // 2
         next_head = hq + 1 if SHARE_KV else hq
     gl.warp_specialize(
-        ((_compute, (VALUE, ROW_END, VALID, OUT, OUT_DESC, LOG, ROW_MAX, INV_SUM, MEAN, DECAY, KEY_DECAY, POS, TLOG,
-                     HL, DS, KS, PS, T, TK, scale, HQ, HK, COUNTS, BQ // 2, BK, DIM, NW, VB, VH, OVERLAP, PREFIXES is not None, UNSCALED,
-                     q.index(0), k, v, decay_tiles, qbar, k_ready, v_ready, k_free, v_free, tiles, first_key,
-                     b, batch_offset, begin, begin, hq, hk, ch, lh, least_visible, max_visible, K_STAGES)),
-         (_compute, (VALUE, ROW_END, VALID, OUT, OUT_DESC, LOG, ROW_MAX, INV_SUM, MEAN, DECAY, KEY_DECAY, POS, TLOG,
-                     HL, DS, KS, PS, T, TK, scale, HQ, HK, COUNTS, BQ // 2, BK, DIM, NW, VB, VH, OVERLAP, PREFIXES is not None, UNSCALED,
-                     q.index(1), k, v, decay_tiles, qbar, k_ready, v_ready, k_free, v_free, tiles, first_key,
+        ((_compute, (VALUE, ROW_END, OUT, OUT_DESC, LOG, ROW_MAX, INV_SUM, MEAN, DECAY, POS, TLOG,
+                     DS, PS, T, TK, scale, HQ, HK, COUNTS, BQ // 2, BK, DIM, NW, UNSCALED,
+                     q.index(0), k, v, decay_tiles, qbar, k_ready, v_ready, k_free, v_free, tiles,
+                     b, batch_offset, begin, begin, hq, hk, ch, lh, K_STAGES)),
+         (_compute, (VALUE, ROW_END, OUT, OUT_DESC, LOG, ROW_MAX, INV_SUM, MEAN, DECAY, POS, TLOG,
+                     DS, PS, T, TK, scale, HQ, HK, COUNTS, BQ // 2, BK, DIM, NW, UNSCALED,
+                     q.index(1), k, v, decay_tiles, qbar, k_ready, v_ready, k_free, v_free, tiles,
                      b, batch_offset, next_begin, begin,
-                     next_head, hk, ch, lh, least_visible, max_visible, K_STAGES)),
+                     next_head, hk, ch, lh, K_STAGES)),
          (_load_tiles, (QDESC, KDESC, VDESC, q, k, v, decay_tiles, qbar, k_ready, v_ready, k_free, v_free,
-                        v_tail, TK, b, begin, hq, hk, tiles, first_key, KEY_DECAY, batch_offset, lh, num_valid,
+                        v_tail, TK, b, begin, hq, hk, tiles, KEY_DECAY, batch_offset, lh, num_valid,
                         DECAY, POS, VALUE, T, TLOG, scale, DS, PS, KS, BQ // 2, BK, DIM, HK, paired, PRODUCER_BIAS, K_LEAD, K_STAGES))),
         worker_num_warps=[NW, 1], worker_num_regs=[224, 32],
     )
@@ -601,7 +467,7 @@ def packed_decay_forward(QDESC, KDESC, VDESC, QUERY, BOUNDS, PREFIXES, VALUE, RO
         mbarrier.invalidate(v_free.index(slot))
 
 
-def launch(q, k, v, counts, valid, out, log, decay, key_decay, pos, scale, bq, bk, warps, overlap=True, decay_bounds=None, row_max=None, inv_sum=None, mean=None, skip_compact_live=False, min_live_keys=0):
+def launch(q, k, v, counts, valid, out, log, decay, key_decay, pos, scale, bq, bk, warps, *, row_max=None, inv_sum=None, mean=None, min_live_keys=0):
     b, t, h, d = q.shape
     cap, hk = k.shape[1:3]
     q_desc = TensorDescriptor.from_tensor(q.view(b, t, h*d), [1, bq // 2, d], TILE_LAYOUT)
@@ -611,29 +477,17 @@ def launch(q, k, v, counts, valid, out, log, decay, key_decay, pos, scale, bq, b
     share_kv = d == 64 and (h // hk) % 2 == 0 and counts.shape[-1] == hk and decay.shape[2] == hk and position_stride == 0
     grid = (triton.cdiv(t, bq // 2 if share_kv else bq), b * h // (2 if share_kv else 1))
     compute_warps = warps // 2
-    prefixes = None
-    if (d == 64 or row_max is not None) and decay_bounds is not None:
-        prefixes = torch.empty((grid[1], grid[0], 3), device=q.device, dtype=torch.int32)
-        qs, ds, ks = q.stride(), decay.stride(), key_decay.stride()
-        _packed_decay_prefixes[grid](
-            q, counts, decay, key_decay, pos, decay_bounds, prefixes,
-            t, decay.shape[1], cap, qs[0], ds[0], ks[0],
-            h, hk, decay.shape[-1], counts.shape[-1], *qs[1:],
-            ds[1], ds[2], ks[1], ks[2], pos.stride(0), position_stride,
-            scale, bq // 2 if share_kv else bq, bk, share_kv, d, num_warps=4,
-        )
-        decay_bounds = None
     reverse_interleaved = d == 64
     # Fused scaling pays off on runs with enough wide key tiles to amortize the setup.
-    min_bias_tiles = 4 if row_max is None and decay_bounds is None and prefixes is None else 24
+    min_bias_tiles = 4 if row_max is None else 24
     compact_key_tile = d == 128 and bk == 64 and cap < 512 and row_max is None
     unscaled = (
-        (d == 128 or (d == 64 and row_max is None and decay_bounds is None and prefixes is None))
+        (d == 128 or (d == 64 and row_max is None))
         and (bk == 128 or compact_key_tile) and cap >= min_bias_tiles * bk and 0.03125 <= scale <= 1.0
     )
     group = h // hk
     group_kv = (
-        d == 128 and group >= 2 and row_max is None and decay_bounds is None and prefixes is None
+        d == 128 and group >= 2 and row_max is None
         and counts.shape[-1] == hk and decay.shape[2] == hk and position_stride == 0
     )
     if group_kv:
@@ -647,7 +501,7 @@ def launch(q, k, v, counts, valid, out, log, decay, key_decay, pos, scale, bq, b
     if (inference_tma or training_tma) and out.dtype == torch.bfloat16 and out.is_contiguous():
         out_desc = TensorDescriptor.from_tensor(out.view(b, t, h*d), [1, bq // 2, d], TILE_LAYOUT)
     packed_decay_forward[attention_grid](
-        q_desc, k_desc, v_desc, q, decay_bounds, prefixes, v, counts, valid, out, out_desc, log, row_max, inv_sum, mean, decay, key_decay, pos,
+        q_desc, k_desc, v_desc, v, counts, valid, out, out_desc, log, row_max, inv_sum, mean, decay, key_decay, pos,
         decay.shape[1], decay.shape[2], decay.stride(), key_decay.stride(), (pos.stride(0), position_stride),
-        t, cap, scale if row_max is not None and d == 64 else scale * 1.4426950216, h, hk, counts.shape[-1], bq, bk, d, compute_warps, *valid.stride(), overlap, share_kv, reverse_interleaved, unscaled, group_kv, skip_compact_live, min_live_keys, num_warps=compute_warps,
+        t, cap, scale if row_max is not None and d == 64 else scale * 1.4426950216, h, hk, counts.shape[-1], bq, bk, d, compute_warps, *valid.stride(), share_kv, reverse_interleaved, unscaled, group_kv, min_live_keys, num_warps=compute_warps,
     )

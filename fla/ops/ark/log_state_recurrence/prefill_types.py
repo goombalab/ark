@@ -23,6 +23,7 @@ class PrefillWorkspaces(NamedTuple):
     decay_prefix: torch.Tensor
     decay_epoch: torch.Tensor
     chunk_decay: torch.Tensor
+    log_scores: torch.Tensor
 
 
 class PrefillResult(NamedTuple):
@@ -32,12 +33,6 @@ class PrefillResult(NamedTuple):
     route: torch.Tensor
     final_state: LogArkState | None
     auxiliaries: PrefillWorkspaces | None
-
-
-class KeyScales(NamedTuple):
-    weights: torch.Tensor
-    maxima: torch.Tensor
-    offsets: torch.Tensor
 
 
 class BackwardWorkspaces(NamedTuple):
@@ -52,5 +47,3 @@ class BackwardWorkspaces(NamedTuple):
     summary_probability: torch.Tensor
     readout_weights: torch.Tensor
     boundary_weights: torch.Tensor
-    pair_scale: torch.Tensor
-    keys: KeyScales

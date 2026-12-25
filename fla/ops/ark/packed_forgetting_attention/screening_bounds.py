@@ -8,9 +8,7 @@ MAX_ABS_COMPONENT = tl.constexpr(64.0)
 # Backward also bounds the log-mass gradient and softmax correction.
 MAX_ABS_COTANGENT = tl.constexpr(2.0 ** 24)
 
-# Forward compares two scores against an anchor. Backward bounds a single
-# score. Both include rounding headroom in the dot-product bound.
-FORWARD_SPREAD_FACTOR = tl.constexpr(2.02)
+# Include rounding headroom in the backward dot-product bound.
 BACKWARD_SCORE_FACTOR = tl.constexpr(1.02)
 # Require this log gap before treating a tile as negligible in backward.
 BACKWARD_LOG_GAP = tl.constexpr(96.0)
