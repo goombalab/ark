@@ -1338,36 +1338,26 @@ torch.library.register_autograd(
 
 
 @triton.jit(do_not_specialize=["TOKENS"])
-def _alignment_finalize_kernel(X, PARTIALS, MEAN, SUM, COUNT,
-                               N: tl.constexpr, B: tl.constexpr,
-                               H: tl.constexpr, TOKENS,
-                               BLOCK: tl.constexpr, HB: tl.constexpr):
+def _alignment_counts_kernel(PARTIALS, SUM, COUNT, H: tl.constexpr, TOKENS, HB: tl.constexpr):
     batch = tl.program_id(0).to(tl.int64)
     h = tl.arange(0, HB)
-    count = tl.sum(tl.load(PARTIALS + batch * H + h, (batch < B) & (h < H), 0))
-    tl.store(SUM + batch, count, batch < B)
-    tl.store(COUNT + batch, TOKENS, batch < B)
-    if batch == 0:
-        x = tl.arange(0, BLOCK).to(tl.int64)
-        total = tl.full((BLOCK,), 0, tl.float32)
-        for start in range(tl.cdiv(N, BLOCK)):
-            i = start * BLOCK + x
-            total += tl.load(X + i, i < N, 0).to(tl.float32)
-        tl.store(MEAN, tl.div_rn(tl.sum(total, 0), N))
+    count = tl.sum(tl.load(PARTIALS + batch * H + h, h < H, 0))
+    tl.store(SUM + batch, count)
+    tl.store(COUNT + batch, TOKENS)
 
 
 def _finalize_alignment(outputs, q, k):
     rows, *stats, partials = outputs
     batch, tokens = q.shape[:2]
     heads = k.shape[2]
-    mean = rows.new_empty(())
+    # Use the same FP32 reduction order as the per-row loss.
+    mean = rows.mean()
     sums = rows.new_empty((batch,))
     counts = rows.new_empty((batch,))
-    _alignment_finalize_kernel[(max(1, batch),)](
-        rows, partials, mean, sums, counts, rows.numel(), batch, heads,
-        tokens * heads, BLOCK=min(1024, host_next_power_of_2(max(1, rows.numel()))),
-        HB=host_next_power_of_2(heads),
-    )
+    if batch:
+        _alignment_counts_kernel[(batch,)](
+            partials, sums, counts, heads, tokens * heads, HB=host_next_power_of_2(heads),
+        )
     return mean, *stats, sums, counts
 
 
@@ -1500,7 +1490,7 @@ def materialized_feature_alignment_and_budget(
         router_threshold: hard routing threshold for the budget count.
 
     With return_token_count=True, also returns per-sample FP32 token counts
-    from the same finalization kernel. No count gradient is defined.
+    alongside the per-sample routing sums. No count gradient is defined.
 
     Returns (alignment_loss, linear_sum):
         alignment_loss: scalar, mean of per-row KL over B*Qn*Hkv*G rows.

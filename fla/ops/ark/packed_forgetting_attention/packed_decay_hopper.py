@@ -8,6 +8,8 @@ from triton.experimental.gluon.language.nvidia.ampere import async_copy
 from triton.experimental.gluon.language.nvidia.hopper import fence_async_shared, mbarrier, tma, warpgroup_mma, warpgroup_mma_wait
 from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
 
+from .screening_bounds import FORWARD_SPREAD_FACTOR, MAX_ABS_COMPONENT, MAX_ABS_LOG_SCORE
+
 
 TILE_LAYOUT: gl.constexpr = gl.NVMMASharedLayout(128, 16, rank=3)
 
@@ -400,14 +402,17 @@ def _packed_decay_prefixes(
                 next_head = tl.load(Q + b * QB + (hq + 1) * QH + rows[:, None] * QT + features[None, :] * QD,
                                     (rows < TQ)[:, None], 0.)
                 next_abs = tl.abs(next_head.to(tl.float32))
-                qabs = tl.where((qabs <= 64.) & (next_abs <= 64.), tl.maximum(qabs, next_abs), float("inf"))
-            qnorm = tl.sqrt(tl.max(tl.sum(tl.where(qabs <= 64., qabs * qabs, float("inf")), 1), 0))
-            spread = 2.02 * tl.abs(scaling_f32) * qnorm * bound
+                qabs = tl.where(
+                    (qabs <= MAX_ABS_COMPONENT) & (next_abs <= MAX_ABS_COMPONENT),
+                    tl.maximum(qabs, next_abs), float("inf"),
+                )
+            qnorm = tl.sqrt(tl.max(tl.sum(tl.where(qabs <= MAX_ABS_COMPONENT, qabs * qabs, float("inf")), 1), 0))
+            spread = FORWARD_SPREAD_FACTOR * tl.abs(scaling_f32) * qnorm * bound
             offset = tl.load(POS + b * PB + hq * PH).to(tl.int64)
             query_pos = rows.to(tl.int64) + offset
             log_cum_t = tl.load(QUERY_DECAY + b * CB + query_pos * CT + lh * CH,
                                 (rows < TQ) & (query_pos < TLOG), 0.)
-            safe_q = tl.min((tl.abs(log_cum_t) < 1048576.).to(tl.int32), 0) != 0
+            safe_q = tl.min((tl.abs(log_cum_t) < MAX_ABS_LOG_SCORE).to(tl.int32), 0) != 0
             # This anchor is visible to every row in the query tile.
             required = margin + spread
             if safe_q & (first_decay - anchor_decay > required):
@@ -516,14 +521,17 @@ def packed_decay_forward(QDESC, KDESC, VDESC, QUERY, BOUNDS, PREFIXES, VALUE, RO
                 if SHARE_KV:
                     next_q = gl.abs(gl.load(QUERY + (row_ptr[:, None] + DIM) + qc[None, :],
                                            qr[:, None] < T, 0.).to(gl.float32))
-                    qabs = gl.where((qabs <= 64.) & (next_q <= 64.), gl.maximum(qabs, next_q), float("inf"))
-                qnorm = gl.sqrt(gl.max(gl.sum(gl.where(qabs <= 64., qabs * qabs, float("inf")), 1), 0))
+                    qabs = gl.where(
+                        (qabs <= MAX_ABS_COMPONENT) & (next_q <= MAX_ABS_COMPONENT),
+                        gl.maximum(qabs, next_q), float("inf"),
+                    )
+                qnorm = gl.sqrt(gl.max(gl.sum(gl.where(qabs <= MAX_ABS_COMPONENT, qabs * qabs, float("inf")), 1), 0))
                 offset = gl.load(POS + b * PS[0] + hq * PS[1]).to(gl.int64)
                 q_pos = rows + offset
                 q_decay = gl.load(DECAY + batch_offset * DS[0] + q_pos * DS[1] + lh * DS[2],
                                   (rows < T) & (q_pos < TLOG), 0.)
-                safe_q = gl.min((gl.abs(q_decay) < 1048576.).to(gl.int32), 0) != 0
-                spread = (2.02 * 0.69314718056) * gl.abs(scale) * qnorm * bound
+                safe_q = gl.min((gl.abs(q_decay) < MAX_ABS_LOG_SCORE).to(gl.int32), 0) != 0
+                spread = (FORWARD_SPREAD_FACTOR * 0.69314718056) * gl.abs(scale) * qnorm * bound
                 required = margin + spread
                 if safe_q & (first_boundary - anchor > required):
                     lower = 1

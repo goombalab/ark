@@ -542,6 +542,12 @@ def chunk_log_state_gla_fwd(
             BD_SUMMARY, BV_SUMMARY = 32, 128
         else:
             BV_SUMMARY, summary_warps = 64, 2
+    # Reuse each value panel across more BF16 features on larger grids.
+    if hopper and bf16_logs and value.dtype == torch.bfloat16 and chunk_size == 64 and D == V:
+        if D == 64 and summary_work >= 128:
+            BD_SUMMARY = 32
+        elif D in (64, 128) and BV_SUMMARY == 32:
+            summary_warps = 2
     if chunk_size >= 128:
         BD_SUMMARY, summary_warps = 64, 4
         BV_SUMMARY = 64 if V <= 64 else 128

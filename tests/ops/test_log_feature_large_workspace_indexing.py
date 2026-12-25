@@ -10,21 +10,24 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA requ
 
 
 def test_matrix_partial_gradient_offsets_past_two_billion_elements():
-    # Matrix VJP partials have four key/query tiles per token. The fifth
-    # batch starts at 2**31 FP32 elements, independently of element byte size.
-    b, t, h, d = 5, 65536, 16, 128
+    # QBOUND and KP now hold one reduced feature vector per token.
+    # The fifth batch starts at 2**31 elements in each buffer.
+    b, t, h, d = 5, 262144, 16, 128
     per_batch = t * h * d
-    assert 4 * per_batch * 4 == 2**31
-    required = (b * per_batch * 4 + 3 * b * per_batch) * 4
+    assert 4 * per_batch == 2**31
+    required = 5 * b * per_batch * 4
     if torch.cuda.mem_get_info()[0] < required + 4 * 1024**3:
         pytest.skip("requires the matrix-VJP workspaces plus 4 GiB of free memory")
 
-    # Read-only aliasing is intentional: QP and KP have identical layout.
-    partial = torch.empty((b, t // 64, h, 16, 16, d), device="cuda")
-    feature = 1.0 + 2.0 * (torch.arange(d, device="cuda") % 2)
-    for batch in range(b):
-        partial[batch].copy_(feature * (batch + 1))
     q = torch.zeros((b, t, h, d), device="cuda")
+    qbound, kp = torch.empty_like(q), torch.empty_like(q)
+    feature = 1.0 + 2.0 * (torch.arange(d, device="cuda") % 2)
+    # Supply the same causal tile sums that the former kernel reduced itself.
+    tile = torch.arange(t, device="cuda") % 64 // 16
+    for batch in range(b):
+        values = feature * (batch + 1)
+        qbound[batch].copy_((tile + 1)[:, None, None] * values)
+        kp[batch].copy_((4 - tile)[:, None, None] * values)
     dq = torch.empty_like(q)
     dk = torch.empty_like(q)
     qr, block = 2, 256
@@ -32,12 +35,12 @@ def test_matrix_partial_gradient_offsets_past_two_billion_elements():
     chunk_log_state_bwd_kernel_reduce_dqk[
         (qblocks + b * per_batch // block,)
     ](
-        partial, q, None, False, partial, q, None, dq, dk,
+        q, None, False, kp, qbound, None, dq, dk,
         t, h, h, d, b, block, d, qr,
         num_warps=4, enable_fp_fusion=False,
     )
     # Nonconstant feature cotangents keep the query projection nonzero, so
-    # both QP and KP address wrapping is observable. Query/key gradients
+    # both QBOUND and KP address wrapping is observable. Query/key gradients
     # sum their causally eligible tiles; every batch has a distinct factor.
     # These integer-valued results are exactly representable in FP32. Address
     # correctness must be exact under every --precision policy.

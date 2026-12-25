@@ -70,24 +70,29 @@ reused with the new schema; the public Python entry point is unchanged.
 
 ### Scaling the 64×64 score matrix
 
-Each routed key belongs to one scale group. The planner starts each group
-with the first unassigned key and includes rows with the same finite
-features whose log coordinates differ from the seed by at most 16.
-The per-feature range within a group is therefore at most 32. A column
-belongs to exactly one group, and all groups use the same full 64×64
-contraction. An empty chunk needs no local product.
+Each chunk uses one 64×64 score product. The number of products is
+independent of key values. Unrouted keys and missing features contribute
+zero. For routed keys, define the following log offsets.
 
-For feature `d`, let `m[d]` be the maximum log key in the group. For each
-query choose `u[i] = max_d(q[i,d] + m[d])`. The operands are
-`exp(q[i,d] + m[d] - u[i])` and `exp(k[j,d] - m[d])`. Missing features
-have zero weight. For a query with any matching feature, one query
-operand reaches one and the corresponding key operand is at least
-`exp(-32)` for every key in the group. Thus a later key cannot erase
-the whole product of an earlier visible pair.
+- Take the midpoint `h[d]` of the minimum and maximum finite log keys
+  in each feature. Missing features contribute zero weight.
+- Remove a per-key offset `r[j] = max_d (k[j,d] - h[d])`.
+- Compute the remaining feature maximum `m[d] = max_j (k[j,d] - r[j])`.
+- For each query use `u[i] = max_d (q[i,d] + m[d])`.
+
+The matrix operands are `2^44 exp(q + m - u)` and `2^44 exp(k - r - m)`.
+The exponents are nonpositive. The binary factors extend the range for
+small products while leaving room for FP32 accumulation. The pair weight
+carries another factor of `2^24` so a small exponential can multiply a
+large score without first rounding to a subnormal. The incoming state
+carries the same combined factor of `2^112`. A power-of-two row rescaling
+removes it and adjusts the log mass before the value product.
+The range remains finite. A feature far below the maxima can still
+underflow, including when a later key sets the scale for a causal row.
 
 A reverse scan sums gates from `j+1` through `i` directly. The kernel
 masks future keys, unrouted keys and pairs crossing a reset before
-taking a row maximum over the local log scales `u[i] + decay[i,j]`
+taking a row maximum over the local log scales `u[i] + r[j] + decay[i,j]`
 and the incoming state. Only then does it exponentiate the relative
 scales. Decay never enters either matrix operand.
 

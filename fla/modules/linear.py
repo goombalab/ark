@@ -1264,7 +1264,17 @@ def _round_projection_cotangent_kernel(G, Out, rows, cols: tl.constexpr, s0, s1,
 
 def _fp32_gradient_products(gradient, x, weight, need_input, need_weight, *,
                             higher_order, existing=None):
-    """Prepare a FP32 cotangent once for its input and parameter products."""
+    """Compute projection input and weight gradients from an FP32 cotangent."""
+    # For a vector projection the weight gradient is an outer product.
+    # Native FP32 GEMV and outer avoid narrowing the cotangent in either
+    # product and need no temporary matrix of rounded gradients.
+    if gradient.shape[0] == 1 and not higher_order:
+        g = gradient[0]
+        dx = torch.mv(weight.float().t(), g).unsqueeze(0) if need_input else None
+        if dx is not None and existing is not None:
+            dx = existing.reshape_as(dx) + dx
+        dw = torch.outer(g, x[0].float()) if need_weight else None
+        return dx, dw
     if higher_order:
         gradient, x, weight = gradient.float(), x.float(), weight.float()
         dx = gradient @ weight if need_input else None
@@ -1272,21 +1282,20 @@ def _fp32_gradient_products(gradient, x, weight, need_input, need_weight, *,
             dx = existing.reshape_as(dx) + dx
         dw = gradient.t() @ x if need_weight else None
     else:
-        g = torch.empty(gradient.shape, device=gradient.device, dtype=torch.bfloat16)
-        if gradient.numel():
-            _round_projection_cotangent_kernel[(host_cdiv(gradient.numel(), 1024),)](
-                gradient, g, *gradient.shape, *gradient.stride(), 1024, num_warps=4,
-            )
-        dx = None
-        if need_input:
-            if existing is not None and not torch.compiler.is_compiling():
-                dx = existing.reshape(g.shape[0], weight.shape[1])
-                torch.addmm(dx, g, weight, out_dtype=torch.float32, out=dx)
-            else:
-                dx = torch.mm(g, weight, out_dtype=torch.float32)
-                if existing is not None:
-                    dx = existing.reshape_as(dx) + dx
-        dw = torch.mm(g.t(), x, out_dtype=torch.float32) if need_weight else None
+        # Rounding the incoming FP32 gradient to BF16 here compounds
+        # across residual blocks. Keep three more mantissa bits for dX
+        # and add any other projection's contribution in FP32.
+        dx = matmul_fp32_bf16(
+            gradient, weight, existing=existing, token_axis=0, use_tf32=True,
+        ) if need_input else None
+        dw = None
+        if need_weight:
+            g = torch.empty(gradient.shape, device=gradient.device, dtype=torch.bfloat16)
+            if gradient.numel():
+                _round_projection_cotangent_kernel[(host_cdiv(gradient.numel(), 1024),)](
+                    gradient, g, *gradient.shape, *gradient.stride(), 1024, num_warps=4,
+                )
+            dw = torch.mm(g.t(), x, out_dtype=torch.float32)
     return dx, dw
 
 

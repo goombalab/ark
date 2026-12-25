@@ -15,7 +15,7 @@ import triton
 import triton as tr
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
-from .chunk_o import _exp_terms, readout_weights_tile, scaled_operands_tile
+from .chunk_o import _exp_terms, readout_weights_tile, scaled_query_tile
 from fla.ops.utils.dot import dot_with_precision
 from fla.ops.utils.op import compensated_add
 from fla.utils import host_cdiv, host_next_power_of_2
@@ -197,7 +197,7 @@ def _sum_products(a, b, axis: tl.constexpr):
 
 
 @triton.jit(do_not_specialize=["T"])
-def _matrix_readout_statistics(Q, Gate, W, Maxima, Group, Count, P, E, L, A, BW, Shift, Factor, Den,
+def _matrix_readout_statistics(Q, Gate, W, Maxima, Offset, P, E, L, A, BW, Shift, Factor, Den,
                                T, HQ: tl.constexpr, HS: tl.constexpr, D: tl.constexpr, BD: tl.constexpr,
                                SCORE_PRECISION: tl.constexpr):
     chunk, bh = tl.program_id(0), tl.program_id(1)
@@ -209,7 +209,7 @@ def _matrix_readout_statistics(Q, Gate, W, Maxima, Group, Count, P, E, L, A, BW,
     addr = row[:, None] * D + d[None, :]
     q = tl.load(Q + addr, d[None, :] < D, -float("inf")).to(tl.float32)
     a, bw, shift, factor = readout_weights_tile(
-        q, W, Maxima, Group, Count, Gate, E, P, L, frame * HS + sh,
+        q, W, Maxima, Offset, Gate, E, P, L, frame * HS + sh,
         frame * 64, sh, HS, D, BD, 64, 64, 0, SCORE_PRECISION,
     )
     pair = (frame * HQ + h) * 4096 + t[:, None] * 64 + t[None, :]
@@ -861,7 +861,7 @@ def chunk_log_state_bwd_kernel_dv_boundary(
 
 
 @triton.jit(do_not_specialize=["T"])
-def _matrix_readout_dqk(Q, W, Maxima, Group, Count, Factor, S, Den, DQ, DK,
+def _matrix_readout_dqk(Q, W, Maxima, Factor, S, Den, DQ, DK,
                         T, HQ: tl.constexpr, HS: tl.constexpr, D: tl.constexpr, BD: tl.constexpr,
                         PREC: tl.constexpr):
     chunk, bh = tl.program_id(0), tl.program_id(1)
@@ -873,23 +873,15 @@ def _matrix_readout_dqk(Q, W, Maxima, Group, Count, Factor, S, Den, DQ, DK,
     ix = row[:, None] * D + d[None, :]
     q = tl.load(Q + ix, d[None, :] < D, -float("inf")).to(tl.float32)
     keys = tl.load(W + (ci * 64 + t[:, None]) * D + d[None, :], d[None, :] < D, 0.)
-    labels = tl.load(Group + ci * 64 + t)
-    count = tl.load(Count + ci)
     pair = (frame * HQ + h) * 4096 + t[:, None] * 64 + t[None, :]
     den = tl.load(Den + row)
     scale = tl.load(Factor + pair) / tl.where(den > 0., den, 1.)[:, None]
     ds = tl.load(S + pair) * scale
-    dq = tl.zeros((64, BD), tl.float32)
-    dk = tl.zeros((64, BD), tl.float32)
-    for group in tl.range(0, count, num_stages=1):
-        qw, kw, _ = scaled_operands_tile(q, keys, labels, Maxima, ci, group, D, BD, 64, True)
-        # The factor already masks noncausal pairs and resets. Columns
-        # belong to exactly one group, so dK needs no inter-group sum.
-        if DQ is not None:
-            dq += qw * dot_with_precision(ds, kw, PREC)
-        if DK is not None:
-            part = kw * dot_with_precision(tl.trans(ds), qw, PREC)
-            dk = tl.where(labels[:, None] == group, part, dk)
+    qw, _ = scaled_query_tile(q, Maxima, ci, D, BD, PREC != "tf32")
+    if DQ is not None:
+        dq = qw * dot_with_precision(ds, keys, PREC)
+    if DK is not None:
+        dk = keys * dot_with_precision(tl.trans(ds), qw, PREC)
     if DQ is not None:
         tl.store(DQ + ix, tl.load(DQ + ix, d[None, :] < D, 0.) + dq, d[None, :] < D)
     if DK is not None:

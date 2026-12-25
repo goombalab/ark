@@ -256,7 +256,7 @@ def chunk_log_state_gla_bwd(
     kp = torch.empty_like(q, dtype=torch.float32) if need_k else None
     if need_q or need_k:
         kernels._matrix_readout_dqk[(N, B * HQ)](
-            q, *aux.keys, aux.pair_scale, s, row_den, dq if need_q else None, kp,
+            q, aux.keys.weights, aux.keys.maxima, aux.pair_scale, s, row_den, dq if need_q else None, kp,
             T, HQ, HS, D, max(16, triton.next_power_of_2(D)),
             PREC="tf32" if bf16_features else "tf32x3",
             num_warps=8 if D >= 128 else 4, num_stages=1,

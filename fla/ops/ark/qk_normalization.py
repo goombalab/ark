@@ -29,6 +29,11 @@ if TYPE_CHECKING:
     from fla.layers.ark import Ark
 
 
+# With |x| <= 1e18 / D, the unscaled sum of D squares is at most 1e36 / D,
+# leaving headroom below the FP32 maximum.
+_UNSCALED_NORM_LIMIT = tl.constexpr(1.0e18)
+
+
 class ArkNormalizedFeatures(NamedTuple):
     q: torch.Tensor
     k: torch.Tensor
@@ -606,7 +611,7 @@ def _qk_norm_backward_tile(X, DY, DL, W, B, DX, rows, valid_rows,
         RMS and B is None and X.dtype.element_ty == tl.float32 and FEATURE_MAP != "log_relu"
     ):
         # Use the unscaled FP32 formula when the sum of squares has headroom.
-        scale = tl.where(max_abs > 1.0e18 / D, max_abs, 1.0)
+        scale = tl.where(max_abs > _UNSCALED_NORM_LIMIT / D, max_abs, 1.0)
     else:
         scale = tl.maximum(max_abs, 1.0)
     u = tl.div_rn(x, scale[:, None])
