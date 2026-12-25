@@ -988,19 +988,21 @@ def _fused_aux_v2_fwd_op(
     )
 
 
+def _alignment_fake(q, k, idx, *, aggregate=False):
+    batch = q.shape[0]
+    heads = k.shape[2]
+    shape = (batch, idx.shape[1], heads, q.shape[2] // heads)
+    stats = tuple(q.new_empty(shape, dtype=torch.float32) for _ in range(4))
+    loss = q.new_empty(() if aggregate else shape, dtype=torch.float32)
+    budget = q.new_empty((batch,), dtype=torch.float32)
+    if aggregate:
+        return loss, *stats, budget, torch.empty_like(budget)
+    return loss, *stats, budget
+
+
 @_fused_aux_v2_fwd_op.register_fake
-def _fused_aux_v2_fwd_fake(
-    q, k, q_lin, k_lin_g, logf_cumsum, router_logits, idx,
-    linear_scale, router_threshold,
-):
-    B, _, Hq, _ = q.shape
-    Hkv = k.shape[2]
-    G = Hq // Hkv
-    Qn = idx.shape[1]
-    stats = tuple(
-        q.new_empty((B, Qn, Hkv, G), dtype=torch.float32) for _ in range(5)
-    )
-    return stats + (q.new_empty((B,), dtype=torch.float32),)
+def _fused_aux_v2_fwd_fake(q, k, q_lin, k_lin_g, logf_cumsum, router_logits, idx, linear_scale, router_threshold):
+    return _alignment_fake(q, k, idx)
 
 
 @torch.library.custom_op("ark::fused_aux_v2_bwd", mutates_args=())
@@ -1052,18 +1054,14 @@ def _fused_aux_v2_bwd_fake(
     return tuple(t if input_grads or i == 5 else t.new_empty((0,)*t.ndim) for i, t in enumerate(result))
 
 
-def _fused_aux_v2_setup_context(ctx, inputs, output):
-    (
-        q, k, q_lin, k_lin_g, logf_cumsum, router_logits, idx,
-        linear_scale, _,
-    ) = inputs
-    _, lse_att, lse_lin, lse_mix, sq, _ = output
-    ctx.save_for_backward(
-        q, k, q_lin, k_lin_g, logf_cumsum, router_logits, idx,
-        lse_att, lse_lin, lse_mix, sq,
-    )
-    ctx.linear_scale = linear_scale
-    ctx.mark_non_differentiable(lse_att, lse_lin, lse_mix, sq)
+def _alignment_setup(ctx, inputs, output):
+    # Both schemas end with the scale and threshold. The four per-row
+    # statistics have the unaggregated loss shape even for a scalar loss.
+    stats = output[1:5]
+    ctx.save_for_backward(*inputs[:-2], *stats)
+    ctx.linear_scale = inputs[-2]
+    ctx.kl_shape = tuple(stats[0].shape)
+    ctx.mark_non_differentiable(*stats, *output[6:])
     ctx.set_materialize_grads(False)
 
 
@@ -1115,7 +1113,7 @@ def _fused_aux_v2_backward(
 
 
 torch.library.register_autograd(
-    "ark::fused_aux_v2_fwd", _fused_aux_v2_backward, setup_context=_fused_aux_v2_setup_context
+    "ark::fused_aux_v2_fwd", _fused_aux_v2_backward, setup_context=_alignment_setup
 )
 
 
@@ -1151,18 +1149,8 @@ def _fused_aux_log_v2_fwd_op(
 
 
 @_fused_aux_log_v2_fwd_op.register_fake
-def _fused_aux_log_v2_fwd_fake(
-    q, k, linear_logits, logf_cumsum, router_logits, idx,
-    linear_scale, router_threshold,
-):
-    B, _, _, _ = q.shape
-    Hkv = k.shape[2]
-    G = q.shape[2] // Hkv
-    Qn = idx.shape[1]
-    stats = tuple(
-        q.new_empty((B, Qn, Hkv, G), dtype=torch.float32) for _ in range(5)
-    )
-    return stats + (q.new_empty((B,), dtype=torch.float32),)
+def _fused_aux_log_v2_fwd_fake(q, k, linear_logits, logf_cumsum, router_logits, idx, linear_scale, router_threshold):
+    return _alignment_fake(q, k, idx)
 
 
 def _fused_aux_log_v2_bwd_op(
@@ -1239,37 +1227,6 @@ def _fused_aux_log_v2_bwd_fake(
     return tuple(t if input_grads or i == 4 else t.new_empty((0,)*t.ndim) for i, t in enumerate(result))
 
 
-def _fused_aux_log_v2_setup_context(ctx, inputs, output):
-    ctx.set_materialize_grads(False)
-    (
-        q,
-        k,
-        linear_logits,
-        logf_cumsum,
-        router_logits,
-        idx,
-        linear_scale,
-        _,
-    ) = inputs
-    _, lse_att, lse_lin, lse_mix, sq, _ = output
-    ctx.save_for_backward(
-        q,
-        k,
-        linear_logits,
-        logf_cumsum,
-        router_logits,
-        idx,
-        lse_att,
-        lse_lin,
-        lse_mix,
-        sq,
-    )
-    ctx.kl_shape = tuple(output[0].shape)
-    ctx.linear_scale = linear_scale
-    ctx.mark_non_differentiable(lse_att, lse_lin, lse_mix, sq)
-    ctx.set_materialize_grads(False)
-
-
 def _fused_aux_log_v2_backward(
     ctx, grad_kl, grad_lse_att, grad_lse_lin, grad_lse_mix, grad_sq, grad_linear_sum,
 ):
@@ -1328,7 +1285,7 @@ def _fused_aux_log_v2_backward(
 torch.library.register_autograd(
     "ark::fused_aux_log_v2_fwd",
     _fused_aux_log_v2_backward,
-    setup_context=_fused_aux_log_v2_setup_context,
+    setup_context=_alignment_setup,
 )
 
 
@@ -1361,6 +1318,10 @@ def _finalize_alignment(outputs, q, k):
     return mean, *stats, sums, counts
 
 
+def _mean_gradient(ctx, grad):
+    return None if grad is None else (grad / math.prod(ctx.kl_shape)).expand(ctx.kl_shape)
+
+
 @torch.library.custom_op("ark::fused_aux_v2_aggregate", mutates_args=())
 def _fused_aux_v2_aggregate(q: torch.Tensor,
     k: torch.Tensor,
@@ -1381,29 +1342,15 @@ def _fused_aux_v2_aggregate(q: torch.Tensor,
 
 @_fused_aux_v2_aggregate.register_fake
 def _fused_aux_v2_aggregate_fake(q, k, q_lin, k_lin_g, logf_cumsum, router_logits, idx, linear_scale, router_threshold):
-    outputs = _fused_aux_v2_fwd_fake(q, k, q_lin, k_lin_g, logf_cumsum, router_logits, idx, linear_scale, router_threshold)
-    return (q.new_empty((), dtype=torch.float32), *outputs[1:],
-            q.new_empty((q.shape[0],), dtype=torch.float32))
-
-
-def _fused_aux_v2_aggregate_setup(ctx, inputs, output):
-    _fused_aux_v2_setup_context(ctx, inputs, output[:6])
-    q, k = inputs[:2]
-    idx = inputs[6]
-    ctx.mean_shape = (q.shape[0], idx.shape[1], k.shape[2], q.shape[2] // k.shape[2])
-    ctx.kl_shape = ctx.mean_shape
-    ctx.mean_numel = math.prod(ctx.mean_shape)
-    # Retain the original zero-cotangent behavior for partial-output backward.
-    ctx.mark_non_differentiable(*output[1:5], output[6])
+    return _alignment_fake(q, k, idx, aggregate=True)
 
 
 def _fused_aux_v2_aggregate_backward(ctx, grad, ga, gl, gm, gs, gb, gc):
-    rows = None if grad is None else (grad / ctx.mean_numel).expand(ctx.mean_shape)
-    return _fused_aux_v2_backward(ctx, rows, None, None, None, None, gb)
+    return _fused_aux_v2_backward(ctx, _mean_gradient(ctx, grad), None, None, None, None, gb)
 
 
 torch.library.register_autograd("ark::fused_aux_v2_aggregate",
-    _fused_aux_v2_aggregate_backward, setup_context=_fused_aux_v2_aggregate_setup)
+    _fused_aux_v2_aggregate_backward, setup_context=_alignment_setup)
 
 
 def _fused_aux_log_v2_aggregate(q: torch.Tensor,
@@ -1432,29 +1379,15 @@ torch.library.impl("ark::fused_aux_log_v2_aggregate", "default", _fused_aux_log_
 
 @torch.library.register_fake("ark::fused_aux_log_v2_aggregate")
 def _fused_aux_log_v2_aggregate_fake(q, k, linear_logits, logf_cumsum, router_logits, idx, linear_scale, router_threshold):
-    outputs = _fused_aux_log_v2_fwd_fake(q, k, linear_logits, logf_cumsum, router_logits, idx, linear_scale, router_threshold)
-    return (q.new_empty((), dtype=torch.float32), *outputs[1:],
-            q.new_empty((q.shape[0],), dtype=torch.float32))
-
-
-def _fused_aux_log_v2_aggregate_setup(ctx, inputs, output):
-    _fused_aux_log_v2_setup_context(ctx, inputs, output[:6])
-    q, k = inputs[:2]
-    idx = inputs[5]
-    ctx.mean_shape = (q.shape[0], idx.shape[1], k.shape[2], q.shape[2] // k.shape[2])
-    ctx.kl_shape = ctx.mean_shape
-    ctx.mean_numel = math.prod(ctx.mean_shape)
-    # Retain the original zero-cotangent behavior for partial-output backward.
-    ctx.mark_non_differentiable(*output[1:5], output[6])
+    return _alignment_fake(q, k, idx, aggregate=True)
 
 
 def _fused_aux_log_v2_aggregate_backward(ctx, grad, ga, gl, gm, gs, gb, gc):
-    rows = None if grad is None else (grad / ctx.mean_numel).expand(ctx.mean_shape)
-    return _fused_aux_log_v2_backward(ctx, rows, None, None, None, None, gb)
+    return _fused_aux_log_v2_backward(ctx, _mean_gradient(ctx, grad), None, None, None, None, gb)
 
 
 torch.library.register_autograd("ark::fused_aux_log_v2_aggregate",
-    _fused_aux_log_v2_aggregate_backward, setup_context=_fused_aux_log_v2_aggregate_setup)
+    _fused_aux_log_v2_aggregate_backward, setup_context=_alignment_setup)
 
 
 def materialized_feature_alignment_and_budget(

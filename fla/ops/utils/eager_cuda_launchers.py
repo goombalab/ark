@@ -29,6 +29,13 @@ class TrainingShape(NamedTuple):
     chunk_size: int
     short_bounds: tuple[int, int]
 
+    def matches(self, x):
+        if x.ndim < 3 or x.shape[0] != 1:
+            return False
+        chunks, remainder = divmod(x.shape[1], self.chunk_size)
+        lower, upper = self.short_bounds
+        return remainder == 0 and lower <= chunks <= upper
+
 
 @contextmanager
 def scope(x, shape: TrainingShape):
@@ -205,16 +212,11 @@ class _ForwardContext:
         self.materialize = enabled
 
 
-def _matches_short_shape(x, shape):
-    lower, upper = shape.short_bounds
-    return x.ndim >= 3 and x.shape[0] == 1 and lower * shape.chunk_size <= x.shape[1] <= upper * shape.chunk_size
-
-
 def short_training_shape(x):
     if not active(x):
         return None
     shape = _training.get()
-    return shape if _matches_short_shape(x, shape) else None
+    return shape if shape.matches(x) else None
 
 
 def autograd_forward(*, attributes=(), shape_attribute=None, materialize=True, tensor_position=0):
@@ -308,7 +310,7 @@ def autograd_backward(*, attributes, shape_attribute=None, flat_rows=(), flat_sc
             x = grads[0]
             if x is None:
                 x = next((grad for grad in grads[1:] if grad is not None), None)
-            if x is None or not _matches_short_shape(x, shape):
+            if x is None or not shape.matches(x):
                 return backward(ctx, *grads)
             length = x.shape[1]
             metadata = tuple(None if field == shape_attribute else getattr(ctx, field)

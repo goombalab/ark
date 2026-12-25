@@ -38,7 +38,7 @@ except ImportError:
 
 from fla.debug_utils import debug_enabled
 from fla.ops.utils import eager_cuda_launchers
-from fla.ops.utils.matmul import matmul_fp32_bf16, matmul_tile, prepare_fp32_bf16_parts
+from fla.ops.utils.matmul import matmul_fp32_bf16, matmul_tile
 from fla.ops.utils.pack import pack_tensors_kernel
 from fla.utils import host_cdiv, is_hopper_device
 
@@ -1285,9 +1285,7 @@ def _fp32_gradient_products(gradient, x, weight, need_input, need_weight, *,
         # Rounding the incoming FP32 gradient to BF16 here compounds
         # across residual blocks. Keep three more mantissa bits for dX
         # and add any other projection's contribution in FP32.
-        dx = matmul_fp32_bf16(
-            gradient, weight, existing=existing, token_axis=0, use_tf32=True,
-        ) if need_input else None
+        dx = matmul_fp32_bf16(gradient, weight, existing=existing) if need_input else None
         dw = None
         if need_weight:
             g = torch.empty(gradient.shape, device=gradient.device, dtype=torch.bfloat16)

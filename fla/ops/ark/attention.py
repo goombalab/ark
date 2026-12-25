@@ -34,16 +34,6 @@ def _inference_mode_enabled() -> bool:
     return torch.is_inference_mode_enabled()
 
 
-def eager_training_chunk_bounds(length):
-    chunks, remainder = divmod(length, EAGER_TRAINING_SHAPE.chunk_size)
-    if remainder:
-        return None
-    for bounds in (EAGER_TRAINING_SHAPE.short_bounds, (48, 64)):
-        if bounds[0] <= chunks <= bounds[1]:
-            return bounds
-    return None
-
-
 def enable_eager_cuda_launchers(
     hidden_states, config, *, training, use_cache, output_attentions, gradient_checkpointing,
 ):
@@ -56,9 +46,8 @@ def enable_eager_cuda_launchers(
         and not gradient_checkpointing
         and config.feature_map == "1+elu"
         and (config.num_heads, config.num_kv_heads, config.head_qk_dim) == (20, 4, 128)
-        and hidden_states.shape[0] == 1
         and hidden_states.shape[-1] == 2560
-        and eager_training_chunk_bounds(hidden_states.shape[1]) is not None
+        and EAGER_TRAINING_SHAPE.matches(hidden_states)
         and torch.is_autocast_enabled("cuda")
         and torch.get_autocast_dtype("cuda") == torch.bfloat16
     ):
@@ -237,20 +226,19 @@ class _JointAttention(torch.autograd.Function):
                 and k.shape[-2:] == (4, 128) and v.shape[-2:] == (4, 128)
                 and q.dtype == k.dtype == v.dtype == torch.bfloat16
                 and strict and output_fp32 and log_cum is not None):
-            bounds = eager_training_chunk_bounds(q.shape[1])
-            if bounds is not None:
+            if EAGER_TRAINING_SHAPE.matches(q):
                 options = dict(scale=scale, layer_idx=None, strict=strict, output_fp32=output_fp32)
                 operands = (q, k, v, position, log_cum, q_log, k_log, value, gate, route, retain_mask)
                 if all(x.data_ptr() % 16 == 0 for x in operands):
                     run = eager_cuda_launchers.launcher(
                         ("joint_attention_forward", scale),
                         lambda *values: _joint_attention_packed_forward(*values, **options),
-                        operands, _eager_training_dimensions(operands, q.shape[1]), bounds,
+                        operands, _eager_training_dimensions(operands, q.shape[1]), EAGER_TRAINING_SHAPE.short_bounds,
                     )
                     result = run(*operands) if run is not None else None
                     if result is not None:
                         ctx.input_length = k.shape[1]
-                        ctx.native_backward = bounds == EAGER_TRAINING_SHAPE.short_bounds
+                        ctx.native_backward = True
                         ctx.save_for_backward(*result[1:])
                         ctx.scale, ctx.layer_idx, ctx.strict = scale, layer_idx, strict
                         ctx.set_materialize_grads(False)
@@ -296,7 +284,7 @@ class _JointAttention(torch.autograd.Function):
                 operands = (grad, *saved)
                 run = eager_cuda_launchers.launcher(
                     ("joint_attention_backward", scale), backward_operation, operands,
-                    _eager_training_dimensions(operands, grad.shape[1]), eager_training_chunk_bounds(grad.shape[1]),
+                    _eager_training_dimensions(operands, grad.shape[1]), EAGER_TRAINING_SHAPE.short_bounds,
                 )
                 result = run(*operands) if run is not None else None
                 if result is not None:

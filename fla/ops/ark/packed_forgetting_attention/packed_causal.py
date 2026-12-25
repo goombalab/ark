@@ -2522,6 +2522,60 @@ def _initialize_partial_gradients(
                  0., (k[:, None] < nv) & (v[None, :] < DV))
 
 
+def _backward_schedule(B, T_q, T_k, D, D_v, G, dtypes, device, hopper, wide_hopper, direct_dq):
+    """Choose tiles and query/key partitions once, in order of precedence."""
+    short = T_q <= 64 and T_k <= 64
+    bf16 = all(dtype == torch.bfloat16 for dtype in dtypes)
+    wide = max(D, D_v) > 128
+    tuned = bf16 and not wide
+    long_d64 = (
+        tuned and D == D_v == 64 and T_q >= 8192 and T_k >= 512
+        and _packed_attention_device_profile(device) == "H100"
+    )
+    if hopper:
+        key_block = 64 if direct_dq and T_k <= 64 else hopper.BLOCK_K
+        tile = (32 if wide_hopper else hopper.BLOCK_Q, key_block, 8, 1)
+        return tile, G * hopper.QUERY_PARTS, hopper.KEY_PARTS, tuned, long_d64
+    if long_d64:
+        return (64, 64, 4, 1), G * 12, 32, tuned, long_d64
+
+    if tuned:
+        if T_q <= 64:
+            tile = (64, 16, 4, 2)
+        elif T_q <= 256:
+            tile = (64 if D <= 64 else 32, 16, 4, 1)
+        elif T_q <= 1024:
+            tile = (64, 16, 4, 2) if D <= 64 else (32, 32, 4, 2)
+        else:
+            tile = (32, 64, 4, 3 if D <= 64 else 2)
+    elif wide and torch.float32 in dtypes:
+        # Wider FP32 contractions exceed shared memory with a 64-key tile.
+        tile = (32, 32, 4, 1)
+    elif short:
+        tile = (64, 16, 4, 1)
+    elif D >= 128 and T_q > 4096:
+        tile = (32, 64, 4, 2 if bf16 else 1)
+    elif torch.float32 in dtypes:
+        tile = (32, 32, 4, 1)
+    else:
+        tile = (32, 64, 4, 2)
+
+    if short:
+        return tile, G, 1 if tuned else host_cdiv(T_k, tile[1]), tuned, long_d64
+    if tuned and T_q > 4096:
+        parts = 12
+    elif D >= 128 and T_q >= 4096:
+        parts = 5 if tuned and B > 1 else min(8, 4 + host_cdiv(T_q, 2048))
+    else:
+        parts = 4
+    if tuned and D == D_v == 128 and parts == 5 and _packed_attention_device_profile(device) == "H100":
+        key_parts = 36
+    else:
+        key_parts = 16 if T_q > 4096 else 8
+    key_parts = min(key_parts, host_next_power_of_2(max(1, host_cdiv(T_k, tile[1]))))
+    return tile, G * parts, key_parts, tuned, long_d64
+
+
 def _launch_packed_attention_backward(
     Q: torch.Tensor,
     K: torch.Tensor,
@@ -2675,57 +2729,9 @@ def _launch_packed_attention_backward(
     BLOCK_D = max(16, host_next_power_of_2(D))
     BLOCK_DV = max(16, host_next_power_of_2(D_v))
 
-    short = T_q <= 64 and T_k <= 64
-    tile_config = (32,32,4,1) if short else (32,64,4,2)
-    if T_q > 4096 and D >= 128:
-        tile_config = (32,128,8,1)
-    if Q.dtype == torch.float32 or K.dtype == torch.float32 or V.dtype == torch.float32:
-        tile_config = (32,32,4,1)
-    if short:
-        tile_config = (64,16,4,1)
-    if D >= 128 and T_q > 4096:
-        # Two stages improve operand overlap for BF16 without changing products.
-        stages = 2 if Q.dtype == K.dtype == V.dtype == torch.bfloat16 else 1
-        tile_config = (32,64,4,stages)
-    if (BLOCK_D > 128 or BLOCK_DV > 128) and (
-        Q.dtype == torch.float32 or K.dtype == torch.float32 or V.dtype == torch.float32
-    ):
-        # Wide FP32 contractions exceed shared memory with the D128 key tile.
-        tile_config = (32, 32, 4, 1)
-    tuned_bf16 = Q.dtype == K.dtype == V.dtype == torch.bfloat16 and BLOCK_D <= 128 and BLOCK_DV <= 128
-    if tuned_bf16:
-        if T_q <= 64:
-            tile_config = (64, 16, 4, 2)
-        elif T_q <= 256:
-            tile_config = (64 if D <= 64 else 32, 16, 4, 1)
-        elif T_q <= 1024:
-            tile_config = (64, 16, 4, 2) if D <= 64 else (32, 32, 4, 2)
-        else:
-            tile_config = (32, 64, 4, 3 if D <= 64 else 2)
-    long_h100_d64 = (
-        tuned_bf16 and D == D_v == 64 and T_q >= 8192 and T_k >= 512
-        and _packed_attention_device_profile(device) == "H100"
+    tile_config, query_splits, key_parts, tuned_bf16, long_h100_d64 = _backward_schedule(
+        B, T_q, T_k, D, D_v, G, (Q.dtype, K.dtype, V.dtype), device, hopper, wide_hopper, direct_dq,
     )
-    if long_h100_d64:
-        tile_config = (64, 64, 4, 1)
-    if hopper:
-        key_block = 64 if direct_dq and T_k <= 64 else hopper.BLOCK_K
-        query_block = 32 if wide_hopper else hopper.BLOCK_Q
-        tile_config = (query_block, key_block, 8, 1)
-    # Each split owns one query head; tune partitions per head without changing
-    # the fused computation. Fewer long-query partitions reduce finalizer traffic.
-    query_splits = G * (1 if short else (min(8, 4 + host_cdiv(T_q, 2048)) if D >= 128 and T_q >= 4096 else 4))
-    # Query/head producer parallelism is unchanged. Long sequences share one
-    # FP32 KV accumulation partition; small workloads retain separate owners
-    # so that no initialization/atomic stage is needed.
-    # D64 at intermediate lengths does not amortize atomic initialization.
-    # This tunes ownership partition counts, not the fused computation.
-    if tuned_bf16 and D >= 128 and B > 1 and T_q >= 4096:
-        query_splits = G * 5
-    if tuned_bf16 and T_q > 4096:
-        query_splits = G * 12
-    if hopper:
-        query_splits = G * hopper.QUERY_PARTS
     share_kv_parts = T_q >= 4096 and (D >= 128 or T_q >= 8192)
     kv_parts = 1 if share_kv_parts else query_splits
     decay_parts = query_splits // G if share_kv_parts else query_splits
@@ -2748,25 +2754,6 @@ def _launch_packed_attention_backward(
         sum_dp_k_buf = torch.empty(1, device=device, dtype=torch.float32)
 
     key_tiles = host_cdiv(T_k, tile_config[1])
-    key_parts = key_tiles if short else 8
-    if T_q > 4096:
-        key_parts = 16
-    if tuned_bf16 and short:
-        key_parts = 1
-    if (tuned_bf16 and D == D_v == 128 and share_kv_parts and query_splits == G * 5
-            and _packed_attention_device_profile(device) == "H100"):
-        # Keep key slices short when five query partitions share dK and dV.
-        key_parts = 36
-    if long_h100_d64:
-        # Keep one compiled partition count and trim the launch grid for
-        # compact KV buffers. Larger buffers distribute live tiles at runtime.
-        key_parts = 32
-    else:
-        key_parts = min(key_parts, host_next_power_of_2(max(1, key_tiles)))
-
-    if hopper:
-        key_parts = hopper.KEY_PARTS
-
     part_size = part_stride = 0
     target_k, target_v, target_p = dK, dV, sum_dp_k_buf
     if query_splits > 1:
@@ -2799,6 +2786,7 @@ def _launch_packed_attention_backward(
     pos_batch = position_strides[0]
     pos_head = position_strides[1] if len(position_strides) == 2 and q_pos_start.shape[1] != 1 else 0
     if hopper:
+        query_block, key_block = tile_config[:2]
         q_desc, do_desc, dq_dst = hopper.descriptors(
             Q, grad_out, dQ if direct_dq else dq_parts, tail_q=tail_q, direct=direct_dq, block_q=query_block,
         )

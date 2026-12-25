@@ -51,15 +51,13 @@ def test_routing_and_kv_packing_reuse_kernels(compilation_misses):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_projection_gradient_products_reuse_kernels(compilation_misses):
-    from fla.ops.utils.matmul import matmul_fp32_bf16, prepare_fp32_bf16_parts
+    from fla.modules.linear import _fp32_gradient_products
 
     for length in (320, 321):
         gradient = torch.ones((length, 64), device="cuda", dtype=torch.float32)
         weight = torch.ones((64, 96), device="cuda", dtype=torch.bfloat16)
         operand = torch.ones((length, 96), device="cuda", dtype=torch.bfloat16)
-        parts = prepare_fp32_bf16_parts(gradient)
-        dx = matmul_fp32_bf16(gradient, weight, parts, token_axis=0)
-        dw = matmul_fp32_bf16(gradient.T, operand, parts.transpose(1, 2), token_axis=1)
+        dx, dw = _fp32_gradient_products(gradient, operand, weight, True, True, higher_order=False)
         assert torch.all(dx == 64)
         assert torch.all(dw == length)
         torch.cuda.synchronize()

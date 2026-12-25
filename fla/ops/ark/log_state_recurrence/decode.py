@@ -94,27 +94,28 @@ def _validate_decode_attention(
     return kv_heads
 
 
-TMA_MIN_CAPACITY = {2: 2048, 4: 2048, 8: 2048, 16: 2048}
+TMA_MIN_CAPACITY = 2048
 
 
-def _omit_neutral_compact_partitions(batch, capacity):
-    return (
+class _CompactScan(NamedTuple):
+    recent_tiles: int
+    splits: int
+    elide_payload: bool
+    omit_partitions: bool
+
+
+def _compact_scan(batch, capacity, *, bounded, has_decay):
+    """Schedule a dense TMA cache with one decay stream per KV head."""
+    short = batch in (2, 8) and capacity <= 2312
+    if not (bounded or short or (has_decay and capacity < MIN_RETAINED_SCAN_CAPACITY)):
+        return None
+    elide = batch == 16 and 16384 <= capacity < 32768
+    smaller_window = elide or (batch == 8 and 16384 <= capacity < 65536)
+    omit = bounded and (
         batch == 8 and 16384 <= capacity <= 16648
         or batch == 16 and 8192 <= capacity <= 8456
     )
-
-
-def _use_single_merge_group(batch, capacity):
-    return (
-        batch == 8 and 2048 <= capacity <= 2312
-        or batch == 4 and 32768 <= capacity <= 33032
-    )
-
-
-def _short_readout_blend(batch: int, capacity: int) -> tuple[bool, bool]:
-    b16_mid = batch == 16 and 4096 <= capacity <= 4360
-    b16_short = batch == 16 and (1024 <= capacity <= 1288 or 2048 <= capacity <= 2312)
-    return b16_mid, b16_short
+    return _CompactScan(4 if smaller_window else 8, 3 if batch == 8 else 4, elide, omit)
 
 
 def _scan_schedule(
@@ -135,7 +136,7 @@ def _scan_schedule(
     padded_value = min(128, 1 << (max(16, value_dim) - 1).bit_length())
     if (
         owned_causal_prefix and eligible and bfloat16 and batch in (2, 4, 16)
-        and capacity >= TMA_MIN_CAPACITY[batch]
+        and capacity >= TMA_MIN_CAPACITY
         and (query_heads, kv_heads, key_dim, value_dim) == (20, 4, 128, 128)
     ):
         # Small batches need more work per head to fill the GPU.
@@ -453,88 +454,52 @@ def _fused_decode_step_logstate(
     BLOCK_D = max(16, host_next_power_of_2(K))
     native_kv = q_attn.dtype == k_buf.dtype == v_buf.dtype and k_buf.element_size() == 2
     contiguous_kv = k_buf.stride(-1) == v_buf.stride(-1) == 1
-    owned_causal_prefix = _retained_cache_is_causal and inplace_state and n_valid is not None and q_pos_start.ndim == 1
-    # With a short owned cache, four equal partitions give each KV head
-    # enough parallel work without allocating or computing split counts.
-    fixed_short = (
-        _retained_cache_is_causal and inplace_state and n_valid is not None
-        and capability == (9, 0) and native_kv and contiguous_kv
-        and q_attn.dtype == torch.bfloat16 and (HQ, HK, K, V) == (20, 4, 128, 128)
-        and B in (2, 8) and 1024 <= k_buf.shape[1] <= 1536
-    )
+    capacity = k_buf.shape[1]
+    owned_cache = _retained_cache_is_causal and inplace_state and n_valid is not None
+    owned_causal_prefix = owned_cache and q_pos_start.ndim == 1
+    hopper_kv = capability == (9, 0) and native_kv and q_attn.dtype == torch.bfloat16
+    can_overlap = owned_causal_prefix and hopper_kv
+    full_width = hopper_kv and (HQ, HK, K, V) == (20, 4, 128, 128)
+    causal_prefix = owned_causal_prefix and full_width
+    short = 1024 <= capacity <= 1536
+    fixed_short = owned_cache and full_width and contiguous_kv and short and B in (2, 8)
     if fixed_short:
         BLOCK_TK, pipeline_stages, scan_warps, per_head_splits, cap_partitions = 64, 2, 4, 4, False
     else:
         BLOCK_TK, pipeline_stages, scan_warps, per_head_splits, cap_partitions = _scan_schedule(
-            B, HK, HQ, K, V, k_buf.shape[1],
+            B, HK, HQ, K, V, capacity,
             native_kv=native_kv, contiguous_kv=contiguous_kv, capability=capability,
             bfloat16=q_attn.dtype == torch.bfloat16, owned_causal_prefix=owned_causal_prefix,
         )
     k_descriptor, v_descriptor = None, None
-    causal_prefix = (
-        owned_causal_prefix and capability == (9, 0) and native_kv and q_attn.dtype == torch.bfloat16
-        and (HQ, HK, K, V) == (20, 4, 128, 128)
-    )
-    if causal_prefix and mean0.dtype == torch.float32 and H == 4 and (
-        (B in (2, 4) and 1024 <= k_buf.shape[1] <= 1536)
-        or (B == 2 and 32768 <= k_buf.shape[1] <= 33032)
-    ):
-        # Use more independent value tiles when few requests occupy the GPU.
+    grouped_values = causal_prefix and mean0.dtype == torch.float32 and H == 4
+    if grouped_values and short and B in (2, 4):
         BV = 16
     NV = host_cdiv(V, BV)
-    # Narrower value tiles expose more parallelism for the two BF16 bands.
-    capacity = k_buf.shape[1]
-    split_values = (
-        causal_prefix and mean0.dtype == torch.float32 and H == 4
-        and B in (1, 2, 4, 8) and 512 <= capacity <= 8192
-    )
+    split_values = grouped_values and B in (1, 2, 4, 8) and 512 <= capacity <= 8192
     scan_width = 128
     if split_values:
         scan_width = 32 if B >= 2 and capacity >= 4096 else 64
     # The allocated history must fit one complete tile per scheduled split.
-    if owned_causal_prefix and k_buf.shape[1] >= BLOCK_TK * per_head_splits:
+    if owned_causal_prefix and capacity >= BLOCK_TK * per_head_splits:
         k_descriptor, v_descriptor = _retained_kv_descriptors(
             k_buf, v_buf, q_scan, tile=BLOCK_TK, capability=capability, scan_width=scan_width,
         )
-    # Keep the existing cutoff, merge, and overlap schedule independent of
-    # whether the retained scan can issue descriptor loads.
+    shared_decay = logf_cumsum.shape[2] == HK
     tuned_tma_scan = (
-        k_descriptor is not None and causal_prefix
-        and k_buf.shape[1] >= TMA_MIN_CAPACITY.get(B, math.inf)
-        and k_buf.is_contiguous() and v_buf.is_contiguous()
+        k_descriptor is not None and causal_prefix and B in (2, 4, 8, 16)
+        and capacity >= TMA_MIN_CAPACITY and k_buf.is_contiguous() and v_buf.is_contiguous()
     )
-    bounded = (
-        _retained_norm_bound is not None and owned_causal_prefix
-        and capability == (9, 0) and native_kv and q_attn.dtype == torch.bfloat16
-        and logf_cumsum.shape[2] == HK
-    )
-    # Keep the already tuned compact schedule. On other schedules, including
-    # newly eligible TMA layouts, omit only whole existing partitions.
-    compact_cutoff = bounded and tuned_tma_scan
-    whole_partitions = bounded and not compact_cutoff
-    recent_tiles = 0
-    elide_neutral_payload = False
-    short_compact_scan = (
-        tuned_tma_scan and logf_cumsum.shape[2] == HK
-        and B in (2, 8) and 2048 <= k_buf.shape[1] <= 2312
-    )
-    compact_scan = tuned_tma_scan and logf_cumsum.shape[2] == HK and (
-        compact_cutoff or short_compact_scan
-        or (_retained_has_decay and k_buf.shape[1] < MIN_RETAINED_SCAN_CAPACITY)
-    )
-    if compact_scan:
-        midrange_b8 = B == 8 and 16384 <= k_buf.shape[1] < 65536
-        elide_neutral_payload = B == 16 and 16384 <= k_buf.shape[1] < 32768
-        recent_tiles = 4 if midrange_b8 or elide_neutral_payload else 8
-        per_head_splits = 3 if B == 8 else 4
-    shared_query_decay = causal_prefix and recent_tiles > 0
-    if shared_query_decay:
-        # With smaller value panels, prefetch the next tile while both
-        # exponent bands of the current tile are being contracted.
+    bounded = _retained_norm_bound is not None and can_overlap and shared_decay
+    compact = _compact_scan(
+        B, capacity, bounded=bounded, has_decay=_retained_has_decay,
+    ) if tuned_tma_scan and shared_decay else None
+    if compact is not None:
+        per_head_splits = compact.splits
         pipeline_stages = 2 if split_values else 1
-    # The tuned long-context windows use fixed per-head splits to avoid
-    # rebuilding the same partition metadata for each tile.
-    adaptive = k_buf.shape[1] > 512 and not fixed_short and recent_tiles == 0
+    recent_tiles = compact.recent_tiles if compact is not None else 0
+    elide_neutral_payload = compact is not None and compact.elide_payload
+    adaptive = capacity > 512 and not fixed_short and compact is None
     splits = per_head_splits * HK
     merge_tile = (1 if splits <= 4 else 8) if adaptive else min(8, host_next_power_of_2(per_head_splits))
     scratch_splits = splits if adaptive else per_head_splits
@@ -550,21 +515,13 @@ def _fused_decode_step_logstate(
     ) else 1
     # PDL only changes the producer/consumer ordering. The retained scan's
     # causal shortcut, tile geometry and TMA eligibility are independent.
-    can_overlap = owned_causal_prefix and capability == (9, 0) and native_kv and q_attn.dtype == torch.bfloat16
     dependent_launch = _snapshot_ready and can_overlap
     release_after_setup = adaptive or tuned_tma_scan
     if _recurrent_coefficients is not None and not dependent_launch:
         raise ValueError("prepared recurrent coefficients require an owned in-place log-state decode")
     wait_for_append = _append_released and can_overlap
-    # For these dense owned caches, element offsets including padded
-    # token/head tails and split scratch fit in signed 32 bits.
-    narrow_offsets = tuned_tma_scan and (
-        (B in (2, 4) and 32768 <= capacity <= 33032)
-        or (B == 4 and 16384 <= capacity <= 16648)
-        or (B == 8 and 2048 <= capacity <= 2312)
-    )
     index32 = (
-        (split_values or narrow_offsets) and logf_cumsum.shape[2] == HK
+        split_values and shared_decay
         and all(tensor.is_contiguous() and tensor.numel() < 2**27 for tensor in (
             q_scan, k_buf, v_buf, key_idx, q_pos_start, logf_cumsum, logk_buf,
             n_valid, m_part, l_part, acc_part,
@@ -634,7 +591,7 @@ def _fused_decode_step_logstate(
         BLOCK_D=BLOCK_D,
         SPLITS=splits,
         ADAPTIVE=adaptive,
-        T_K=k_buf.shape[1],
+        T_K=capacity,
         PIPELINE_STAGES=pipeline_stages,
         CAP_PARTITIONS=cap_partitions,
         KV_BATCH_SCALE=kv_batch_scale,
@@ -643,7 +600,7 @@ def _fused_decode_step_logstate(
         # Inductor needs explicit values for unused Triton arguments.
         NORM_BOUND=_retained_norm_bound if bounded else None,
         RECENT_TILES=recent_tiles,
-        WHOLE_PARTITIONS=whole_partitions,
+        WHOLE_PARTITIONS=bounded and compact is None,
         MERGE_TILE=merge_tile,
         LOG_STATE=log0,
         LOG_SNAPSHOT=state.log_mass_scratch,
@@ -652,10 +609,7 @@ def _fused_decode_step_logstate(
         CAUSAL_PREFIX=causal_prefix,
         INDEX32=index32,
         SCAN_WIDTH=scan_width,
-        SHARED_QUERY_DECAY=shared_query_decay,
-        ORDER_DECAY_TERMS=B == 8 and short_compact_scan,
-        INITIALIZE_TMA_TAIL=tuned_tma_scan and B == 8 and short_compact_scan,
-        TRANSPOSE_PV=causal_prefix and B == 8 and (fixed_short or 4096 <= k_buf.shape[1] <= 4360),
+        SHARED_QUERY_DECAY=compact is not None,
         RELEASE_READOUT=dependent_launch, WAIT_FOR_APPEND=wait_for_append,
         RELEASE_AFTER_SETUP=release_after_setup and dependent_launch,
         launch_pdl=dependent_launch or wait_for_append,
@@ -666,23 +620,12 @@ def _fused_decode_step_logstate(
         # The tighter span regresses the four-request compact schedule.
         SCORE_SPAN_FACTOR=4. if B == 4 and recent_tiles else 1.25,
         # A gap of 108 covers FP32 exponential underflow with rounding headroom.
-        RECENT_UNDERFLOW_MARGIN=108. if B == 16 and recent_tiles and k_buf.shape[1] < 32768 else 128.,
-        OMIT_NEUTRAL_COMPACT_PARTITIONS=(
-            compact_cutoff and recent_tiles > 0 and not adaptive
-            and per_head_splits <= 8 and _omit_neutral_compact_partitions(B, k_buf.shape[1])
-        ),
+        RECENT_UNDERFLOW_MARGIN=108. if B == 16 and recent_tiles and capacity < 32768 else 128.,
         ELIDE_NEUTRAL_PAYLOAD=elide_neutral_payload,
-        maxnreg=200 if recent_tiles and (
-            (B == 4 and 65536 <= k_buf.shape[1] <= 65800)
-            or (B == 16 and 16384 <= k_buf.shape[1] < 32768)
-        ) else None,
+        OMIT_NEUTRAL_COMPACT_PARTITIONS=compact is not None and compact.omit_partitions,
     )
 
     read_log_mass = state.log_mass_scratch if inplace_state else log0
-    early_first_partial, shared_blend = (False, False)
-    if causal_prefix and dependent_launch and mean0.dtype == torch.float32:
-        early_first_partial, shared_blend = _short_readout_blend(B, k_buf.shape[1])
-    shared_readout = split_values or (B == 8 and short_compact_scan)
     # Each state tile is updated once and consumed by its full query group.
     _grouped_recurrent_update_readout[(NV, B * H, 1)](
         q_log,
@@ -744,13 +687,11 @@ def _fused_decode_step_logstate(
         SPLITS=0 if adaptive else per_head_splits,
         MERGE_TILE=merge_tile,
         ADAPTIVE=adaptive,
-        SINGLE_MERGE_GROUP=(
-            not adaptive and 0 < per_head_splits <= merge_tile and (split_values or _use_single_merge_group(B, capacity))
-        ),
+        SINGLE_MERGE_GROUP=split_values and not adaptive and per_head_splits <= merge_tile,
         INPLACE=inplace_state,
         ELIDE_NEUTRAL_PAYLOAD=elide_neutral_payload,
-        INITIALIZE_FROM_FIRST=shared_readout or early_first_partial or elide_neutral_payload,
-        SHARE_BLEND_STATISTICS=shared_readout or shared_blend,
+        INITIALIZE_FROM_FIRST=split_values or elide_neutral_payload,
+        SHARE_BLEND_STATISTICS=split_values,
         COEFF_PROB=None if _recurrent_coefficients is None else _recurrent_coefficients.probability,
         COEFF_FLAGS=None if _recurrent_coefficients is None else _recurrent_coefficients.flags,
         WAIT_FOR_SCAN=dependent_launch,
