@@ -1540,32 +1540,33 @@ def _ark_bwd_dq_dk_dv(
                         part = tl.sum(decay_dp, 1)
                         sum_dp_k_acc += tl.where((decay_heads == gh)[:, None], part[None, :], 0.)
 
-            dp_t = tl.trans(dp)
-            if q_block.dtype == tl.float32:
-                dk_acc += _score_cotangent(dp_t, q_block)
-            else:
-                dp_hi = dp_t.to(q_block.dtype)
-                dk_acc = tl.dot(dp_hi, q_block, dk_acc, input_precision="tf32x3")
-
-
-            p_t = tl.trans(p)
-            if single_key:
-                total_do = tl.sum(tl.where((q_mask & row_mask)[:, None], do_block.to(tl.float32), 0.0), 0)
-                dv_acc += tl.where((k_offs == 0)[:, None], total_do[None, :], 0.0)
-            elif v_block.dtype != tl.float32:
-                dv_acc = dot_residual(p_t, do_block.to(v_block.dtype), n=2, acc=dv_acc)
-            else:
-                dv_acc = dot_n((p_t,), (do_block,), n=1, acc=dv_acc)
             dq_index = (((b*T_Q+q_offs[:,None])*HQ+hq[:,None])*D+d_offs[None,:]).to(index_type)
             dq_ptr = DQ_PART + dq_index
             if single_key:
+                # A single key gives vector reductions for both dK and dV.
+                # Keep the products in FP32 through the query reduction.
                 key0 = tl.sum(tl.where((k_offs == 0)[:, None], k_block.to(tl.float32), 0.), 0)
                 row_grad = tl.sum(dp, 1)
                 dq_part = row_grad[:, None] * key0[None, :]
-            elif q_block.dtype == k_block.dtype and q_block.dtype != tl.float32:
-                dq_part = dot_n((dp_hi,), (k_block,), n=1, transpose_lhs=True)
+                total_dk = tl.sum(row_grad[:, None] * q_block.to(tl.float32), 0)
+                dk_acc += tl.where((k_offs == 0)[:, None], total_dk[None, :], 0.)
+                total_do = tl.sum(tl.where((q_mask & row_mask)[:, None], do_block.to(tl.float32), 0.0), 0)
+                dv_acc += tl.where((k_offs == 0)[:, None], total_do[None, :], 0.0)
             else:
-                dq_part = _score_cotangent(dp,k_block)
+                if q_block.dtype == tl.float32:
+                    dk_acc += _score_cotangent(dp_t, q_block)
+                else:
+                    dp_hi = dp_t.to(q_block.dtype)
+                    dk_acc = tl.dot(dp_hi, q_block, dk_acc, input_precision="tf32x3")
+                p_t = tl.trans(p)
+                if v_block.dtype != tl.float32:
+                    dv_acc = dot_residual(p_t, do_block.to(v_block.dtype), n=2, acc=dv_acc)
+                else:
+                    dv_acc = dot_n((p_t,), (do_block,), n=1, acc=dv_acc)
+                if q_block.dtype == k_block.dtype and q_block.dtype != tl.float32:
+                    dq_part = dot_n((dp_hi,), (k_block,), n=1, transpose_lhs=True)
+                else:
+                    dq_part = _score_cotangent(dp,k_block)
             # Key partitions contribute to the same dQ rows via FP32 atomics.
             tl.atomic_add(dq_ptr, dq_part, q_mask[:,None]&d_mask[None,:], sem="relaxed")
 

@@ -1265,6 +1265,16 @@ def _round_projection_cotangent_kernel(G, Out, rows, cols: tl.constexpr, s0, s1,
 def _fp32_gradient_products(gradient, x, weight, need_input, need_weight, *,
                             higher_order, existing=None):
     """Compute projection input and weight gradients from an FP32 cotangent."""
+    # For a vector projection the weight gradient is an outer product.
+    # Native FP32 GEMV and outer avoid narrowing the cotangent in either
+    # product and need no temporary matrix of rounded gradients.
+    if gradient.shape[0] == 1 and not higher_order:
+        g = gradient[0]
+        dx = torch.mv(weight.float().t(), g).unsqueeze(0) if need_input else None
+        if dx is not None and existing is not None:
+            dx = existing.reshape_as(dx) + dx
+        dw = torch.outer(g, x[0].float()) if need_weight else None
+        return dx, dw
     if higher_order:
         gradient, x, weight = gradient.float(), x.float(), weight.float()
         dx = gradient @ weight if need_input else None

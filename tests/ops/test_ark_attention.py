@@ -28,12 +28,14 @@ def test_inference_omits_backward_workspaces(mode, length, final_state, grad_ena
     mean = torch.randn(1, length, 2, 16, device="cuda", dtype=torch.bfloat16)
     mass = torch.randn(1, length, 2, device="cuda")
     args = (q, k, v, gate, route, mean, mass)
-    observed = []
+    observed = False
     original = chunk.chunk_log_state_fwd_blend
 
     def inspect(*args, **kwargs):
+        nonlocal observed
         result = original(*args, **kwargs)
-        observed.append(kwargs["retain_auxiliaries"])
+        assert not kwargs["retain_auxiliaries"]
+        observed = True
         assert result.auxiliaries is None
         return result
 
@@ -63,7 +65,7 @@ def test_inference_omits_backward_workspaces(mode, length, final_state, grad_ena
             expected = forward()
             actual = run.run()
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    assert observed and not any(observed)
+    assert observed
 
 
 @pytest.mark.parametrize("value_dim", [17, 32])
