@@ -35,6 +35,8 @@ from triton.language.extra import libdevice
 from fla.utils import host_cdiv, host_next_power_of_2
 
 
+_HALF_FP32_MAX = tl.constexpr(torch.finfo(torch.float32).max / 2)
+
 _FEATURE_EXP = 0
 _FEATURE_ONE_PLUS_ELU = 1
 _FEATURE_CODES = {
@@ -219,7 +221,7 @@ def _exp_aux_log_fwd_kernel(
     k_high_range = tl.max(
         tl.where(d[None, :] < D, tl.abs(k_log_value), 0.0),
         axis=1,
-    ) > 1.7014117331926443e38
+    ) > _HALF_FP32_MAX
     # Process the small sampled-query tile serially while retaining the key
     # tile. This reuses keys without materializing a BLOCK_Q x BLOCK_T x D
     # tensor, which would sharply increase registers and reduce occupancy.
@@ -248,7 +250,7 @@ def _exp_aux_log_fwd_kernel(
         q_high_range = tl.max(
             tl.where(d < D, tl.abs(q_log_value), 0.0),
             axis=0,
-        ) > 1.7014117331926443e38
+        ) > _HALF_FP32_MAX
         use_half = q_high_range | k_high_range
         pair_raw = q_log_value[None, :] + k_log_value
         pair_half = tl.fma(
@@ -297,11 +299,11 @@ def _recompute_log_weight_vector(
     q_high_range = tl.max(
         tl.where(feature_mask, tl.abs(q_log_value), 0.0),
         axis=0,
-    ) > 1.7014117331926443e38
+    ) > _HALF_FP32_MAX
     k_high_range = tl.max(
         tl.where(feature_mask, tl.abs(k_log_value), 0.0),
         axis=0,
-    ) > 1.7014117331926443e38
+    ) > _HALF_FP32_MAX
     use_half = q_high_range | k_high_range
     pair_raw = q_log_value + k_log_value
     pair_half = tl.fma(q_log_value, 0.5, k_log_value * 0.5)
@@ -383,7 +385,7 @@ def _exp_aux_log_bwd_k_kernel(
     upper = tl.zeros((BLOCK_D,), dtype=tl.float32)
     # Keep small residuals separate while the largest terms cancel.
     # Both sums have headroom for the entire reduction, including all groups.
-    large_threshold = 1.7014117331926443e38 / (Q * REDUCE_GROUPS)
+    large_threshold = _HALF_FP32_MAX / (Q * REDUCE_GROUPS)
     for reduction_idx in tl.range(
         0,
         Q * REDUCE_GROUPS,
@@ -506,7 +508,7 @@ def _exp_aux_log_bwd_q_partial_kernel(
     has_pos_inf = tl.zeros((BLOCK_D,), dtype=tl.int1)
     has_neg_inf = tl.zeros((BLOCK_D,), dtype=tl.int1)
     upper = tl.zeros((BLOCK_D,), dtype=tl.float32)
-    large_threshold = 1.7014117331926443e38 / T
+    large_threshold = _HALF_FP32_MAX / T
     token_start = token_tile * BLOCK_T
     token_end = tl.minimum(token_start + BLOCK_T, T)
     for t in tl.range(token_start, token_end, loop_unroll_factor=1):

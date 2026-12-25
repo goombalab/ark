@@ -21,6 +21,10 @@ from fla.ops.utils.dot import dot_n, dot_residual
 from fla.debug_utils import debug_enabled
 
 from .pack_kv import compress_kv
+from .screening_bounds import (
+    BACKWARD_LOG_GAP, BACKWARD_SCORE_FACTOR, MAX_ABS_COMPONENT,
+    MAX_ABS_COTANGENT, MAX_ABS_LOG_SCORE,
+)
 
 USE_TRITON_INTERPRET = os.environ.get("TRITON_INTERPRET") == "1"
 
@@ -2358,7 +2362,10 @@ def _backward_screening_heads(
     # still requires the full bound, including when the decay has resets.
     # Sparse heads use the direct causal traversal, avoiding the norm passes
     # when their live range is too small to amortize them.
-    enabled = (n >= 2 * BK) & (tl.abs(key) <= 1048576.) & (tl.abs(query) <= 1048576.) & (key - query > 96.)
+    enabled = (
+        (n >= 2 * BK) & (tl.abs(key) <= MAX_ABS_LOG_SCORE)
+        & (tl.abs(query) <= MAX_ABS_LOG_SCORE) & (key - query > BACKWARD_LOG_GAP)
+    )
     tl.store(SCREEN + head, enabled, live)
 
 
@@ -2386,8 +2393,8 @@ def _backward_query_bounds(
         dlog = tl.full((BQ,), 0., tl.float32)
     else:
         dlog = tl.load(DLOG+(b*TQ+row)*H+h, row < TQ, 0.)
-    safe = (tl.abs(m) <= 1048576.) & (tl.abs(decay) <= 1048576.)
-    safe &= (inv >= 0.) & (inv <= 2.) & (tl.abs(dlog) <= 16777216.) & (tl.abs(delta) <= 16777216.)
+    safe = (tl.abs(m) <= MAX_ABS_LOG_SCORE) & (tl.abs(decay) <= MAX_ABS_LOG_SCORE)
+    safe &= (inv >= 0.) & (inv <= 2.) & (tl.abs(dlog) <= MAX_ABS_COTANGENT) & (tl.abs(delta) <= MAX_ABS_COTANGENT)
     # Dividing the effective normalizer by at most two adds at most ln(2)
     # to a normalized logit. Reserve one natural-log unit in those rows.
     max_relative_to_decay = (m - decay) - tl.where(inv > 1., 1., 0.)
@@ -2397,12 +2404,12 @@ def _backward_query_bounds(
     max_key_lower = tl.max(tl.load(KB+2*(head*NK+key_tiles), key_tiles < NK, -float("inf")), 0)
     upper = 0.
     # A nonnegative QK upper bound can only make this gap smaller.
-    if lower + max_key_lower > 96.:
+    if lower + max_key_lower > BACKWARD_LOG_GAP:
         q = tl.load(Q+b*qs[0]+row[:,None]*qs[1]+h*qs[2]+col[None,:]*qs[3],
                     row[:,None] < TQ, 0.).to(tl.float32)
         do = tl.load(DO+b*ds[0]+row[:,None]*ds[1]+h*ds[2]+col[None,:]*ds[3],
                      row[:,None] < TQ, 0.).to(tl.float32)
-        norm2 = tl.sum(tl.where((tl.abs(q) <= 64.) & (tl.abs(do) <= 64.),
+        norm2 = tl.sum(tl.where((tl.abs(q) <= MAX_ABS_COMPONENT) & (tl.abs(do) <= MAX_ABS_COMPONENT),
                                 q*q, float("inf")), 1)
         upper = tl.sqrt(tl.max(norm2, 0))
     else:
@@ -2435,9 +2442,9 @@ def _backward_key_bounds(
                 live[:,None], 0.).to(tl.float32)
     v = tl.load(V+b*vs[0]+row[:,None]*vs[1]+kh*vs[2]+col[None,:]*vs[3],
                 live[:,None], 0.).to(tl.float32)
-    norm2 = tl.sum(tl.where((tl.abs(k) <= 64.) & (tl.abs(v) <= 64.),
+    norm2 = tl.sum(tl.where((tl.abs(k) <= MAX_ABS_COMPONENT) & (tl.abs(v) <= MAX_ABS_COMPONENT),
                             k*k, float("inf")), 1)
-    safe = (tl.abs(decay) <= 1048576.) & (norm2 < float("inf"))
+    safe = (tl.abs(decay) <= MAX_ABS_LOG_SCORE) & (norm2 < float("inf"))
     lower = tl.min(tl.where(~live, float("inf"),
                             tl.where(safe & (n > 1), decay, -float("inf"))), 0)
     offset = 2*(head*NK+tile)
@@ -2464,7 +2471,10 @@ def _backward_query_stops(
         q_upper = tl.load(QB + 2 * (head * NQ + t) + 1, q_live, float("inf"))
         k_lower = tl.load(KB + 2 * (head * NK + k), k_live, -float("inf"))
         k_upper = tl.load(KB + 2 * (head * NK + k) + 1, k_live, float("inf"))
-        zero = q_lower[None, :] + k_lower[:, None] - 1.02 * tl.abs(scale) * q_upper[None, :] * k_upper[:, None] > 96.
+        zero = (
+            q_lower[None, :] + k_lower[:, None]
+            - BACKWARD_SCORE_FACTOR * tl.abs(scale) * q_upper[None, :] * k_upper[:, None]
+        ) > BACKWARD_LOG_GAP
         last = tl.max(tl.where(q_live[None, :] & ~zero, (t + 1)[None, :], span * SPAN), 1)
         stop = tl.minimum(last * BQ, TQ)
 

@@ -15,6 +15,16 @@ from .decode_coefficients import recurrent_decode_coefficients
 from .retained_bounds import MAX_LOG_DECAY, MAX_QUERY_NORM, NORM_FLOOR
 
 
+# Only apply small subtraction residuals as corrections to the log decay.
+_MAX_DECAY_CORRECTION = tl.constexpr(2.0 ** -12)
+
+# Below this probability, scale up by one FP32 significand width to keep
+# low BF16 components from flushing to zero in the tensor-core product.
+_SMALL_PROBABILITY_THRESHOLD = tl.constexpr(2.0 ** -100)
+_SMALL_PROBABILITY_SCALE = tl.constexpr(2.0 ** 24)
+_SMALL_PROBABILITY_INV_SCALE = tl.constexpr(2.0 ** -24)
+
+
 @triton.jit
 def _safe_mean_interpolation(dominant, other, probability):
     # Same-sign subtraction cannot overflow. Opposite signs use bounded
@@ -116,7 +126,7 @@ def _grouped_retained_scan_tile(
             error_a = tl.inline_asm_elementwise("sub.rn.f32 $0, $1, $2;", "=f,f,f", [lq[:,None], reconstructed], dtype=tl.float32, is_pure=True, pack=1)
             error_b = tl.inline_asm_elementwise("sub.rn.f32 $0, $1, $2;", "=f,f,f", [virtual_b, lk[None,:]], dtype=tl.float32, is_pure=True, pack=1)
             decay_error = error_a + error_b
-        decay_error = tl.where(vm & (tl.abs(decay_error) <= 0.000244140625), decay_error, 0.)
+        decay_error = tl.where(vm & (tl.abs(decay_error) <= _MAX_DECAY_CORRECTION), decay_error, 0.)
         logits = tl.where(vm,logits+decay,-float('inf'))
     else:
         logits = tl.where(vm,logits+(lq[:,None]-lk[None,:]),-float("inf"))
@@ -139,15 +149,15 @@ def _grouped_retained_scan_tile(
         # the FP32 probability. Split the exponent range so tensor
         # cores never flush a component of a small probability that
         # multiplies a large finite V. Contract both bands on every tile.
-        large = p >= 7.888609052210118e-31  # 2**-100
+        large = p >= _SMALL_PROBABILITY_THRESHOLD
         p_large = tl.where(large, p, 0.)
         p_small = tl.inline_asm_elementwise(
             "mul.rn.f32 $0, $1, $2;", constraints="=f,f,f",
-            args=[tl.where(large, 0., p), 16777216.],
+            args=[tl.where(large, 0., p), _SMALL_PROBABILITY_SCALE],
             dtype=tl.float32, is_pure=True, pack=1)
         vb16 = vb.to(tl.bfloat16)
         product = _three_term_product(p_large, vb16, TRANSPOSE_PV)
-        product = product + _three_term_product(p_small, vb16, TRANSPOSE_PV) * 5.960464477539063e-8
+        product = product + _three_term_product(p_small, vb16, TRANSPOSE_PV) * _SMALL_PROBABILITY_INV_SCALE
     else:
         product = tl.dot(p, vb, input_precision="ieee")
     acc = acc*alpha[:,None] + product*beta[:,None]
