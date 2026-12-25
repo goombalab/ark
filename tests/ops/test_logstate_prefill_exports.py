@@ -177,10 +177,10 @@ def test_training_workspace_retention(t, monkeypatch):
         out = torch.ops.ark.log_feature_matrix_prefill_fwd(*args,.25,0,True,False)
     assert out[1:3] == (None,None)
     if t > 64:
-        assert out[4:8] == (None,None,None,None)
+        assert out[3:7] == (None,None,None,None)
         assert not any(x.ndim == 5 for x in saved)
     else:
-        assert all(x is not None for x in out[4:8])
+        assert all(x is not None for x in out[3:7])
     out[0].grad_fn.register_prehook(check_grad_outputs)
     out[0].sum().backward()
     assert len(seen) == 1

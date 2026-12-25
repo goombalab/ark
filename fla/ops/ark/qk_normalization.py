@@ -806,11 +806,6 @@ class _QKNorm(torch.autograd.Function):
         return (*ys, *ls) if feature_map else ys
 
     @staticmethod
-    @eager_cuda_launchers.autograd_backward(
-        attributes=("needs_input_grad", "feature_map", "rms", "eps"),
-        flat_scales=((16, 20), (17, 4), (18, 20), (19, 4)),
-        eligible=lambda ctx: ctx.feature_map == "log_1plus_elu",
-    )
     def backward(ctx, *grads):
         args = ctx.saved_tensors
         xs, ws, bs, ms, rs = (args[i : i + 4] for i in range(0, 20, 4))

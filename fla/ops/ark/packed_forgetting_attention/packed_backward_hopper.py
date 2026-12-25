@@ -133,6 +133,7 @@ def _compute(
     HQ: gl.constexpr, G: gl.constexpr, HAS_DECAY: gl.constexpr, KV_DECAY: gl.constexpr, TAIL_Q: gl.constexpr,
     k_strides, v_strides, key_strides, decay_strides, dk_strides, dv_strides, DIRECT: gl.constexpr, BK: gl.constexpr,
     BQ: gl.constexpr, FEATURES: gl.constexpr,
+    NEED_Q: gl.constexpr, NEED_K: gl.constexpr, NEED_V: gl.constexpr, NEED_LOG: gl.constexpr,
 ):
     kb, kt, kh, kd = k_strides
     vb, vt, vh, vd = v_strides
@@ -223,12 +224,13 @@ def _compute(
                         ds = ds - delta[None, :]
                     if HAS_DECAY:
                         ds = warpgroup_mma(v, do.permute((1, 0)), score_zero, is_async=True)
-                    p_hi = p.to(gl.bfloat16)
-                    dv = warpgroup_mma(gl.convert_layout(p_hi, mma_left), do, dv, is_async=True)
-                    p_lo = (p - p_hi.to(gl.float32)).to(gl.bfloat16)
-                    dv = warpgroup_mma(gl.convert_layout(p_lo, mma_left), do, dv, is_async=True)
+                    if NEED_V:
+                        p_hi = p.to(gl.bfloat16)
+                        dv = warpgroup_mma(gl.convert_layout(p_hi, mma_left), do, dv, is_async=True)
+                        p_lo = (p - p_hi.to(gl.float32)).to(gl.bfloat16)
+                        dv = warpgroup_mma(gl.convert_layout(p_lo, mma_left), do, dv, is_async=True)
                     if HAS_DECAY:
-                        ds, _ = warpgroup_mma_wait(2, deps=(ds, do))
+                        ds, _ = warpgroup_mma_wait(2 if NEED_V else 0, deps=(ds, do))
                         ds = ds - delta[None, :]
                     ds = gl.where(n == 1, 0., ds)
                     if GRAD_LOG is not None:
@@ -243,13 +245,22 @@ def _compute(
                                 dlog = gl.load(GRAD_LOG + (b*TQ + query)*HQ + hq)
                             dlog = gl.convert_layout(dlog, score_queries)
                         ds += dlog[None, :]
-                    dp = p * gl.where(allowed, ds, 0.)
-                    if HAS_DECAY:
+                    # Round before the decay reduction for every gradient mask.
+                    dp = gl.inline_asm_elementwise(
+                        "mul.rn.f32 $0, $1, $2;", constraints="=f,f,f",
+                        args=[p, gl.where(allowed, ds, 0.)], dtype=gl.float32, is_pure=True, pack=1,
+                    )
+                    if HAS_DECAY and NEED_LOG:
                         decay_sum += gl.convert_layout(gl.sum(dp, 1), ROW)
 
                     dp_hi = dp.to(gl.bfloat16)
-                    if HAS_DECAY and FEATURES != 128:
-                        dk = warpgroup_mma(gl.convert_layout(dp_hi, mma_left), q, dk, is_async=True)
+                    if not NEED_Q:
+                        if NEED_K:
+                            dk = warpgroup_mma(gl.convert_layout(dp_hi, mma_left), q, dk, is_async=True)
+                        dv, dk, _, _ = warpgroup_mma_wait(0, deps=(dv, dk, do, q))
+                    elif HAS_DECAY and FEATURES != 128:
+                        if NEED_K:
+                            dk = warpgroup_mma(gl.convert_layout(dp_hi, mma_left), q, dk, is_async=True)
                         dq_zero = gl.full((query_step, FEATURES), 0., gl.float32, dq_mma)
                         dq_left = gl.convert_layout(dp_hi.permute((1, 0)), gl.DotOperandLayout(0, dq_mma, 2))
                         dq = warpgroup_mma(dq_left, k, dq_zero, is_async=True)
@@ -259,36 +270,40 @@ def _compute(
                         # Stage the score gradient before issuing dK so the warp group
                         # does independent work between the shared store and the fence.
                         dp_shared = gl.allocate_shared_memory(gl.bfloat16, [BK, query_step], ds_shared, dp_hi)
-                        dk = warpgroup_mma(gl.convert_layout(dp_hi, mma_left), q, dk, is_async=True)
+                        if NEED_K:
+                            dk = warpgroup_mma(gl.convert_layout(dp_hi, mma_left), q, dk, is_async=True)
                         gl.barrier()
                         fence_async_shared()
                         dq_zero = gl.full((FEATURES, query_step), 0., gl.float32, dq_mma)
                         dq = warpgroup_mma(k.permute((1, 0)), dp_shared, dq_zero, is_async=True)
                         dv, dk, dq, _, _, _, _ = warpgroup_mma_wait(0, deps=(dv, dk, dq, do, q, k, dp_shared))
                         dq_rows = dq.T
-                    if DIRECT:
-                        dq = gl.convert_layout(dq_rows, LOAD) * scaling
-                        offset = ((b * TQ + query) * HQ + hq)[:, None] * FEATURES + cols[None, :]
-                        gl.store(dq_tiles + offset, dq, query[:, None] < TQ)
-                    else:
-                        if row_base == 0 and step >= 2:
-                            mbarrier.wait(released.index(slot), phase ^ 1)
-                        dq_tiles.index(slot).slice(row_base, query_step).store(dq_rows)
+                    if NEED_Q:
+                        if DIRECT:
+                            dq = gl.convert_layout(dq_rows, LOAD) * scaling
+                            offset = ((b * TQ + query) * HQ + hq)[:, None] * FEATURES + cols[None, :]
+                            gl.store(dq_tiles + offset, dq, query[:, None] < TQ)
+                        else:
+                            if row_base == 0 and step >= 2:
+                                mbarrier.wait(released.index(slot), phase ^ 1)
+                            dq_tiles.index(slot).slice(row_base, query_step).store(dq_rows)
                 gl.barrier()
                 mbarrier.arrive(consumed.index(slot))
-                if not DIRECT:
+                if NEED_Q and not DIRECT:
                     fence_async_shared()
                     mbarrier.arrive(ready.index(slot))
                 step += 1
 
-            if HAS_DECAY:
+            if HAS_DECAY and NEED_LOG:
                 # Inactive spans still write zeros for the FP32 decay merge.
                 gl.store(SUM_DP_K + (b*HQ + hq)*TK + key, decay_sum, live_key)
             kv_live = live_key & (first < stop)
             dk_ptr = DK + (b*TK + key[:, None])*dkt + hk*dkh + cols[None, :]*dkd
             dv_ptr = DV + (b*TK + key[:, None])*dvt + hk*dvh + cols[None, :]*dvd
-            gl.atomic_add(dk_ptr, gl.convert_layout(dk, LOAD) * scaling, kv_live[:, None], sem="relaxed")
-            gl.atomic_add(dv_ptr, gl.convert_layout(dv, LOAD), kv_live[:, None], sem="relaxed")
+            if NEED_K:
+                gl.atomic_add(dk_ptr, gl.convert_layout(dk, LOAD) * scaling, kv_live[:, None], sem="relaxed")
+            if NEED_V:
+                gl.atomic_add(dv_ptr, gl.convert_layout(dv, LOAD), kv_live[:, None], sem="relaxed")
 
 
 @gluon.jit(do_not_specialize=["TQ", "TK", "TLOG", "part_stride", "NK"])
@@ -306,6 +321,8 @@ def packed_backward(
     FEATURES: gl.constexpr = 64,
     QUERY_SPANS: gl.constexpr = 7,
     KEY_SPANS: gl.constexpr = 32,
+    NEED_Q: gl.constexpr = True, NEED_K: gl.constexpr = True,
+    NEED_V: gl.constexpr = True, NEED_LOG: gl.constexpr = True,
 ):
     b = gl.program_id(1) // HK
     hk = gl.program_id(1) % HK
@@ -356,7 +373,7 @@ def packed_backward(
     q_tile_shape: gl.constexpr = (2, 1, BQ, FEATURES) if TAIL_Q else (2, BQ, 1, FEATURES)
     q_tiles = gl.allocate_shared_memory(gl.bfloat16, q_tile_shape, INPUT_SHARED)
     do_tiles = gl.allocate_shared_memory(gl.bfloat16, q_tile_shape, INPUT_SHARED)
-    if DIRECT:
+    if DIRECT or not NEED_Q:
         dq_tiles = dq_desc
     else:
         dq_tiles = gl.allocate_shared_memory(gl.float32, [2, BQ, FEATURES], DQ_SHARED)
@@ -371,7 +388,7 @@ def packed_backward(
         stats = (stats[0], stats[1], stats[2], gl.allocate_shared_memory(gl.float32, [2, BQ], STATS_SHARED))
     loaded = mbarrier.allocate_mbarrier(batch=2)
     consumed = mbarrier.allocate_mbarrier(batch=2)
-    if DIRECT:
+    if DIRECT or not NEED_Q:
         ready = loaded
         released = consumed
     else:
@@ -381,17 +398,18 @@ def packed_backward(
         # TMA expectation and the row-statistics producer each arrive once.
         mbarrier.init(loaded.index(slot), count=2)
         mbarrier.init(consumed.index(slot), count=1)
-        if not DIRECT:
+        if NEED_Q and not DIRECT:
             mbarrier.init(ready.index(slot), count=1)
             mbarrier.init(released.index(slot), count=1)
-    if DIRECT:
+    if DIRECT or not NEED_Q:
         gl.warp_specialize(
             ((_compute, (K, V, KEY_IDX, LOG_CUM, GRAD_LOG, DK, DV, SUM_DP_K,
                          TQ, TK, TLOG, scaling, part_stride, q_tiles, do_tiles, dq_tiles,
                          loaded, consumed, ready, released, stats, b, hk, hq, split,
                          position, n, query_begin, query_end, key_begin, key_end, stops, has_stops,
                          HQ, G, HAS_DECAY, KV_DECAY, TAIL_Q, k_strides, v_strides,
-                         key_strides, decay_strides, dk_strides, dv_strides, DIRECT, BK, BQ, FEATURES)),
+                         key_strides, decay_strides, dk_strides, dv_strides, DIRECT, BK, BQ, FEATURES,
+                         NEED_Q, NEED_K, NEED_V, NEED_LOG)),
              (_load_queries, (q_desc, do_desc, q_tiles, do_tiles, loaded, consumed, stats,
                               KEY_IDX, L, INV_SUM, DELTA, TQ, HQ, key_strides, max_strides,
                               delta_strides, LOG_CUM, GRAD_LOG, TLOG, decay_strides,
@@ -406,7 +424,8 @@ def packed_backward(
                          loaded, consumed, ready, released, stats, b, hk, hq, split,
                          position, n, query_begin, query_end, key_begin, key_end, stops, has_stops,
                          HQ, G, HAS_DECAY, KV_DECAY, TAIL_Q, k_strides, v_strides,
-                         key_strides, decay_strides, dk_strides, dv_strides, DIRECT, BK, BQ, FEATURES)),
+                         key_strides, decay_strides, dk_strides, dv_strides, DIRECT, BK, BQ, FEATURES,
+                         NEED_Q, NEED_K, NEED_V, NEED_LOG)),
              (_load_queries, (q_desc, do_desc, q_tiles, do_tiles, loaded, consumed, stats,
                               KEY_IDX, L, INV_SUM, DELTA, TQ, HQ, key_strides, max_strides,
                               delta_strides, LOG_CUM, GRAD_LOG, TLOG, decay_strides,
@@ -419,7 +438,7 @@ def packed_backward(
     for slot in gl.static_range(2):
         mbarrier.invalidate(loaded.index(slot))
         mbarrier.invalidate(consumed.index(slot))
-        if not DIRECT:
+        if NEED_Q and not DIRECT:
             mbarrier.invalidate(ready.index(slot))
             mbarrier.invalidate(released.index(slot))
 

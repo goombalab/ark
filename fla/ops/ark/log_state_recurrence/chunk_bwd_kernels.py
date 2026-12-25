@@ -5,7 +5,7 @@ Tensor-core contractions use FP32 accumulation. Forward states are never changed
 
 The complete 64-token causal matrix is reconstructed with the same scales
 as forward. The VJP contracts the scaled score gradients against the same
-query and key factors for every chunk, including the diagonal.
+query and key factors as forward, and differentiates diagonal pairs directly.
 """
 
 import math
@@ -15,7 +15,7 @@ import triton
 import triton as tr
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
-from .chunk_o import _exp_terms, readout_weights_tile, scaled_query_tile
+from .chunk_o import _causal_factors, _exp_terms, readout_weights_tile
 from fla.ops.utils.dot import dot_with_precision
 from fla.ops.utils.op import compensated_add
 from fla.utils import host_cdiv, host_next_power_of_2
@@ -24,8 +24,7 @@ from fla.ops.ark.packed_forgetting_attention.packed_causal import (
 )
 
 
-_SCALE_COTANGENT_IN_CONTRACTION = True
-_STATE_SCAN_WARPS = (2, 2)
+_STATE_SCAN_WARPS = 2
 _DEN_GRAD_WARPS = 8
 
 
@@ -43,7 +42,7 @@ class MatrixBlendVJP(NamedTuple):
 
 def prepare_matrix_blend_vjp(attention_log, grad, scale, need_linear=True, need_attention=True, need_log=True, value_exponent=None, packed_rows=None):
     dtype = torch.float32 if value_exponent is not None else grad.dtype
-    defer = _SCALE_COTANGENT_IN_CONTRACTION and need_linear and grad.dtype == torch.bfloat16
+    defer = need_linear and grad.dtype == torch.bfloat16
     return MatrixBlendVJP(
         attention_log, grad,
         torch.empty_like(grad, dtype=dtype) if need_linear and not defer else None,
@@ -197,9 +196,8 @@ def _sum_products(a, b, axis: tl.constexpr):
 
 
 @triton.jit(do_not_specialize=["T"])
-def _matrix_readout_statistics(Q, Gate, W, Maxima, Offset, P, E, L, A, BW, Shift, Factor, Den,
-                               T, HQ: tl.constexpr, HS: tl.constexpr, D: tl.constexpr, BD: tl.constexpr,
-                               SCORE_PRECISION: tl.constexpr):
+def _matrix_readout_statistics(Q, Gate, Scores, P, E, L, A, BW, Shift, Den,
+                               T, HQ: tl.constexpr, HS: tl.constexpr, D: tl.constexpr, BD: tl.constexpr):
     chunk, bh = tl.program_id(0), tl.program_id(1)
     b, h = bh // HQ, bh % HQ
     sh = h // (HQ // HS)
@@ -207,14 +205,13 @@ def _matrix_readout_statistics(Q, Gate, W, Maxima, Offset, P, E, L, A, BW, Shift
     t, d = tl.arange(0, 64), tl.arange(0, BD)
     row = (frame * 64 + t) * HQ + h
     addr = row[:, None] * D + d[None, :]
-    q = tl.load(Q + addr, d[None, :] < D, -float("inf")).to(tl.float32)
-    a, bw, shift, factor = readout_weights_tile(
-        q, W, Maxima, Offset, Gate, E, P, L, frame * HS + sh,
-        frame * 64, sh, HS, D, BD, 64, 64, 0, SCORE_PRECISION,
+    q = tl.load(Q + addr, d[None, :] < D, -float("inf"))
+    a, bw, shift = readout_weights_tile(
+        q, Scores, Gate, E, P, L, frame * HS + sh,
+        frame * 64, sh, HS, D, BD, 64, 64, 0, h, HQ // HS,
     )
     pair = (frame * HQ + h) * 4096 + t[:, None] * 64 + t[None, :]
     tl.store(A + pair, a)
-    tl.store(Factor + pair, factor)
     tl.store(BW + addr, bw, d[None, :] < D)
     tl.store(Shift + row, shift)
     tl.store(Den + row, tl.sum(a, 1) + tl.sum(bw, 1))
@@ -362,23 +359,21 @@ def _supports_tma(tensor: torch.Tensor) -> bool:
     return torch.compiler.is_compiling() or type(tensor).__name__ in ("FakeTensor", "FunctionalTensor") or tensor.data_ptr() % 16 == 0
 
 
-def _recompute_readout_statistics(q, gate, keys, prefix, epoch, ell, blend=None, *, bf16_inputs=False):
+def _recompute_readout_statistics(q, gate, scores, prefix, epoch, ell, blend=None):
     B, T, HQ, D = q.shape
     HS = gate.shape[2]
     n = T // 64
     la = q.new_empty((B, n, HQ, 64, 64), dtype=torch.float32)
-    factor = torch.empty_like(la)
     bw = torch.empty_like(q, dtype=torch.float32)
     shift = q.new_empty((B, T, HQ), dtype=torch.float32)
     den = torch.empty_like(shift)
     _matrix_readout_statistics[(n, B * HQ)](
-        q, gate, *keys, prefix, epoch, ell, la, bw, shift, factor, den,
+        q, gate, scores, prefix, epoch, ell, la, bw, shift, den,
         T, HQ, HS, D, max(16, tr.next_power_of_2(D)),
-        SCORE_PRECISION="bf16x3" if bf16_inputs else "nine",
         num_warps=8 if D >= 128 else 4, num_stages=1,
     )
     if blend is None:
-        return la, bw, shift, den, factor
+        return la, bw, shift, den
     packed = blend.packed_rows
     _backward_blend[(4, n, B * HQ)](
         shift, den, T, HQ, HS, 16, num_warps=_DEN_GRAD_WARPS,
@@ -394,7 +389,7 @@ def _recompute_readout_statistics(q, gate, keys, prefix, epoch, ell, blend=None,
         PT=packed.output.shape[1] if packed else 0, QD=packed.dq.shape[-1] if packed else 1,
         LW=blend.linear_weight if blend else None,
     )
-    return la, bw, shift, den, factor
+    return la, bw, shift, den
 
 
 @triton.jit(do_not_specialize=["C"])
@@ -588,7 +583,7 @@ def chunk_log_state_bwd_boundary(
         R_PARTS=parts,
         R_GROUP_BLOCK=host_next_power_of_2(max(1, groups)),
         R_PART_BLOCK=host_next_power_of_2(max(1, parts)),
-        num_warps=_STATE_SCAN_WARPS[0],
+        num_warps=_STATE_SCAN_WARPS,
     )
     transition_gate = torch.sum(
         transition_old_r,
@@ -690,8 +685,8 @@ def chunk_log_state_bwd_kernel_dA_boundary(
     residual = (target-(tl.sum(pw*out,1)+tl.sum(bw*dot,1)))/safe_mass
     out += residual[:, None]
     dot += residual[:, None]
-    tl.store(S + ix, out)
     pair, boundary = pw * out, bw * dot
+    tl.store(S + ix, pair)
     tl.store(DQ + qr[:, None] * D + d[None, :], boundary, d[None, :] < D)
     tl.store(
         DR
@@ -800,10 +795,12 @@ def chunk_log_state_bwd_kernel_dv_boundary(
     BV: tl.constexpr,
     FP32_VALUES: tl.constexpr,
     WORK=None,
-    DV_PRECISION:tl.constexpr="tf32x3",
-    PIPE:tl.constexpr=0, NORMALIZE_U:tl.constexpr=False, LW=None, Exp=None, RAW_U:tl.constexpr=False, STATE_PREC:tl.constexpr='tf32x3', TILE_FIRST:tl.constexpr=False,
+    PIPE: tl.constexpr = 0, LW=None, Exp=None, RAW_U: tl.constexpr = False,
 ):
-    if TILE_FIRST:
+    # Raw BF16 cotangents are scaled after both contractions. Other
+    # cotangents include normalization before the products.
+    precision: tl.constexpr = "bf16" if RAW_U else "tf32x3"
+    if RAW_U:
         tile,c,bh=tl.program_id(0),tl.program_id(1),tl.program_id(2)
     else:
         c,bh,tile=tl.program_id(0),tl.program_id(1),tl.program_id(2)
@@ -831,7 +828,7 @@ def chunk_log_state_bwd_kernel_dv_boundary(
             if not RAW_U:
                 u = _mul_rn(u, _load_cotangent_scale(Exp,b*HS+sh))
             inv = _mul_rn(inv, tl.load(LW+qr))
-        if NORMALIZE_U and not FP32_VALUES:
+        if not RAW_U and not FP32_VALUES:
             u = u * inv[:, None]
         if DKV is not None:
             a = tl.load(LA + ai, t[None, :] <= t[:, None], 0.0)
@@ -839,15 +836,15 @@ def chunk_log_state_bwd_kernel_dv_boundary(
                 a = tl.where(den[:, None] > 0, tl.div_rn(a, safe_den[:, None]), 0.0)
                 dv_total += dot_with_precision(tl.trans(a), u, "tf32")
             else:
-                if not NORMALIZE_U:
+                if RAW_U:
                     a = a * inv[:, None]
-                dv_total += dot_with_precision(tl.trans(a), u, DV_PRECISION)
+                dv_total += dot_with_precision(tl.trans(a), u, precision)
         if DU is not None:
             w = tl.load(BW + qr[:, None] * D + d[None, :], d[None, :] < D, 0.0)
-            if not NORMALIZE_U or FP32_VALUES:
+            if RAW_U or FP32_VALUES:
                 w *= inv[:, None]
             du_total += (tl.dot(tl.trans(w), u, input_precision="ieee")
-                         if FP32_VALUES else dot_with_precision(tl.trans(w), u, STATE_PREC))
+                         if FP32_VALUES else dot_with_precision(tl.trans(w), u, precision))
     if RAW_U:
         dv_total = _mul_rn(dv_total,out_scale)
         du_total = _mul_rn(du_total,out_scale)
@@ -860,32 +857,103 @@ def chunk_log_state_bwd_kernel_dv_boundary(
                  (d[:, None] < D) & (v[None, :] < DV))
 
 
+@triton.jit
+def _feature_sum(x, D: tl.constexpr):
+    # Use the same reduction tree for diagonal pairs and factored keys,
+    # independent of the number of warps assigned to each tile.
+    if D == 1:
+        return tl.sum(x, 0)
+    else:
+        pairs = tl.reshape(x, (D // 2, 2, x.shape[1], x.shape[2]))
+        a, b = tl.split(tl.permute(pairs, (0, 2, 3, 1)))
+        return _feature_sum(a + b, D // 2)
+
+
 @triton.jit(do_not_specialize=["T"])
-def _matrix_readout_dqk(Q, W, Maxima, Factor, S, Den, DQ, DK,
-                        T, HQ: tl.constexpr, HS: tl.constexpr, D: tl.constexpr, BD: tl.constexpr,
-                        PREC: tl.constexpr):
-    chunk, bh = tl.program_id(0), tl.program_id(1)
-    b, h = bh // HQ, bh % HQ
-    frame = b.to(tl.int64) * (T // 64) + chunk
-    ci = frame * HS + h // (HQ // HS)
-    t, d = tl.arange(0, 64), tl.arange(0, BD)
-    row = (frame * 64 + t) * HQ + h
-    ix = row[:, None] * D + d[None, :]
-    q = tl.load(Q + ix, d[None, :] < D, -float("inf")).to(tl.float32)
-    keys = tl.load(W + (ci * 64 + t[:, None]) * D + d[None, :], d[None, :] < D, 0.)
-    pair = (frame * HQ + h) * 4096 + t[:, None] * 64 + t[None, :]
-    den = tl.load(Den + row)
-    scale = tl.load(Factor + pair) / tl.where(den > 0., den, 1.)[:, None]
-    ds = tl.load(S + pair) * scale
-    qw, _ = scaled_query_tile(q, Maxima, ci, D, BD, PREC != "tf32")
-    if DQ is not None:
-        dq = qw * dot_with_precision(ds, keys, PREC)
-    if DK is not None:
-        dk = keys * dot_with_precision(tl.trans(ds), qw, PREC)
-    if DQ is not None:
-        tl.store(DQ + ix, tl.load(DQ + ix, d[None, :] < D, 0.) + dq, d[None, :] < D)
-    if DK is not None:
-        tl.store(DK + ix, dk, d[None, :] < D)
+def _diagonal_dqk(Q, K, Scores, S, DQ, DK, T, HQ: tl.constexpr, HS: tl.constexpr,
+                  D: tl.constexpr, BD: tl.constexpr):
+    tile, chunk, bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    base = (bh // HQ).to(tl.int64) * T + chunk * 64
+    h = bh % HQ
+    d = tl.arange(0, BD)
+    # Match the forward's three causal 8x8 subtiles. Adjacent subtiles
+    # share one row or column, so accumulate it before the single store.
+    valid = d[None, :] < D
+    for idx in tl.static_range(3):
+        j = tile * 16 + (idx // 2) * 8 + tl.arange(0, 8)
+        t = tile * 16 + ((idx + 1) // 2) * 8 + tl.arange(0, 8)
+        key = (base + j) * HS + h // (HQ // HS)
+        k = tl.load(K + key[:, None] * D + d[None, :], valid, -float("inf")).to(tl.float32)
+        out = ((base + t[:, None]) * HQ + h) * D + d[None, :]
+        q = tl.load(Q + out, valid, -float("inf")).to(tl.float32)
+        score = tl.load(Scores + ((base + t[:, None]) * HQ + h) * 64 + j[None, :])
+        pair = ((base // 64 * HQ + h) * 64 + t[:, None]) * 64 + j[None, :]
+        grad = tl.load(S + pair)
+        # The rounded log score cannot retain log(sum) at large offsets.
+        terms = tl.trans(q)[:, :, None] + tl.trans(k)[:, None, :]
+        peak = tl.max(terms, 0)
+        shift = tl.where(score == -float("inf"), float("inf"), peak)
+        mass = tl.exp(terms - shift[None, :, :])
+        den = _feature_sum(mass, BD)
+        prob = mass / tl.where(den > 0., den, 1.)[None, :, :]
+        partial = tl.permute(grad[None, :, :] * prob, (1, 2, 0))
+        if DQ is not None:
+            dq = tl.sum(partial, 1)
+            if idx == 1:
+                dq_first = dq
+            else:
+                if idx == 2:
+                    dq = dq_first + dq
+                tl.store(DQ + out, tl.load(DQ + out, valid, 0.) + dq, valid)
+        if DK is not None:
+            dk = tl.sum(partial, 0)
+            if idx == 0:
+                dk_first = dk
+            else:
+                if idx == 1:
+                    dk = dk_first + dk
+                key_out = ((base + j[:, None]) * HQ + h) * D + d[None, :]
+                tl.store(DK + key_out, dk, valid)
+
+
+@triton.jit(do_not_specialize=["T"])
+def _lower_dqk(Q, K, Route, Gate, E, S, Out, T, HQ: tl.constexpr, HS: tl.constexpr,
+               D: tl.constexpr, IS_QUERY: tl.constexpr):
+    tile, chunk, bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    base = (bh // HQ).to(tl.int64) * T + chunk * 64
+    h = bh % HQ
+    i = tl.arange(0, 16)
+    BD: tl.constexpr = max(16, triton.next_power_of_2(D))
+    acc = tl.full((16, BD), 0., tl.float32)
+    precision: tl.constexpr = "ieee" if Q.dtype.element_ty == tl.float32 else "tf32"
+    for block in range(0 if IS_QUERY else tile + 1, tile + 1 if IS_QUERY else 4):
+        qi = tile + 1 if IS_QUERY else block
+        kj = block if IS_QUERY else tile
+        q, k, _, active = _causal_factors(Q, K, Route, Gate, E, base, h, qi, kj, HQ, HS, D)
+        pair = ((base // 64 * HQ + h) * 64 + qi * 16 + i[:, None]) * 64 + kj * 16 + i[None, :]
+        grad = tl.load(S + pair)
+        if IS_QUERY:
+            # Factor the shared nonnegative part out of every active key.
+            # Identical keys then cancel before the tensor-core product.
+            floor = tl.min(tl.where(active[:, None], k, float("inf")), 0)
+            floor = tl.where(floor == float("inf"), 0., floor)
+            delta = tl.where(active[:, None], k - floor[None, :], 0.)
+            common = q * floor[None, :]
+            total = tl.reshape(_feature_sum(tl.trans(common)[:, :, None], BD), (16,))
+            mass = tl.dot(q, tl.trans(delta), input_precision=precision) + total[:, None]
+            safe = tl.where(mass > 0, mass, 1.)
+            coeff = tl.div_rn(grad, safe)
+            weight = tl.sum(grad * tl.div_rn(tl.broadcast_to(total[:, None], 16, 16), safe), 1)
+            anchor = common / tl.where(total > 0., total, 1.)[:, None]
+            acc += q * tl.dot(coeff, delta, input_precision=precision) + anchor * weight[:, None]
+        else:
+            mass = tl.dot(q, tl.trans(k), input_precision=precision)
+            coeff = tl.div_rn(grad, tl.where(mass > 0, mass, 1.))
+            acc += k * tl.dot(tl.trans(coeff), q, input_precision=precision)
+    t = (tile + 1 if IS_QUERY else tile) * 16 + i
+    d = tl.arange(0, BD)
+    out = ((base + t[:, None]) * HQ + h) * D + d[None, :]
+    tl.store(Out + out, tl.load(Out + out, d[None, :] < D, 0.) + acc, d[None, :] < D)
 
 
 @tr.jit(do_not_specialize=["T"])
@@ -1135,3 +1203,63 @@ def _finalize_gate_gradient(Parts, Scalar, Transition, Decay, Out,
         decay = tl.load(Decay + row)
         value = value + tl.where((decay != float('inf')) & (decay != -float('inf')) & (decay == decay), transition, 0.)
     tl.store(Out + batch.to(tl.int64) * T * HS + (chunk * 64 + t) * ST + head * SH, value)
+
+
+@triton.jit(do_not_specialize=["T"])
+def chunk_log_state_bwd_kernel_dv(
+    summary_probability,
+    local_bar_mean,
+    grad_value,
+    T,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    V: tl.constexpr,
+    BT: tl.constexpr,
+    BQ: tl.constexpr,
+    BD: tl.constexpr,
+    BV: tl.constexpr, PREC:tl.constexpr="ieee",
+):
+    """Contract a chunk of summary value cotangents in IEEE FP32."""
+
+    i_program = tl.program_id(0)
+    value_tiles: tl.constexpr = tl.cdiv(V, BV)
+    query_tiles: tl.constexpr = tl.cdiv(BT, BQ)
+    i_v = i_program % value_tiles
+    i_q = (i_program // value_tiles) % query_tiles
+    i_bch = i_program // (value_tiles * query_tiles)
+    chunks = tl.cdiv(T, BT)
+    i_b = i_bch // (chunks * H)
+    i_chunk = (i_bch // H) % chunks
+    i_h = i_bch % H
+    token_offset = i_q * BQ + tl.arange(0, BQ)
+    token = i_chunk * BT + token_offset
+    token_present = token < T
+    feature = tl.arange(0, BD)
+    feature_present = feature < D
+    lane = i_v * BV + tl.arange(0, BV)
+    lane_present = lane < V
+    probability_offset = (
+        (((i_b * chunks + i_chunk) * H + i_h) * BT + token_offset[:, None]) * D
+        + feature[None, :]
+    ).to(tl.int64)
+    probability = tl.load(
+        summary_probability + probability_offset,
+        mask=token_present[:, None] & feature_present[None, :],
+        other=0.0,
+    ).to(tl.float32)
+    state_offset = (((i_b * chunks + i_chunk) * H + i_h) * D + feature).to(tl.int64)
+    state_mean_cotangent = tl.load(
+        local_bar_mean + state_offset[:, None] * V + lane[None, :],
+        mask=feature_present[:, None] & lane_present[None, :],
+        other=0.0,
+    ).to(tl.float32)
+    if PREC == "bf16":
+        value_cotangent = tl.dot(probability.to(tl.bfloat16), state_mean_cotangent.to(tl.bfloat16))
+    else:
+        value_cotangent = tl.dot(probability, state_mean_cotangent, input_precision=PREC)
+    output_index = ((i_b.to(tl.int64) * T + token[:,None]) * H + i_h) * V + lane[None,:]
+    tl.store(
+        grad_value + output_index,
+        value_cotangent,
+        mask=token_present[:, None] & lane_present[None, :],
+    )

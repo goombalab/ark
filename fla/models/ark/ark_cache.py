@@ -12,7 +12,6 @@ from fla.ops.ark.packed_forgetting_attention.prefill_metadata import write_prefi
 from fla.ops.ark.state import LogArkState
 
 from fla.debug_utils import debug_enabled as validation_enabled
-from fla.utils import is_hopper_device
 
 
 class _ArkCacheLayer:
@@ -478,19 +477,6 @@ class StaticArkLayerState:
             pos=self._pos,
             pos_snapshot=self._decode_pos_snapshot,
         )
-        capacity = self._k.shape[1]
-        short = B == 2 and 1024 <= capacity <= 1536
-        medium = B == 16 and 16384 <= capacity < 32768
-        long = B == 8 and 65536 <= capacity <= 65800
-        mean = self._h_mean
-        prefetch_mean = mean if (
-            (short or medium or long) and fused
-            and k.is_cuda and k.dtype == torch.bfloat16
-            and (H_q, H_kv, D, Dv) == (20, 4, 128, 128)
-            and mean is not None and mean.dtype == torch.float32
-            and mean.shape == (B, H_kv, D, Dv) and mean.is_contiguous()
-            and is_hopper_device(k.device)
-        ) else None
         cache_update.cache_decode_step(
             buffers,
             decay,
@@ -507,7 +493,6 @@ class StaticArkLayerState:
             snapshot_src=self._h_log_mass if copy_log_snapshot else None,
             snapshot_dst=self._h_log_mass_next if copy_log_snapshot else None,
             release_scan=release_scan, wait_for_norm=wait_for_norm,
-            prefetch_mean=prefetch_mean,
         )
 
     def export_attention_state(self) -> ArkAttentionState:

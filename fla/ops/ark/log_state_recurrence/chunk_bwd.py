@@ -11,8 +11,6 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 from fla.utils import host_cdiv
 
 from . import chunk_bwd_kernels as kernels
-from .chunk_o import key_scales
-from .chunk_bwd_common import chunk_log_state_bwd_kernel_dv
 from .prefill_types import BackwardWorkspaces, GradientNeeds, PrefillWorkspaces
 
 
@@ -20,19 +18,10 @@ _PRECISE_VALUE_PIPE = 2
 _VALUE_GRAD_TILE = (128, 8)
 _SCORE_GRAD_TILE = (64, 32, 4)
 _BOUNDARY_GRAD_TILE = (16, 4)
-_LOCAL_DV_PRECISION = 'tf32x3'
-_SCORE_FEED = (True, 'tf32x3')
-_BWD_PIPE_STAGES = (3, 3)
-_VALUE_NORMALIZE_COTANGENT = True
-_RAW_VALUE_ADJOINT = (True, 'bf16')
-_SUMMARY_COTANGENT_SCHEDULE = (True, 2, 'tf32', 'ieee')
+_BWD_PIPE_STAGES = 3
+_SUMMARY_PIPE_STAGES = 2
 _SUMMARY_MEAN_TILE = (64, 64, 4)
-_SUMMARY_MATMUL_PRECISION = 'tf32x3'
-_BF16_DOT_PRECISION = 'bf16'
-_BF16_STATE_ADJOINT_PRECISION = 'bf16'
-_LOCAL_BF16_SCORE = True
 _LOCAL_SCORE_DEPTH = 128
-_VALUE_TILE_FIRST = True
 _GRADIENT_STORE_TILE = (16, 1024, 4)
 _SUMMARY_GRAD_TILE = (64, 32, 4)
 
@@ -56,7 +45,7 @@ def prepare_matrix_backward(q, k, value, route, aux: PrefillWorkspaces, gate, bl
     B, T, HQ, D = q.shape
     HS, DV = k.shape[2], value.shape[-1]
     n = T // 64
-    keys = key_scales(k, route, 64)
+    scores = aux.log_scores
     prob = q.new_empty(0)
     if T > 64:
         prefix_low = torch.empty_like(p, dtype=torch.float32)
@@ -64,9 +53,8 @@ def prepare_matrix_backward(q, k, value, route, aux: PrefillWorkspaces, gate, bl
         prob, ll = kernels.chunk_log_state_bwd_summary_probability(
             k, route, p, e, prefix_low
         )
-    # Reconstruct centered state means only for backward. The forward states
-    # and their cache ownership are never modified.
-    if T > 64:
+        # Reconstruct centered state means only for backward. The forward states
+        # and their cache ownership are never modified.
         from .chunk_fwd import chunk_log_state_fwd_kernel_h
 
         lm = torch.empty((B, T // 64, HS, D, DV), device=q.device, dtype=torch.float32)
@@ -75,9 +63,9 @@ def prepare_matrix_backward(q, k, value, route, aux: PrefillWorkspaces, gate, bl
         f_tile, value_tile, sum_warps = _SUMMARY_MEAN_TILE
         f_tile = min(max(16,triton.next_power_of_2(D)), f_tile)
         value_tile = min(max(16,triton.next_power_of_2(DV)), value_tile)
-        summary_precision = _BF16_DOT_PRECISION if bf16_inputs else None
+        summary_precision = "bf16" if bf16_inputs else "tf32x3"
         kernels._backward_summary_mean[(host_cdiv(D,f_tile)*host_cdiv(DV,value_tile),T//64,B*HS)](
-            prob,value,lm,T,HS,D,DV,f_tile,value_tile,num_warps=sum_warps,PREC=summary_precision or _SUMMARY_MATMUL_PRECISION,
+            prob,value,lm,T,HS,D,DV,f_tile,value_tile,num_warps=sum_warps,PREC=summary_precision,
             ValueScale=blend.value_exponent if blend is not None and value.dtype == torch.bfloat16 else None,
         )
         chunk_log_state_fwd_kernel_h[(D, 1, B * HS)](
@@ -95,15 +83,15 @@ def prepare_matrix_backward(q, k, value, route, aux: PrefillWorkspaces, gate, bl
             V=DV,
             BT=64,
             BV=triton.next_power_of_2(DV),
-            num_warps=kernels._STATE_SCAN_WARPS[1],
+            num_warps=kernels._STATE_SCAN_WARPS,
         )
         bl = reconstructed_log
-    la, bw, shift, den, factor = kernels._recompute_readout_statistics(
-        q, gate, keys, p, e, bl, blend, bf16_inputs=bf16_inputs,
+    la, bw, shift, den = kernels._recompute_readout_statistics(
+        q, gate, scores, p, e, bl, blend,
     )
     return BackwardWorkspaces(
-        PrefillWorkspaces(bm, bl, lm, ll, p, e, cd),
-        shift, den, prob, la, bw, factor, keys,
+        PrefillWorkspaces(bm, bl, lm, ll, p, e, cd, scores),
+        shift, den, prob, la, bw,
     )
 
 
@@ -118,7 +106,6 @@ def chunk_log_state_gla_bwd(
     *,
     q_log: torch.Tensor,
     raw_gate: torch.Tensor,
-    linear_log: torch.Tensor,
     scale: float = 1.0,
     attention_mean=None,
     attention_log=None,
@@ -138,7 +125,6 @@ def chunk_log_state_gla_bwd(
     route = route.contiguous()
     gate = raw_gate.contiguous()
     aux = auxiliaries
-    z = linear_log.contiguous()
     u = grad_mean.contiguous()
     grad_log = grad_log_mass.contiguous() if grad_log_mass is not None else None
     need_q, need_k = needs.q_log, needs.k_log
@@ -159,7 +145,7 @@ def chunk_log_state_gla_bwd(
     q_dtype, k_dtype, v_dtype = storage_dtypes if storage_dtypes is not None else (torch.float32,) * 3
     bf16_inputs = q_dtype == k_dtype == v_dtype == u.dtype == torch.bfloat16
     bf16_features = q_dtype == k_dtype == v_dtype == torch.bfloat16
-    da_precision = (_BF16_DOT_PRECISION if bf16_features else None) or _SCORE_FEED[1]
+    da_precision = "bf16" if bf16_features else "tf32x3"
     G = HQ // HS
     N = T // 64
     need_boundary = N > 1 and (need_k or need_v or need_gate)
@@ -181,49 +167,47 @@ def chunk_log_state_gla_bwd(
     pr = torch.empty((B, N, HQ, 64 // _BOUNDARY_GRAD_TILE[0], D), device=q.device, dtype=torch.float32) if need_scores else None
     s = torch.empty_like(la, dtype=torch.float32) if need_scores else None
     if need_v or need_boundary:
-        raw_u, raw_value_precision = _RAW_VALUE_ADJOINT
-        raw_u = raw_u and bf16_inputs and linear_weight is not None
+        raw_u = bf16_inputs and linear_weight is not None
         # The FP32 cotangent retains its original tensor-core tile and pipeline.
         value_tile, value_warps = _VALUE_GRAD_TILE if raw_u else (64, 4)
         value_tile = max(16, min(triton.next_power_of_2(V), value_tile))
         feature_tile = max(16, triton.next_power_of_2(D))
-        value_stages = _BWD_PIPE_STAGES[0] if raw_u else 0
+        value_stages = _BWD_PIPE_STAGES if raw_u else 0
         if feature_tile > 128:
             value_stages = min(value_stages, 2)
         compile_stages = _PRECISE_VALUE_PIPE if raw_u else 3
         tiles = host_cdiv(V, value_tile)
-        value_grid = (tiles,N,B*HS) if _VALUE_TILE_FIRST and raw_u else (N,B*HS,tiles)
+        value_grid = (tiles, N, B * HS) if raw_u else (N, B * HS, tiles)
         kernels.chunk_log_state_bwd_kernel_dv_boundary[value_grid](
-            la,u,dvpart,pu,row_den,T,HQ,HS,D,V,
-            feature_tile,value_tile,FP32_VALUES=fp32_values,num_warps=value_warps,
-            WORK=aux.boundary_weights,DV_PRECISION=raw_value_precision if raw_u else _LOCAL_DV_PRECISION,
-            PIPE=value_stages, NORMALIZE_U=_VALUE_NORMALIZE_COTANGENT and not raw_u,RAW_U=raw_u,STATE_PREC=_BF16_STATE_ADJOINT_PRECISION if raw_u else 'tf32x3',
-            num_stages=compile_stages,LW=linear_weight,Exp=value_exponent,TILE_FIRST=_VALUE_TILE_FIRST and raw_u,
+            la, u, dvpart, pu, row_den, T, HQ, HS, D, V, feature_tile, value_tile,
+            FP32_VALUES=fp32_values, WORK=aux.boundary_weights, PIPE=value_stages,
+            RAW_U=raw_u, LW=linear_weight, Exp=value_exponent,
+            num_warps=value_warps, num_stages=compile_stages,
         )
     boundary_q, boundary_warps = _BOUNDARY_GRAD_TILE
     boundary_parts = 64 // boundary_q
     dgpart = torch.empty((B, N, HQ, boundary_parts, 64), device=q.device, dtype=torch.float32) if need_scores else None
     if need_scores:
         if attention_mean is not None and attention_grad_log is None:
-            attention_grad_log = torch.empty_like(z)
+            attention_grad_log = torch.empty_like(row_shift)
         score_q, score_k, score_warps = _SCORE_GRAD_TILE
         uv = vv = hv = None
-        score_tma = _SCORE_FEED[0] and all(kernels._supports_tma(x) for x in (u,value,bm))
+        score_tma = all(kernels._supports_tma(x) for x in (u,value,bm))
         if score_tma:
             uv = TensorDescriptor.from_tensor(u,[1,score_q,1,score_k])
             vv = TensorDescriptor.from_tensor(value,[1,64,1,score_k])
             hv = TensorDescriptor.from_tensor(bm,[1,1,1,max(16,triton.next_power_of_2(D)),score_k])
         local_bf16 = (
-            _LOCAL_BF16_SCORE and linear_weight is not None
+            linear_weight is not None
             and original_value is not None and original_value.dtype == u.dtype == torch.bfloat16
         )
         raw_depth=min(_LOCAL_SCORE_DEPTH,max(16,triton.next_power_of_2(V)))
-        raw_tma = local_bf16 and _SCORE_FEED[0] and kernels._supports_tma(original_value) and kernels._supports_tma(u)
+        raw_tma = local_bf16 and kernels._supports_tma(original_value) and kernels._supports_tma(u)
         raw_vv=TensorDescriptor.from_tensor(original_value,[1,64,1,raw_depth]) if raw_tma else None
         raw_gg=TensorDescriptor.from_tensor(u,[1,score_q,1,raw_depth]) if raw_tma else None
         kernels._dA_contract[(N,B*HQ,64//score_q)](
             u,value,bm,s,dq,T,HQ,HS,D,V,score_q,max(16,triton.next_power_of_2(D)),score_k,
-            USE_TMA=score_tma, PREC=da_precision, UV=uv, VV=vv, HV=hv, PIPE=_BWD_PIPE_STAGES[1] if bf16_inputs else 2, num_warps=score_warps, LW=linear_weight, Exp=value_exponent, RawValue=raw_vv, RawAnchor=original_value if local_bf16 else None,RawGrad=raw_gg,RawDepth=raw_depth,ValueScale=value_scale,DIRECT_ACC=bf16_inputs,
+            USE_TMA=score_tma, PREC=da_precision, UV=uv, VV=vv, HV=hv, PIPE=_BWD_PIPE_STAGES if bf16_inputs else 2, num_warps=score_warps, LW=linear_weight, Exp=value_exponent, RawValue=raw_vv, RawAnchor=original_value if local_bf16 else None,RawGrad=raw_gg,RawDepth=raw_depth,ValueScale=value_scale,DIRECT_ACC=bf16_inputs,
         )
         kernels.chunk_log_state_bwd_kernel_dA_boundary[(N, B * HQ, boundary_parts)](
             value,
@@ -255,12 +239,18 @@ def chunk_log_state_gla_bwd(
     dqout = torch.empty_like(dq, dtype=q_dtype) if need_q else None
     kp = torch.empty_like(q, dtype=torch.float32) if need_k else None
     if need_q or need_k:
-        kernels._matrix_readout_dqk[(N, B * HQ)](
-            q, aux.keys.weights, aux.keys.maxima, aux.pair_scale, s, row_den, dq if need_q else None, kp,
-            T, HQ, HS, D, max(16, triton.next_power_of_2(D)),
-            PREC="tf32" if bf16_features else "tf32x3",
-            num_warps=8 if D >= 128 else 4, num_stages=1,
+        # Keep the same product rounding when only one gradient is requested.
+        kernels._diagonal_dqk[(4, N, B * HQ)](
+            q, k, aux.states.log_scores, s, dq if need_q else None, kp, T, HQ, HS, D, triton.next_power_of_2(D),
+            num_warps=min(8, max(1, triton.next_power_of_2(D) // 32)),
+            enable_fp_fusion=False,
         )
+        for is_query, dest in ((True, dq if need_q else None), (False, kp)):
+            if dest is not None:
+                kernels._lower_dqk[(3, N, B * HQ)](
+                    q, k, route, gate, e, s, dest, T, HQ, HS, D, is_query,
+                    num_warps=min(8, max(1, D // 64)), num_stages=1,
+                )
     dvs = None
     dg = None
     scalar = None
@@ -275,9 +265,8 @@ def chunk_log_state_gla_bwd(
         if need_k or need_gate:
             scalar = torch.empty_like(prob, dtype=torch.float32)
             sum_f, sum_k, sum_w = _SUMMARY_GRAD_TILE
-            use_tma, pipeline, precision, _ = _SUMMARY_COTANGENT_SCHEDULE
             uv = vv = None
-            if use_tma and kernels._supports_tma(local_bar_mean) and kernels._supports_tma(value):
+            if kernels._supports_tma(local_bar_mean) and kernels._supports_tma(value):
                 uv = TensorDescriptor.from_tensor(local_bar_mean,[1,1,1,sum_f,sum_k])
                 vv = TensorDescriptor.from_tensor(value,[1,64,1,sum_k])
             kernels.chunk_log_state_bwd_kernel_summary_dk[(host_cdiv(D, sum_f) * B * N * HS,)](
@@ -291,13 +280,12 @@ def chunk_log_state_gla_bwd(
                 D,
                 V,
                 sum_f,
-                VK=sum_k, UV=uv, VV=vv, PIPE=pipeline, PREC="bf16" if bf16_features else precision, num_warps=sum_w, ValueScale=value_scale,
+                VK=sum_k, UV=uv, VV=vv, PIPE=_SUMMARY_PIPE_STAGES, PREC="bf16" if bf16_features else "tf32", num_warps=sum_w, ValueScale=value_scale,
             )
 
         if need_v:
-            _, _, _, value_precision = _SUMMARY_COTANGENT_SCHEDULE
             dvs = torch.empty_like(value, dtype=torch.float32)
-            chunk_log_state_bwd_kernel_dv[(host_cdiv(V, 64) * host_cdiv(64, value_query_tile) * B * N * HS,)](
+            kernels.chunk_log_state_bwd_kernel_dv[(host_cdiv(V, 64) * host_cdiv(64, value_query_tile) * B * N * HS,)](
                 prob,
                 local_bar_mean,
                 dvs,
@@ -308,7 +296,7 @@ def chunk_log_state_gla_bwd(
                 BT=64,
                 BQ=value_query_tile,
                 BD=max(16, triton.next_power_of_2(D)),
-                BV=64, PREC="bf16" if bf16_features else value_precision,
+                BV=64, PREC="bf16" if bf16_features else "ieee",
                 num_warps=4,
             )
     if need_q or need_k:

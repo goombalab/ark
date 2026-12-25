@@ -1245,10 +1245,20 @@ def _packed_projection_forward(x, layout, params, packed=None, materialize_indic
         else:
             outputs = split_packed_outputs(ys, layout.widths, materialize_indices)
         return outputs, xb, wb
-    ys = torch.mm(xb.reshape(-1, xb.shape[-1]), wb.t(), out_dtype=torch.float32).reshape(*x.shape[:-1], -1)
-    if bias is None and layout.fp32_last and len(layout.widths) == 1 and layout.widths == layout.pads:
-        return (ys,), xb, wb
-    return finish_packed_outputs(ys, bias, layout.widths, layout.pads, layout.fp32_last), xb, wb
+    flat = xb.reshape(-1, xb.shape[-1])
+    # The unbiased FP32 gate already has its final dtype. Write it directly
+    # from GEMM instead of streaming it through the BF16 packing epilogue.
+    widths, pads = layout.widths, layout.pads
+    tail = ()
+    if layout.fp32_last and layout.bias_ids[-1] is None and widths[-1] == pads[-1]:
+        gate = torch.mm(flat, wb[-widths[-1]:].t(), out_dtype=torch.float32)
+        tail = (gate.reshape(*x.shape[:-1], widths[-1]),)
+        if len(widths) == 1:
+            return tail, xb, wb
+        widths, pads = widths[:-1], pads[:-1]
+    ys = torch.mm(flat, wb[:sum(pads)].t(), out_dtype=torch.float32).reshape(*x.shape[:-1], -1)
+    outputs = finish_packed_outputs(ys, bias, widths, pads, layout.fp32_last and not tail)
+    return outputs + tail, xb, wb
 
 
 @triton.jit(do_not_specialize=["rows"])

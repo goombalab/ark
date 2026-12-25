@@ -113,6 +113,8 @@ NGPU=1 bash train.sh \
 
 Set `NGPU` to the number of training GPUs and adjust the per-device batch size for available memory. The example uses one data worker per rank to limit host memory use. Increase `--training.num_workers` if data loading limits throughput and RAM permits.
 
+If you have GPU memory to spare, add `--activation_checkpoint.mode none` to keep activations for backward and avoid recomputing layers. For Ark 400M with 16 sequences of 2,048 tokens per GPU, this used about 57 GiB per GPU on four 80 GiB H100s. This setting leaves checkpoint saves to disk unchanged.
+
 The launcher saves the model config and command-line arguments in the run directory. Flame saves a checkpoint every 2,048 steps and keeps the latest three. After training, the launcher exports a Hugging Face checkpoint for generation or benchmarking. The [configs directory](configs/) also includes Ark 2B and other 400M variants.
 
 ## Validation

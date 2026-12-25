@@ -1,7 +1,7 @@
 """Normalized log-feature prefill with canonical (mean, log_mass) states.
 
 BF16 and FP32 Hopper values share the same matrix forward in training and
-inference. BF16 Q, K and V use TF32 scores and BF16x3 chunk summaries.
+inference. Pair scores use FP32 log-sum-exp and BF16 values use BF16x3 chunk summaries.
 Decay prefixes, recurrent states and accumulation use FP32.
 Backward reconstructs its own derivative statistics without changing forward.
 Unsupported value dtypes and devices are rejected; there is no serial fallback.
@@ -358,6 +358,29 @@ def _validate_prefill_support(q_log, k_log, value):
         raise RuntimeError("log-state matrix prefill requires an NVIDIA SM90 CUDA device")
 
 
+def _summary_schedule(batch, heads, chunks, features, values, chunk_size, hopper, bf16, fuse_decay):
+    """Return feature tile, value tile and warps for each summary CTA."""
+    if chunk_size >= 128:
+        return 64, 64 if values <= 64 else 128, 4
+    if not hopper or features != values or features not in (64, 128):
+        return 16, 32, 4
+
+    work = batch * heads * chunks
+    reuse_panel = bf16 and chunk_size == 64
+    if features == 64:
+        if work >= 128:
+            return 32 if reuse_panel else 16, 64, 2
+        if work >= 64:
+            return 16, 64, 4
+    elif work >= 32 or (batch == 1 and heads == 4 and 5 <= chunks <= 8):
+        # D128 amortizes wider tiles earlier. Fusing decay further reduces
+        # the number of CTAs needed to reuse each value panel.
+        if work >= 512 or (fuse_decay and work >= 128):
+            return 32, 128, 4
+        return 16, 64, 2
+    return 16, 32, 2 if reuse_panel else 4
+
+
 def chunk_log_state_gla_fwd(
     q_log: torch.Tensor,
     k_log: torch.Tensor,
@@ -523,34 +546,9 @@ def chunk_log_state_gla_fwd(
         (B, HS, D), device=q_log.device, dtype=torch.float32
     ) if output_final_state else None
 
-    BD_SUMMARY = 16
-    BV_SUMMARY = 32
-    summary_warps = 4
-    # The FP32 normalization is shared across values. Hopper measurements
-    # favor reusing the weights across 64 values once there is enough work.
-    # D128 has four times the state work per chunk/head and benefits earlier.
-    summary_work = B * HS * chunks
-    if hopper and D == V == 64 and summary_work >= 64:
-        BV_SUMMARY = 64
-        if summary_work >= 128:
-            summary_warps = 2
-    elif hopper and D == V == 128 and ((B == 1 and HS == 4 and 5 <= chunks <= 8) or summary_work >= 32):
-        # Wider value tiles reuse the weights across 128 values. Fused short
-        # grids also benefit from doing the decay scan in fewer CTAs.
-        if summary_work >= 512 or (fuse_decay and summary_work >= 128):
-            # Cover twice as many features while reusing each loaded value panel.
-            BD_SUMMARY, BV_SUMMARY = 32, 128
-        else:
-            BV_SUMMARY, summary_warps = 64, 2
-    # Reuse each value panel across more BF16 features on larger grids.
-    if hopper and bf16_logs and value.dtype == torch.bfloat16 and chunk_size == 64 and D == V:
-        if D == 64 and summary_work >= 128:
-            BD_SUMMARY = 32
-        elif D in (64, 128) and BV_SUMMARY == 32:
-            summary_warps = 2
-    if chunk_size >= 128:
-        BD_SUMMARY, summary_warps = 64, 4
-        BV_SUMMARY = 64 if V <= 64 else 128
+    BD_SUMMARY, BV_SUMMARY, summary_warps = _summary_schedule(
+        B, HS, chunks, D, V, chunk_size, hopper, bf16_logs and value.dtype == torch.bfloat16, fuse_decay,
+    )
     from .chunk_summary import chunk_log_state_fwd_kernel_summary
 
     value_view = TensorDescriptor.from_tensor(value, [1, chunk_size, 1, BV_SUMMARY])
@@ -579,8 +577,9 @@ def chunk_log_state_gla_fwd(
         chunk_size, 4, 64, 1, num_warps=2,
     )
 
-    from .chunk_o import chunk_log_state_fwd_o
+    from .chunk_o import _log_scores, chunk_log_state_fwd_o
 
+    scores = _log_scores(q_log, k_log, route, raw_gate, decay_epoch, chunk_size)
     output_mean, output_log_mass, blended = chunk_log_state_fwd_o(
         q_log,
         k_log,
@@ -599,6 +598,7 @@ def chunk_log_state_gla_fwd(
         return_mean=return_mean or canonical_flag is not None,
         chunk_size=chunk_size,
         gates=raw_gate,
+        scores=scores,
         blended_out=blended_out,
     )
     if canonical_flag is not None:
@@ -618,7 +618,7 @@ def chunk_log_state_gla_fwd(
             local_log_mass,
             decay_prefix,
             decay_epoch,
-            chunk_decay,
+            chunk_decay, scores,
         )
         if retain_auxiliaries
         else None
@@ -635,7 +635,7 @@ def chunk_log_state_gla_fwd(
             boundary_log_mass[..., :original_features].contiguous(),
             local_mean[..., :original_features, :original_values].contiguous(),
             local_log_mass[..., :original_features].contiguous(),
-            decay_prefix, decay_epoch, chunk_decay,
+            decay_prefix, decay_epoch, chunk_decay, scores,
         )
     return PrefillResult(
         blended, output_mean, output_log_mass, route,

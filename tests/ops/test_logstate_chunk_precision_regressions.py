@@ -511,3 +511,25 @@ def test_task_shape_chunk_state_and_output_match_analytic_fp64() -> None:
         rtol=0.0,
         atol=8.0e-5,
     )
+
+
+@pytest.mark.parametrize("future", [16, 63])
+def test_bf16_readout_scale_is_causal(future, precision_policy):
+    """A later large value cannot erase the only visible BF16 contribution."""
+    q = torch.zeros((1, 64, 1, 64), device="cuda", dtype=torch.bfloat16)
+    gate = torch.zeros(q.shape[:-1], device=q.device)
+    route = torch.ones_like(gate, dtype=torch.bool)
+    value = torch.zeros_like(q)
+    value[:, 0] = 1e-30
+
+    def readout():
+        return normalized_ark_log_feature_prefill(
+            q, q, value, gate, route, q, torch.full_like(gate, -torch.inf), scale=1.,
+        )
+
+    before = readout()
+    value[:, future] = 1e38
+    after = readout()
+    torch.testing.assert_close(after[:, :future], before[:, :future], rtol=0, atol=0)
+    precision_policy.assert_close(after[:, 0], value[:, 0], baseline=value[:, 0], kind="forward")
+    assert torch.equal(after[:, 0], value[:, 0])

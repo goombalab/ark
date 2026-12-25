@@ -177,7 +177,7 @@ def _exp_aux_log_fwd_kernel(
     so_g,
     T,
     H,
-    G,
+    G: tl.constexpr,
     Q: tl.constexpr,
     D: tl.constexpr,
     LOG_SCALE: tl.constexpr,
@@ -186,18 +186,19 @@ def _exp_aux_log_fwd_kernel(
     BLOCK_T: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    # Tile sampled queries together so every key tile is loaded once and
-    # reused across BLOCK_Q rows.  The old scalar-query mapping reloaded the
-    # same key tile Q times and launched B*Q*H*G*cdiv(T, BLOCK_T) CTAs.
+    # Flatten only the sampled rows that share a physical key vector.
+    # Feature-major tiles keep the pairs adjacent during both reductions.
+    shared: tl.constexpr = G // K_GROUPS
     row = tl.program_id(0)
-    query_block = row % tl.cdiv(Q, BLOCK_Q)
-    row //= tl.cdiv(Q, BLOCK_Q)
+    blocks: tl.constexpr = tl.cdiv(Q * shared, BLOCK_Q)
+    sample = row % blocks * BLOCK_Q + tl.arange(0, BLOCK_Q)
+    row //= blocks
+    kg = row % K_GROUPS
+    g = kg * shared + sample % shared
+    query = sample // shared
+    h = row // K_GROUPS % H
+    batch = row // K_GROUPS // H
     t = tl.program_id(1) * BLOCK_T + tl.arange(0, BLOCK_T)
-    g = row % G
-    row //= G
-    h = row % H
-    batch = row // H
-    kg = 0 if K_GROUPS == 1 else g
     d = tl.arange(0, BLOCK_D)
     k_log_value = tl.load(
         k_log
@@ -209,77 +210,30 @@ def _exp_aux_log_fwd_kernel(
         mask=(t[:, None] < T) & (d[None, :] < D),
         other=0.0,
     ).to(tl.float32)
-    k_is_finite = tl.min(
-        tl.where(
-            d[None, :] < D,
-            (k_log_value == k_log_value)
-            & (tl.abs(k_log_value) != float("inf")),
-            True,
-        ),
-        axis=1,
-    ) != 0
-    k_high_range = tl.max(
-        tl.where(d[None, :] < D, tl.abs(k_log_value), 0.0),
-        axis=1,
-    ) > _HALF_FP32_MAX
-    # Process the small sampled-query tile serially while retaining the key
-    # tile. This reuses keys without materializing a BLOCK_Q x BLOCK_T x D
-    # tensor, which would sharply increase registers and reduce occupancy.
-    for query_offset in tl.range(0, BLOCK_Q, loop_unroll_factor=1):
-        query = query_block * BLOCK_Q + query_offset
-        query_valid = query < Q
-        q_log_value = tl.load(
-            q_log
-            + batch * sq_b
-            + query * sq_q
-            + h * sq_h
-            + g * sq_g
-            + d * sq_d,
-            mask=query_valid & (d < D),
-            other=0.0,
-        ).to(tl.float32)
-        q_is_finite = tl.min(
-            tl.where(
-                d < D,
-                (q_log_value == q_log_value)
-                & (tl.abs(q_log_value) != float("inf")),
-                True,
-            ),
-            axis=0,
-        ) != 0
-        q_high_range = tl.max(
-            tl.where(d < D, tl.abs(q_log_value), 0.0),
-            axis=0,
-        ) > _HALF_FP32_MAX
-        use_half = q_high_range | k_high_range
-        pair_raw = q_log_value[None, :] + k_log_value
-        pair_half = tl.fma(
-            q_log_value[None, :],
-            0.5,
-            k_log_value * 0.5,
-        )
-        pair = tl.where(
-            d[None, :] < D,
-            tl.where(use_half[:, None], pair_half, pair_raw),
-            float("-inf"),
-        )
-        pair_scale = tl.where(use_half, 2.0, 1.0)
-        maximum = tl.max(pair, axis=1)
-        delta = (pair - maximum[:, None]) * pair_scale[:, None]
-        log_denominator = tl.log(tl.sum(tl.exp(delta), axis=1))
-        log_dot = maximum * pair_scale + log_denominator
-        tl.store(
-            out
-            + ((batch.to(tl.int64) * Q + query) * T + t) * so_t
-            + h * so_h
-            + g * so_g,
-            tl.where(
-                q_is_finite & k_is_finite,
-                log_dot + LOG_SCALE,
-                float("nan"),
-            ),
-            mask=query_valid & (t < T),
-        )
+    q_log_value = tl.load(
+        q_log + batch * sq_b + h * sq_h + g[:, None] * sq_g
+        + query[:, None] * sq_q + d[None, :] * sq_d,
+        (query[:, None] < Q) & (d[None, :] < D), 0.,
+    ).to(tl.float32)
+    # Absolute FP32 bit patterns sort NaNs above infinity.
+    k_max = tl.max(tl.abs(k_log_value).to(tl.int32, bitcast=True), 1).to(tl.float32, bitcast=True)
+    q_max = tl.max(tl.abs(q_log_value).to(tl.int32, bitcast=True), 1).to(tl.float32, bitcast=True)
+    finite = (q_max[:, None] < float("inf")) & (k_max[None, :] < float("inf"))
+    use_half = (q_max[:, None] > _HALF_FP32_MAX) | (k_max[None, :] > _HALF_FP32_MAX)
+    a = tl.trans(q_log_value)[:, :, None]
+    b = tl.trans(k_log_value)[:, None, :]
+    pair = tl.where(use_half[None, :, :], tl.fma(a, 0.5, b * 0.5), a + b)
+    pair = tl.where(d[:, None, None] < D, pair, -float("inf"))
+    scale = tl.where(use_half, 2., 1.)
+    peak = tl.max(pair, 0)
+    delta = (pair - peak[None, :, :]) * scale[None, :, :]
+    log_dot = peak * scale + tl.log(tl.sum(tl.exp(delta), 0))
+    offset = ((batch.to(tl.int64) * Q + query[:, None]) * T + t[None, :]) * so_t
+    tl.store(
+        out + offset + h * so_h + g[:, None] * so_g,
+        tl.where(finite, log_dot + LOG_SCALE, float("nan")),
+        (query[:, None] < Q) & (t[None, :] < T),
+    )
 
 
 @triton.jit
@@ -740,15 +694,10 @@ def _run_fwd(
         device=q_preactivation.device,
     )
     block_t, block_d, num_warps = _tile_shape(D)
-    block_q = min(2, host_next_power_of_2(Q))
-    if Q >= 4:
-        block_t *= 2
-    # Same pair reductions; fewer warps reduce instruction/CTA overhead on
-    # the measured D128 H100 log-feature forward shape.
-    if D == 128 and Q >= 4 and _is_h100(q_preactivation.device):
-        num_warps = 4
+    rows = Q * (G // K_GROUPS)
+    block_q = min(8, host_next_power_of_2(rows))
     _exp_aux_log_fwd_kernel[
-        (B * H * G * host_cdiv(Q, block_q), host_cdiv(T, block_t))
+        (B * H * K_GROUPS * host_cdiv(rows, block_q), host_cdiv(T, block_t))
     ](
         q_feature_log,
         k_feature_log,

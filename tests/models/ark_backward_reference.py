@@ -29,7 +29,7 @@ def dense_matrix(q,k,v,g,route,tm,tl,scale,query_start=0,query_end=None):
 def install_attention_vjps(monkeypatch):
     """Replace only attention derivatives, preserving actual forward/routes."""
     from tests.ops.packed_attention_reference import packed_attention_reference
-    def matrix(q_log, raw_gate, scale, k_log, value, route, linear_log, tall_mean, tall_log, *rest):
+    def matrix(q_log, raw_gate, scale, k_log, value, route, tall_mean, tall_log, *rest):
         grad_output, q_dtype, k_dtype, layer_idx, strict_branch, needs = rest[-6:]
         originals = (q_log, k_log, value, raw_gate, tall_mean, tall_log)
         with torch.enable_grad():
@@ -71,14 +71,14 @@ def install_attention_vjps(monkeypatch):
         sparse = pc.BackwardState.from_tensors(tensors)
         recurrent = BackwardState.from_tensors(tensors)
         q,k,v,idx,pos,lc,nv,out,log,rowmax,inv = sparse
-        pq,pk,pv,pg,pr,pm,pl,linear_log,aux = recurrent
+        pq,pk,pv,pg,pr,pm,pl,aux = recurrent
         length=q.shape[1]
         if grad.shape[1] != pq.shape[1]:
             grad=torch.cat((grad,grad.new_zeros(
                 (grad.shape[0],pq.shape[1]-length,*grad.shape[2:]))),1)
         need_packed=any(needs[i] for i in (0,1,2,5))
         mn=[needs[8],needs[9],needs[10],needs[11],need_packed,need_packed]
-        mg=matrix(pq,pg,scale,pk,pv,pr,linear_log,pm,pl,*aux,
+        mg=matrix(pq,pg,scale,pk,pv,pr,pm,pl,*aux,
                   grad,pq.dtype,pk.dtype,layer_idx,strict,mn)
         if need_packed:
             dq,dk,dv,dg=packed(q,k,v,idx,pos,out,rowmax,inv,

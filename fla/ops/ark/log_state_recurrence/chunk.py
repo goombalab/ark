@@ -10,7 +10,7 @@ from fla.ops.ark.state import LogArkState
 from fla.utils import input_guard
 
 from .prefill_types import GradientNeeds, PrefillResult, PrefillWorkspaces
-from .chunk_bwd import chunk_log_state_gla_bwd, prepare_matrix_backward, prepare_matrix_backward
+from .chunk_bwd import chunk_log_state_gla_bwd, prepare_matrix_backward
 from .validation import (
     _assert_finite_tensors_async,
     _assert_strict_branch_survives_async,
@@ -18,7 +18,6 @@ from .validation import (
 from .chunk_fwd import _CHUNK_SIZE, _chunk_log_state_gla_fwd
 
 
-_FORWARD_CHUNK_SIZE = 64
 
 
 class BackwardState(NamedTuple):
@@ -30,18 +29,17 @@ class BackwardState(NamedTuple):
     route: torch.Tensor
     attention_mean: torch.Tensor
     attention_log: torch.Tensor
-    linear_log: torch.Tensor
     workspaces: PrefillWorkspaces
 
     def tensors(self):
         """Flatten only at a save_for_backward or custom-op boundary."""
         return (self.q_log, self.k_log, self.value, self.gate, self.route,
-                self.attention_mean, self.attention_log, self.linear_log,
+                self.attention_mean, self.attention_log,
                 *self.workspaces)
 
     @classmethod
     def from_tensors(cls, tensors):
-        operands = [next(tensors) for _ in range(8)]
+        operands = [next(tensors) for _ in range(len(cls._fields) - 1)]
         workspaces = PrefillWorkspaces(*(next(tensors) for _ in PrefillWorkspaces._fields))
         return cls(*operands, workspaces)
 
@@ -71,12 +69,9 @@ def backward(state, grad, *, length, scale, layer_idx, strict, needs: GradientNe
     if grad.shape[1] != state.q_log.shape[1]:
         grad = torch.cat((grad, grad.new_zeros(
             (grad.shape[0], state.q_log.shape[1] - length, *grad.shape[2:]))), 1)
-    if (packed_rows is not None and grad.dtype == torch.float32 and grad.shape[1] > 512
-            and state.q_log.dtype == state.k_log.dtype == state.value.dtype == torch.bfloat16):
-        grad = grad.to(torch.bfloat16)
     gradients = Gradients(*_chunk_log_state_bwd_impl(
         state.q_log, state.gate, scale, state.k_log, state.value, state.route,
-        state.linear_log, state.attention_mean, state.attention_log, *state.workspaces,
+        state.attention_mean, state.attention_log, *state.workspaces,
         grad, state.q_log.dtype, state.k_log.dtype, layer_idx, strict, needs,
         packed_rows=packed_rows,
     ))
@@ -94,24 +89,23 @@ def backward_fake(state, *, length, needs: GradientNeeds):
     """Describe owner-defined gradient layouts after removing padding."""
     gradients = Gradients(*chunk_log_state_bwd_fake(
         state.q_log, state.gate, 1.0, state.k_log, state.value, state.route,
-        state.linear_log, state.attention_mean, state.attention_log, *state.workspaces,
+        state.attention_mean, state.attention_log, *state.workspaces,
         state.value, state.q_log.dtype, state.k_log.dtype, None, False, needs,
     ))
     return Gradients(*(_unpad_gradient(g, length) for g in gradients))
 
 
 def forward_for_backward(q_log, k_log, value, gate, route, attention_mean, attention_log,
-                         *, scale, layer_idx, strict, output_fp32, direct_launch=False):
+                         *, scale, layer_idx, strict, output_fp32):
     """Run shared prefill and return its private, named backward state."""
     padded, length = _pad_final_chunk(
         q_log, k_log, value, gate, route, attention_mean, attention_log,
     )
-    launch = _chunk_log_state_fwd_impl if direct_launch else chunk_log_state_fwd_op
-    output, _, _, linear_log, *workspaces = launch(
+    output, _, _, *workspaces = chunk_log_state_fwd_op(
         *padded, scale, layer_idx, strict, False, output_fp32, True,
     )
     return output[:, :length], BackwardState(
-        *padded, linear_log, PrefillWorkspaces(*workspaces),
+        *padded, PrefillWorkspaces(*workspaces),
     )
 
 
@@ -267,6 +261,7 @@ def _chunk_log_state_fwd_impl(
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
+    torch.Tensor,
 ]:
     """Export only state requested by the caller and workspaces backward reads.
 
@@ -277,7 +272,7 @@ def _chunk_log_state_fwd_impl(
     original_length = q_log.shape[1]
     padded, _ = _pad_final_chunk(
         q_log, k_log, v, raw_gate, route, attention_mean, attention_log_mass,
-        chunk_size=_FORWARD_CHUNK_SIZE,
+        chunk_size=_CHUNK_SIZE,
     )
     q_log, k_log, v, raw_gate, route, attention_mean, attention_log_mass = padded
 
@@ -305,7 +300,7 @@ def _chunk_log_state_fwd_impl(
         return_mean=False,
         retain_auxiliaries=needs_backward,
         output_final_state=output_final_state,
-        chunk_size=_FORWARD_CHUNK_SIZE,
+        chunk_size=_CHUNK_SIZE,
         allow_fused_decay=False,
     )
     output = parts.output[:, :original_length].contiguous()
@@ -326,13 +321,15 @@ def _chunk_log_state_fwd_impl(
         output,
         final_state.mean if final_state is not None else None,
         final_state.log_mass if final_state is not None else None,
-        linear_log,
         *PrefillWorkspaces(
             auxiliaries.boundary_mean if original_length == _CHUNK_SIZE else None,
             auxiliaries.boundary_log_mass if original_length == _CHUNK_SIZE else None,
             auxiliaries.local_mean if original_length == _CHUNK_SIZE else None,
             auxiliaries.local_log_mass if original_length == _CHUNK_SIZE else None,
-            auxiliaries.decay_prefix[:, :original_length].contiguous(), auxiliaries.decay_epoch[:, :original_length].contiguous(), auxiliaries.chunk_decay,
+            auxiliaries.decay_prefix[:, :original_length].contiguous(),
+            auxiliaries.decay_epoch[:, :original_length].contiguous(),
+            auxiliaries.chunk_decay,
+            auxiliaries.log_scores,
         ),
     )
 
@@ -361,7 +358,7 @@ def chunk_log_state_fwd_fake(
     B, T, HQ, D = q_log.shape
     HS = k_log.shape[2]
     V = v.shape[-1]
-    chunks = (T + _FORWARD_CHUNK_SIZE - 1) // _FORWARD_CHUNK_SIZE
+    chunks = (T + _CHUNK_SIZE - 1) // _CHUNK_SIZE
     state = (B, chunks, HS, D)
 
     def fp32(shape):
@@ -379,7 +376,6 @@ def chunk_log_state_fwd_fake(
         v.new_empty((B, T, HQ, V), dtype=torch.float32 if output_fp32 else v.dtype),
         fp32((B, HS, D, V)) if output_final_state else None,
         fp32((B, HS, D)) if output_final_state else None,
-        fp32((B, T, HQ)),
         fp32((*state, V)) if T == _CHUNK_SIZE else None,
         fp32(state) if T == _CHUNK_SIZE else None,
         fp32((*state, V)) if T == _CHUNK_SIZE else None,
@@ -387,6 +383,7 @@ def chunk_log_state_fwd_fake(
         raw_gate.new_empty((B, T, HS), dtype=torch.float32),
         raw_gate.new_empty((B, T, HS), dtype=torch.int64),
         fp32((B, chunks, HS)),
+        fp32((B, chunks * _CHUNK_SIZE, HQ, _CHUNK_SIZE)),
     )
 
 
@@ -399,7 +396,6 @@ def _chunk_log_state_bwd_impl(
     k_log: torch.Tensor,
     value: torch.Tensor,
     route: torch.Tensor,
-    linear_log: torch.Tensor,
     attention_mean: torch.Tensor,
     attention_log: torch.Tensor,
     boundary_mean: torch.Tensor | None,
@@ -409,6 +405,7 @@ def _chunk_log_state_bwd_impl(
     decay_prefix: torch.Tensor,
     decay_epoch: torch.Tensor,
     chunk_decay: torch.Tensor,
+    log_scores: torch.Tensor,
     grad_output: torch.Tensor,
     q_dtype: torch.dtype,
     k_dtype: torch.dtype,
@@ -450,7 +447,7 @@ def _chunk_log_state_bwd_impl(
         local_summary_log,
         decay_prefix,
         decay_epoch,
-        chunk_decay,
+        chunk_decay, log_scores,
     )
     from .chunk_bwd_kernels import (
         prepare_matrix_blend_vjp,
@@ -468,16 +465,6 @@ def _chunk_log_state_bwd_impl(
         need_linear=need_linear, need_attention=need_attention, need_log=need_q or need_log,
         value_exponent=value_exponent, packed_rows=packed_rows,
     )
-    if _FORWARD_CHUNK_SIZE != _CHUNK_SIZE:
-        from .chunk_fwd import _chunk_log_state_fwd_decay
-        decay_prefix, decay_epoch, chunk_decay = _chunk_log_state_fwd_decay(raw_gate, chunk_size=_CHUNK_SIZE)
-        auxiliaries = PrefillWorkspaces(None, None, None, None, decay_prefix, decay_epoch, chunk_decay)
-        if raw_gate.shape[1] == _CHUNK_SIZE:
-            batch, _, heads, features = k_log.shape
-            state_shape = (batch, 1, heads, features)
-            empty_log = torch.full(state_shape, -torch.inf, device=k_log.device, dtype=torch.float32)
-            empty_mean = torch.zeros((*state_shape, value.shape[-1]), device=k_log.device, dtype=torch.float32)
-            auxiliaries = PrefillWorkspaces(empty_mean, empty_log, empty_mean, empty_log, decay_prefix, decay_epoch, chunk_decay)
     auxiliaries = prepare_matrix_backward(
         q_log.contiguous(),
         k_log_work,
@@ -498,7 +485,6 @@ def _chunk_log_state_bwd_impl(
             linear_u,
             q_log=q_log,
             raw_gate=raw_gate,
-            linear_log=linear_log,
             scale=scale,
             attention_mean=attention_mean.contiguous(),
             value_exponent=value_exponent, linear_weight=blend.linear_weight,
@@ -525,7 +511,7 @@ def _chunk_log_state_bwd_impl(
     return tuple(next(checked) if g is not None else None for g in gradients)
 
 
-torch.library.define('ark::log_feature_matrix_prefill_bwd', '(Tensor q_log, Tensor raw_gate, float scale, Tensor k_log, Tensor value, Tensor route, Tensor linear_log, Tensor attention_mean, Tensor attention_log, Tensor? boundary_mean, Tensor? boundary_log, Tensor? local_summary_mean, Tensor? local_summary_log, Tensor decay_prefix, Tensor decay_epoch, Tensor chunk_decay, Tensor grad_output, ScalarType q_dtype, ScalarType k_dtype, int? layer_idx, bool strict_branch, bool[] needs) -> (Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?)', tags=(torch.Tag.pt2_compliant_tag,))
+torch.library.define('ark::log_feature_matrix_prefill_bwd', '(Tensor q_log, Tensor raw_gate, float scale, Tensor k_log, Tensor value, Tensor route, Tensor attention_mean, Tensor attention_log, Tensor? boundary_mean, Tensor? boundary_log, Tensor? local_summary_mean, Tensor? local_summary_log, Tensor decay_prefix, Tensor decay_epoch, Tensor chunk_decay, Tensor log_scores, Tensor grad_output, ScalarType q_dtype, ScalarType k_dtype, int? layer_idx, bool strict_branch, bool[] needs) -> (Tensor?, Tensor?, Tensor?, Tensor?, Tensor?, Tensor?)', tags=(torch.Tag.pt2_compliant_tag,))
 torch.library.impl('ark::log_feature_matrix_prefill_bwd', "default", _chunk_log_state_bwd_impl)
 chunk_log_state_bwd_op = torch.ops.ark.log_feature_matrix_prefill_bwd.default
 
@@ -538,7 +524,6 @@ def chunk_log_state_bwd_fake(
     k_log,
     value,
     route,
-    linear_log,
     attention_mean,
     attention_log,
     boundary_mean,
@@ -548,6 +533,7 @@ def chunk_log_state_bwd_fake(
     decay_prefix,
     decay_epoch,
     chunk_decay,
+    log_scores,
     grad_output,
     q_dtype,
     k_dtype,
@@ -564,7 +550,7 @@ def chunk_log_state_bwd_fake(
         # Backward returns a permuted chunk/head/time workspace. For one
         # chunk the reshape is a view; multiple chunks materialize contiguous
         # storage. Describe that exact layout instead of forcing a copy.
-        linear_log.new_empty((B, T // _CHUNK_SIZE, k_log.shape[2], _CHUNK_SIZE), dtype=torch.float32)
+        raw_gate.new_empty((B, T // _CHUNK_SIZE, k_log.shape[2], _CHUNK_SIZE), dtype=torch.float32)
         .permute(0, 1, 3, 2).reshape(B, T, k_log.shape[2]),
         attention_mean.new_empty(attention_mean.shape),
         attention_log.new_empty(attention_log.shape),
@@ -609,9 +595,9 @@ def chunk_log_state_setup_context(ctx, inputs, output):
     ctx.set_materialize_grads(False)
     if not ctx.needs_backward:
         return
-    _, _, _, linear_log, *workspaces = output
+    _, _, _, *workspaces = output
     state = BackwardState(q_log, k_log, value, raw_gate, route,
-                          attention_mean, attention_log, linear_log,
+                          attention_mean, attention_log,
                           PrefillWorkspaces(*workspaces))
     ctx.save_for_backward(*state.tensors())
     ctx.q_dtype = q_log.dtype
@@ -634,7 +620,6 @@ def chunk_log_state_backward(ctx, grad_output, *ignored_gradients):
         state.k_log,
         state.value,
         state.route,
-        state.linear_log,
         state.attention_mean,
         state.attention_log,
         *state.workspaces,
@@ -678,7 +663,7 @@ def _inference_batch(
         retain_auxiliaries=False, output_dtype=output_dtype or args[2].dtype,
         return_linear=debug_enabled(),
         output_final_state=output_final_state,
-        chunk_size=_FORWARD_CHUNK_SIZE,
+        chunk_size=_CHUNK_SIZE,
         allow_fused_decay=False,
         blended_out=blended_out,
     )
@@ -771,7 +756,7 @@ def normalized_ark_log_feature_prefill(
     inputs = (q_log, k_log, v, raw_gate, route, attention_mean, attention_log_mass)
     needs_backward = torch.is_grad_enabled() and any(x.requires_grad for x in inputs)
     padded, original_length = _pad_final_chunk(
-        *inputs, chunk_size=_FORWARD_CHUNK_SIZE,
+        *inputs, chunk_size=_CHUNK_SIZE,
     )
     # Both dispatch routes use the same inference sequence when no VJP is needed.
     if not needs_backward:
