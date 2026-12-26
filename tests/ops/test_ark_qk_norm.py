@@ -462,9 +462,15 @@ def test_relu_log_normalization_reference(dtype, compile, length, width, precisi
     # Both dispatchers retain the same representation, including absent mass.
     with torch.no_grad():
         normalized, logs = norms(xs, modules, log_mode="relu")
-    for a, b in zip(actual[4:], logs):
+    for a, b, ref, low in zip(actual[4:], logs, oracle[4:], baseline[4:]):
         torch.testing.assert_close(torch.isneginf(a), torch.isneginf(b), rtol=0, atol=0)
-        finite = torch.isfinite(a)
+        finite = torch.isfinite(ref)
+        if finite.any():
+            precision_policy.assert_close(b[finite].double(), ref[finite], baseline=low[finite].double(), kind="forward")
+        else:
+            # A singleton ReLU head can have no positive mass at all.
+            for tensor in (a, b, ref, low):
+                assert torch.isneginf(tensor).all()
         torch.testing.assert_close(a[finite], b[finite], rtol=1e-5, atol=1e-6)
 
 

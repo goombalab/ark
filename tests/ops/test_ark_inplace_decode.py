@@ -1,6 +1,7 @@
 """In-place means and log-mass snapshot must remain race-free across value tiles."""
 from tests.ops.recurrent_storage import state_comparison_value
 import pytest
+from tests.ops.ark_decode_test_helpers import eager_decode
 import torch
 from fla.ops.ark.log_state_recurrence.decode import fused_decode_step_logstate
 from fla.ops.ark.state import LogArkState
@@ -23,13 +24,15 @@ def test_inplace_multistep_reference(dtype,history,value_dim, precision_policy, 
         old=LogArkState(*(x.clone() for x in a['initial_state']))
         expected_state=_update_state_oracle(old,a['k_feature_log'][:,0],a['v_linear'][:,0],a['logf_linear'][:,0],a['linear_route'][:,0,:,0])
         expected=_decode_oracle(a['q_feature_log'][:,0],expected_state,a['linear_scale'],a['q_attn'][:,0],a['k_buf'],a['v_buf'],a['key_idx'],a['q_pos_start'][:,None].expand(-1,6),a['logf_cumsum'].repeat_interleave(2,-1),a['logk_buf'],a['n_valid'],a['attention_scale'])
+        eager = eager_decode(dict(a, initial_state=old))
         baseline,_=fused_decode_step_logstate(**dict(a,initial_state=old))
         out,state=fused_decode_step_logstate(**a,inplace_state=True,log_mass_scratch=scratch)
         assert [x.data_ptr() for x in state]==ptrs
         policy=precision_policy
+        precision_policy.assert_close(out[:, 0].double(), expected, kind="forward", baseline=eager)
         policy.assert_close(out[:,0].double(),expected,kind='forward',baseline=baseline[:,0].double())
         policy.assert_close(state_comparison_value(state.mean, expected_state.mean),expected_state.mean,kind='state')
-        torch.testing.assert_close(state_comparison_value(state.log_mass, expected_state.log_mass),expected_state.log_mass,rtol=2e-5,atol=2e-5)
+        precision_policy.assert_close(state_comparison_value(state.log_mass, expected_state.log_mass), expected_state.log_mass, kind="log")
 
 
 @torch.inference_mode()
@@ -81,16 +84,17 @@ def test_inplace_graph_empty_head_transitions(dtype, precision_policy, state_dty
             a['q_pos_start'][:, None].expand(-1, 6),
             a['logf_cumsum'].repeat_interleave(2, -1), a['logk_buf'],
             a['n_valid'], a['attention_scale'])
+        eager = eager_decode(dict(a, initial_state=old))
         baseline, _ = fused_decode_step_logstate(**dict(a, initial_state=old))
         output.fill_(float('nan'))
         scratch.fill_(float('nan'))
         graph.replay()
         policy = precision_policy
+        precision_policy.assert_close(output[:, 0].double(), expected, kind="forward", baseline=eager)
         policy.assert_close(output[:, 0].double(), expected, kind='forward',
                             baseline=baseline[:, 0].double())
         policy.assert_close(state_comparison_value(state.mean, expected_state.mean), expected_state.mean, kind='state')
-        torch.testing.assert_close(state_comparison_value(state.log_mass, expected_state.log_mass), expected_state.log_mass,
-                                   rtol=2e-5, atol=2e-5)
+        precision_policy.assert_close(state_comparison_value(state.log_mass, expected_state.log_mass), expected_state.log_mass, kind="log")
         torch.testing.assert_close(scratch, old.log_mass, rtol=0, atol=0)
 
 
@@ -151,17 +155,18 @@ def test_inplace_wide_value_schedule_reference(batch, precision_policy, state_dt
             a['q_pos_start'][:, None].expand(-1, 20),
             a['logf_cumsum'].repeat_interleave(5, -1), a['logk_buf'],
             a['n_valid'], a['attention_scale'])
+        eager = eager_decode(a)
         out, state = fused_decode_step_logstate(**a, inplace_state=True)
         policy = precision_policy
+        precision_policy.assert_close(out[:, 0].double(), expected, kind="forward", baseline=eager)
         policy.assert_close(out[:, 0].double(), expected, kind='forward',
                             baseline=expected.to(out.dtype).double())
         policy.assert_close(state_comparison_value(state.mean, expected_state.mean), expected_state.mean, kind='state')
-        torch.testing.assert_close(state_comparison_value(state.log_mass, expected_state.log_mass), expected_state.log_mass,
-                                   rtol=2e-5, atol=2e-5)
+        precision_policy.assert_close(state_comparison_value(state.log_mass, expected_state.log_mass), expected_state.log_mass, kind="log")
 
 
 @torch.inference_mode()
-def test_inplace_mixed_presence_extreme_cancellation(state_dtype):
+def test_inplace_mixed_presence_extreme_cancellation(state_dtype, precision_policy):
     a = inputs(torch.float32, 65, 0, state_dtype=state_dtype)
     state = a['initial_state']
     state.mean.zero_()
@@ -179,7 +184,7 @@ def test_inplace_mixed_presence_extreme_cancellation(state_dtype):
         a['v_linear'][:, 0], a['logf_linear'][:, 0], a['linear_route'][:, 0, :, 0])
     out, actual = fused_decode_step_logstate(**a, inplace_state=True)
     torch.testing.assert_close(actual.mean.double(), expected.mean, rtol=0, atol=0)
-    torch.testing.assert_close(state_comparison_value(actual.log_mass, expected.log_mass), expected.log_mass, rtol=2e-5, atol=2e-5)
+    precision_policy.assert_close(state_comparison_value(actual.log_mass, expected.log_mass), expected.log_mass, kind="log")
     assert torch.isfinite(out).all()
     torch.testing.assert_close(out, torch.zeros_like(out), rtol=0, atol=0)
 

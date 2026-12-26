@@ -1,6 +1,5 @@
 """Log-state decode readout coverage."""
 
-import inspect
 import math
 
 import pytest
@@ -14,20 +13,8 @@ from tests.ops.ark_decode_test_helpers import _update_state_oracle
 from tests.ops.recurrent_storage import state_comparison_value
 
 
-def _fp32_reference(function):
-    # Use the independent eager algorithm at FP32 for the baseline-relative
-    # policy; the accuracy target remains its original FP64 implementation.
-    namespace = function.__globals__.copy()
-    source = inspect.getsource(function).replace('.double()', '.float()')
-    source = source.replace('torch.float64', 'torch.float32')
-    exec(source, namespace)
-    return namespace[function.__name__]
-
-
-_update32 = _fp32_reference(_update_state_oracle)
-
-
-_decode32 = _fp32_reference(_decode_oracle)
+_update32 = reuse.update32
+_decode32 = reuse.decode32
 
 
 @pytest.mark.parametrize('width', [64, 128, 129, 256, 511, 1024])
@@ -65,6 +52,11 @@ def test_query_weight_tiles_against_independent_reference(
         inputs['k_feature_log'].fill_(-float('inf'))
         inputs['initial_state'].mean.zero_()
         inputs['initial_state'].log_mass.fill_(-float('inf'))
+
+    if dtype == torch.bfloat16:
+        rounded = dict(inputs, q_feature_log=inputs["q_feature_log"].bfloat16(),
+                       k_feature_log=inputs["k_feature_log"].bfloat16())
+        reuse.check_scan(rounded, precision_policy)
 
     state_args = (inputs['initial_state'], inputs['k_feature_log'][:, 0],
                   inputs['v_linear'][:, 0], inputs['logf_linear'][:, 0],
@@ -184,7 +176,9 @@ def test_merge_budget_groups_and_strides(batch, hk, dtype, strided, precision_po
     for _ in range(2):
         output, actual_state = fused_decode_step_logstate(**a)
         precision_policy.assert_close(output[:, 0].double(), expected, kind='forward', baseline=low)
-        for actual, ref in zip(actual_state, state):
+        for actual, ref, kind in zip(actual_state, state, ("state", "log")):
+            target = ref.expand_as(actual)
+            precision_policy.assert_close(state_comparison_value(actual, target), target, kind=kind)
             torch.testing.assert_close(state_comparison_value(actual, ref.expand_as(actual)), ref.expand_as(actual), rtol=2e-5, atol=2e-5)
         for actual, ref in zip(a['initial_state'], old):
             torch.testing.assert_close(actual, ref, rtol=0, atol=0)

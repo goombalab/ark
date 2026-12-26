@@ -15,7 +15,7 @@ import triton
 import triton as tr
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
-from .chunk_o import _causal_factors, _exp_terms, readout_weights_tile
+from .chunk_o import _causal_factors, _exp_terms, _query_offset, readout_weights_tile
 from fla.ops.utils.dot import dot_with_precision
 from fla.ops.utils.op import compensated_add
 from fla.utils import host_cdiv, host_next_power_of_2
@@ -799,7 +799,7 @@ def chunk_log_state_bwd_kernel_dv_boundary(
 ):
     # Raw BF16 cotangents are scaled after both contractions. Other
     # cotangents include normalization before the products.
-    precision: tl.constexpr = "bf16" if RAW_U else "tf32x3"
+    precision: tl.constexpr = "tf32x3"
     if RAW_U:
         tile,c,bh=tl.program_id(0),tl.program_id(1),tl.program_id(2)
     else:
@@ -869,9 +869,23 @@ def _feature_sum(x, D: tl.constexpr):
         return _feature_sum(a + b, D // 2)
 
 
+@triton.jit
+def _query_basis(Q, K, base, t, h, HQ: tl.constexpr, HS: tl.constexpr, D: tl.constexpr, BD: tl.constexpr):
+    # Center all pair derivatives on the same causal feature distribution.
+    d = tl.arange(0, BD)
+    q = tl.load(Q + ((base + t[:, None]) * HQ + h) * D + d[None, :], d[None, :] < D, -float("inf"))
+    key = tl.load(K + (base * HS + h // (HQ // HS)) * D + d, d < D, -float("inf"))
+    q = q.to(tl.float32)
+    log = q - _query_offset(q)[:, None] + key[None, :].to(tl.float32)
+    peak = tl.max(log, 1)
+    weight = libdevice.exp(log - tl.where(peak == -float("inf"), 0., peak)[:, None])
+    total = tl.reshape(_feature_sum(tl.trans(weight)[:, :, None], BD), (t.shape[0],))
+    return libdevice.div_rn(weight, tl.where(total > 0., total, 1.)[:, None])
+
+
 @triton.jit(do_not_specialize=["T"])
 def _diagonal_dqk(Q, K, Scores, S, DQ, DK, T, HQ: tl.constexpr, HS: tl.constexpr,
-                  D: tl.constexpr, BD: tl.constexpr):
+                  D: tl.constexpr, BD: tl.constexpr, Target, Negate: tl.constexpr):
     tile, chunk, bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     base = (bh // HQ).to(tl.int64) * T + chunk * 64
     h = bh % HQ
@@ -890,21 +904,30 @@ def _diagonal_dqk(Q, K, Scores, S, DQ, DK, T, HQ: tl.constexpr, HS: tl.constexpr
         pair = ((base // 64 * HQ + h) * 64 + t[:, None]) * 64 + j[None, :]
         grad = tl.load(S + pair)
         # The rounded log score cannot retain log(sum) at large offsets.
+        q = q - _query_offset(q)[:, None]
         terms = tl.trans(q)[:, :, None] + tl.trans(k)[:, None, :]
         peak = tl.max(terms, 0)
         shift = tl.where(score == -float("inf"), float("inf"), peak)
-        mass = tl.exp(terms - shift[None, :, :])
+        mass = libdevice.exp(terms - shift[None, :, :])
         den = _feature_sum(mass, BD)
-        prob = mass / tl.where(den > 0., den, 1.)[None, :, :]
+        prob = libdevice.div_rn(mass, tl.where(den > 0., den, 1.)[None, :, :])
         partial = tl.permute(grad[None, :, :] * prob, (1, 2, 0))
         if DQ is not None:
-            dq = tl.sum(partial, 1)
+            basis = _query_basis(Q, K, base, t, h, HQ, HS, D, BD)
+            dq = tl.trans(tl.sum(grad[None, :, :] * (prob - tl.trans(basis)[:, :, None]), 2))
             if idx == 1:
                 dq_first = dq
             else:
                 if idx == 2:
                     dq = dq_first + dq
-                tl.store(DQ + out, tl.load(DQ + out, valid, 0.) + dq, valid)
+                boundary = tl.load(DQ + out, valid, 0.)
+                target = tl.full((8,), 0., tl.float32)
+                if Target is not None:
+                    target = tl.load(Target + (base + t) * HQ + h)
+                    if Negate:
+                        target = -target
+                dq += basis * (target - tl.sum(boundary, 1))[:, None]
+                tl.store(DQ + out, boundary + dq, valid)
         if DK is not None:
             dk = tl.sum(partial, 0)
             if idx == 0:
@@ -929,12 +952,16 @@ def _lower_dqk(Q, K, Route, Gate, E, S, Out, T, HQ: tl.constexpr, HS: tl.constex
     for block in range(0 if IS_QUERY else tile + 1, tile + 1 if IS_QUERY else 4):
         qi = tile + 1 if IS_QUERY else block
         kj = block if IS_QUERY else tile
-        q, k, _, active = _causal_factors(Q, K, Route, Gate, E, base, h, qi, kj, HQ, HS, D)
+        q, k, _, active, _ = _causal_factors(Q, K, Route, Gate, E, base, h, qi, kj, HQ, HS, D)
         pair = ((base // 64 * HQ + h) * 64 + qi * 16 + i[:, None]) * 64 + kj * 16 + i[None, :]
         grad = tl.load(S + pair)
         if IS_QUERY:
             # Factor the shared nonnegative part out of every active key.
             # Identical keys then cancel before the tensor-core product.
+            # The per-key scalar cancels from the feature softmax.
+            # Remove it before factoring so decay cannot perturb the basis.
+            row_max = tl.max(k, 1)
+            k = tl.div_rn(k, tl.broadcast_to(tl.where(row_max > 0., row_max, 1.)[:, None], 16, BD))
             floor = tl.min(tl.where(active[:, None], k, float("inf")), 0)
             floor = tl.where(floor == float("inf"), 0., floor)
             delta = tl.where(active[:, None], k - floor[None, :], 0.)
@@ -943,9 +970,13 @@ def _lower_dqk(Q, K, Route, Gate, E, S, Out, T, HQ: tl.constexpr, HS: tl.constex
             mass = tl.dot(q, tl.trans(delta), input_precision=precision) + total[:, None]
             safe = tl.where(mass > 0, mass, 1.)
             coeff = tl.div_rn(grad, safe)
-            weight = tl.sum(grad * tl.div_rn(tl.broadcast_to(total[:, None], 16, 16), safe), 1)
-            anchor = common / tl.where(total > 0., total, 1.)[:, None]
-            acc += q * tl.dot(coeff, delta, input_precision=precision) + anchor * weight[:, None]
+            share = tl.div_rn(tl.broadcast_to(total[:, None], 16, 16), safe)
+            weight = tl.sum(grad * share, 1)
+            denominator = tl.broadcast_to(tl.where(total > 0., total, 1.)[:, None], 16, BD)
+            anchor = tl.div_rn(common, denominator)
+            basis = _query_basis(Q, K, base, qi * 16 + i, h, HQ, HS, D, BD)
+            centered = q * tl.dot(coeff, delta, input_precision=precision)
+            acc += centered - basis * tl.sum(grad * (1. - share), 1)[:, None] + (anchor - basis) * weight[:, None]
         else:
             mass = tl.dot(q, tl.trans(k), input_precision=precision)
             coeff = tl.div_rn(grad, tl.where(mass > 0, mass, 1.))

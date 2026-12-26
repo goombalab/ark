@@ -116,7 +116,7 @@ def test_generation_benchmark_storage_contract(state_dtype, cuda_graph):
 
 @pytest.mark.parametrize('feature', ['relu', '1+elu', 'exp'])
 @pytest.mark.parametrize("checkpoint_reentrant", [None, False, True])
-def test_model_training_preserves_storage_and_sgd_updates_across_execution_modes(feature, checkpoint_reentrant, ark_execution, monkeypatch):
+def test_model_training_preserves_storage_and_sgd_updates_across_execution_modes(feature, checkpoint_reentrant, ark_execution, monkeypatch, precision_policy):
     """Changing inputs, two-microbatch accumulation and complete SGD replay."""
     import copy
     torch.manual_seed(921)
@@ -142,8 +142,8 @@ def test_model_training_preserves_storage_and_sgd_updates_across_execution_modes
             p.grad = torch.zeros_like(p)
     initial = {name: value.detach().clone() for name, value in candidate.state_dict().items()}
 
-    def forward(model, x, labels):
-        with torch.autocast('cuda', dtype=torch.bfloat16, cache_enabled=False):
+    def forward(model, x, labels, *, amp=True):
+        with torch.autocast('cuda', dtype=torch.bfloat16, cache_enabled=False, enabled=amp):
             output = model(inputs_embeds=x, labels=labels, use_cache=False)
             loss = output.loss + (output.aux_loss if output.aux_loss is not None else 0)
         return output.logits, loss
@@ -185,11 +185,41 @@ def test_model_training_preserves_storage_and_sgd_updates_across_execution_modes
     for iteration in range(3):
         x = (xs.detach() * (1 + .1 * iteration) + .01 * iteration).requires_grad_()
         y = (labels + iteration * 7) % 128
+        # As in the optimizer suite, use FP32 for the forward and independent
+        # attention VJPs on the same BF16 activations for the backward.
+        from tests.models.ark_backward_reference import install_attention_vjps
+
+        wide = copy.deepcopy(reference)
+        with torch.no_grad():
+            outputs = [forward(wide, a, b, amp=False) for a, b in zip(x, y)]
+        def gradient_step(*, eager):
+            model = copy.deepcopy(reference)
+            for param in model.parameters():
+                param.grad = torch.zeros_like(param)
+            optimizer = torch.optim.SGD(model.parameters(), lr=1e-2)
+            with monkeypatch.context() as patch:
+                install_attention_vjps(patch, eager=eager)
+                return list(step(model, optimizer, lambda a, b: forward(model, a, b),
+                                 x.detach().clone().requires_grad_(), y))
+
+        targets = gradient_step(eager=False)
+        baseline = gradient_step(eager=True) if precision_policy.requires_baseline("backward") else None
+        stride = 2 + len(parameters[0])
+        for micro, pair in enumerate(outputs):
+            targets[micro * stride:micro * stride + 2] = pair
         expected = step(reference, optimizers[0], lambda a, b: forward(reference, a, b), x, y)
         actual = run(x.detach().clone().requires_grad_(), y)
         assert len(actual) == len(expected)
-        # Existing layer integration accuracy limits; independent operator
-        # suites additionally enforce the selected FA/FLA oracle policy.
+        # Preserve each original cap, including every post-SGD parameter.
+        # Compare each microbatch separately using the model-level gradient metric.
+        for start in (0, stride):
+            for i in (start, start + 1):
+                precision_policy.assert_close(actual[i], targets[i], baseline=expected[i], kind="forward")
+        for section in (slice(2, stride), slice(stride + 2, 2 * stride + 1)):
+            def gradients(records):
+                return torch.cat([t.double().flatten() for t in records[section]])
+            precision_policy.assert_close(gradients(actual), gradients(targets),
+                                          baseline=gradients(baseline) if baseline is not None else None, kind="backward")
         for a, e in zip(actual, expected):
             assert torch.isfinite(a).all()
             torch.testing.assert_close(a, e, rtol=2e-3, atol=2e-3)

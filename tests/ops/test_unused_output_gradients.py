@@ -22,7 +22,8 @@ def check_partial(outputs, inputs, selected, precision_policy):
         x = torch.zeros_like(source) if x is None else x
         y = torch.zeros_like(source) if y is None else y
         assert torch.isfinite(x).all()
-        precision_policy.assert_close(x.double(), y.double(), baseline=y.double(), kind='backward')
+        # Omitting a cotangent is exactly equivalent to providing zeros.
+        torch.testing.assert_close(x, y, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize('selected', [(0,), (1,), (0, 1)])

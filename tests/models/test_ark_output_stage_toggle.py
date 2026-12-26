@@ -69,7 +69,7 @@ def test_legacy_config_keeps_output_norm(gate):
 @pytest.mark.parametrize("length", [1, 7])
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA normalization")
-def test_four_output_modes(gate, norm, length, packed):
+def test_four_output_modes(gate, norm, length, packed, precision_policy):
     torch.manual_seed(12)
     attn = make_attention(gate, norm).cuda()
     y = torch.randn(2, length, 2, 16, device="cuda", requires_grad=True)
@@ -90,8 +90,18 @@ def test_four_output_modes(gate, norm, length, packed):
     inputs = (y, x) if gate else (y,)
     upstream = torch.randn_like(actual)
     ga = torch.autograd.grad(actual, inputs, upstream, retain_graph=True)
-    ge = torch.autograd.grad(expected, inputs, upstream)
-    for a, e in zip(ga, ge):
+    ge = torch.autograd.grad(expected, inputs, upstream, retain_graph=True)
+    wide = y.double()
+    if norm:
+        wide = wide * torch.rsqrt(wide.square().mean(-1, keepdim=True) + attn.o_norm.eps)
+        wide = wide * attn.o_norm.weight.double()
+    if gate:
+        wide = wide * torch.nn.functional.silu(projected.double().unflatten(-1, (2, 16)))
+    oracle = torch.nn.functional.linear(wide.flatten(-2), attn.o_proj.get_submodule("output").weight.double())
+    grads = torch.autograd.grad(oracle, inputs, upstream.double())
+    precision_policy.assert_close(actual.double(), oracle, baseline=expected, kind="forward")
+    for a, e, g in zip(ga, ge, grads):
+        precision_policy.assert_close(a.double(), g.double(), baseline=e, kind="backward")
         torch.testing.assert_close(a, e, rtol=1e-4, atol=1e-5)
 
 

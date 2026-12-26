@@ -54,7 +54,7 @@ def test_aggregation(log_input, groups, length, dtype, output_mode, precision_po
         if a is None or b is None:
             assert a is b
         else:
-            precision_policy.assert_close(a.double(), b.double(), baseline=b.double(), kind="backward")
+            torch.testing.assert_close(a.double(), b.double(), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("log_input", [False, True])

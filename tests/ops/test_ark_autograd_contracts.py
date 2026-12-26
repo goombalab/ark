@@ -168,7 +168,7 @@ def test_packed_attention_forward_and_gradients_match_oracle_and_fullgraph(preci
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='custom-op parity requires CUDA')
 @pytest.mark.usefixtures('_assert_recorded_parity_failures')
-def test_logstate_prefill_forward_and_gradients_match_reference_under_fullgraph():
+def test_logstate_prefill_forward_and_gradients_match_reference_under_fullgraph(precision_policy):
     """Both log-feature domains must support fullgraph forward and backward."""
     from fla.ops.ark.log_state_recurrence.chunk import (normalized_ark_log_feature_prefill)
     from tests.ops.ark_log_feature_reference import structural_zero_log_prefill
@@ -205,9 +205,9 @@ def test_logstate_prefill_forward_and_gradients_match_reference_under_fullgraph(
                 layer_idx=0,
             )
 
-        def execute(callable_):
+        def execute(callable_, *, widen=False):
             inputs = tuple(
-                tensor.detach().clone().requires_grad_(True)
+                (tensor.detach().double() if widen else tensor.detach().clone()).requires_grad_(True)
                 for tensor in (q, k, value, gate, attention_mean, attention_log)
             )
             qq, kk, vv, gg, tm, tl = inputs
@@ -234,6 +234,20 @@ def test_logstate_prefill_forward_and_gradients_match_reference_under_fullgraph(
             weight = torch.sigmoid(linear.log_mass - tl.double())
             return weight[..., None] * linear.mean + (1 - weight[..., None]) * tm.double()
 
+        from tests.ark_low_precision_baseline import eager_log_feature_prefill
+
+        def baseline(qq, kk, vv, gg, rr, tm, tl):
+            if fn is structural_zero_log_prefill:
+                qq, kk = qq.float().log(), kk.float().log()
+            return eager_log_feature_prefill(qq, kk, vv, gg, rr, tm, tl, scale=0.25)
+
+        oracle, gradients = execute(reference, widen=True)
+        low, low_gradients = execute(baseline)
+        for result, grads in (expected, actual):
+            precision_policy.assert_close(result, oracle, baseline=low, kind="forward")
+            for got, ref, base in zip(grads, gradients, low_gradients):
+                precision_policy.assert_close(got, ref, baseline=base, kind="backward")
+
         reference_output, reference_grads = execute(reference)
         torch.testing.assert_close(actual[0].float(), reference_output.float(), rtol=2e-2, atol=5e-3)
         for got, want in zip(actual[1], reference_grads):
@@ -242,6 +256,7 @@ def test_logstate_prefill_forward_and_gradients_match_reference_under_fullgraph(
             inference_inputs = (q, k, value, gate, route, attention_mean, attention_log)
             eager_inference = call(*inference_inputs)
             compiled_inference = torch.compile(call, fullgraph=True)(*inference_inputs)
+            precision_policy.assert_close(compiled_inference, oracle, baseline=low, kind="forward")
             torch.testing.assert_close(compiled_inference, eager_inference, rtol=2e-2, atol=5e-3)
         print(f"  {name:34s} fullgraph fwd+bwd and inference OK")
 
@@ -262,12 +277,14 @@ def test_logstate_prefill_forward_and_gradients_match_reference_under_fullgraph(
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='custom-op parity requires CUDA')
 @pytest.mark.usefixtures('_assert_recorded_parity_failures')
 @pytest.mark.parametrize("compile_model", [False, True])
-def test_ark_layer_forward_and_gradients_preserve_reference_and_compile_parity(compile_model):
+def test_ark_layer_forward_and_gradients_preserve_reference_and_compile_parity(compile_model, precision_policy):
     """One Ark block through reference, eager, and compiled production paths."""
     import json
     from fla.models.ark.configuration_ark import ArkConfig
     from fla.layers.ark import Ark
-    from fla.ops.ark.packed_forgetting_attention import packed_causal as packed_causal_module
+    import importlib
+    attention = importlib.import_module("fla.ops.ark.attention")
+
 
     cfg_path = os.environ.get("ARK_CONFIG")
     if cfg_path is None:
@@ -302,24 +319,36 @@ def test_ark_layer_forward_and_gradients_preserve_reference_and_compile_parity(c
     ).cuda().float().train()
     x = torch.randn(4, 512, cfg.hidden_size, device="cuda", dtype=torch.bfloat16)
 
-    def run(*, use_math_reference=False, compiled=False, fullgraph=True):
-        patch = (
-            mock.patch.object(
-                packed_causal_module,
-                "_apply_packed_causal_attention",
-                packed_attention_reference,
+    def run(*, use_math_reference=False, compiled=False, fullgraph=True, compute_dtype=torch.float64, amp=True):
+        # Training bypasses packed_causal_attention and calls the joint op.
+        # Replace that boundary so the reference really differentiates the
+        # independent attention equation, including the packed K/V gather.
+        def reference(q, k, v, indices, position, log_cum, valid, counts,
+                      q_log, k_log, value, gate, route, scale, layer_idx,
+                      strict, output_fp32, retain_mask=None):
+            if retain_mask is not None:
+                k, v, indices, valid, counts = attention.compress_kv(
+                    k, v, retain_mask, shrink=False, return_causal_counts=True,
+                )
+            mean, log_mass = packed_attention_reference(
+                q, k, v, position, log_cum, scale, indices, n_valid=valid,
+                causal_counts=counts, compute_dtype=compute_dtype,
             )
-            if use_math_reference
-            else nullcontext()
-        )
+            return normalized_ark_log_feature_prefill(
+                q_log, k_log, value, gate, route, mean, log_mass,
+                scale=scale, layer_idx=layer_idx, strict_positive=strict,
+                output_fp32=output_fp32, output_final_state=False,
+            )
+
+        patch = mock.patch.object(attention._JointAttention, "apply", reference) if use_math_reference else nullcontext()
         with patch:
             layer.zero_grad(set_to_none=True)
-            xx = x.detach().clone().requires_grad_(True)
+            xx = x.detach().to(x.dtype if amp else torch.float32).clone().requires_grad_(True)
             f = layer
             if compiled:
                 f = torch.compile(layer, fullgraph=fullgraph)
             assert all(p.dtype == torch.float32 for p in layer.parameters())
-            with torch.autocast('cuda', dtype=torch.bfloat16):
+            with torch.autocast('cuda', dtype=torch.bfloat16, enabled=amp):
                 out = f(xx)
             o = out[0] if isinstance(out, tuple) else out
             o.float().square().mean().backward()
@@ -328,8 +357,51 @@ def test_ark_layer_forward_and_gradients_preserve_reference_and_compile_parity(c
             return o.detach(), xx.grad.detach().clone(), grads
 
     print("layer[FP32 weights, BF16 autocast]")
-    o_ref, dx_ref, g_ref = run(use_math_reference=True)
+    route = attention.routing_masks_from_logits
+    routes = []
+
+    def checked_route(logits, threshold, heads, **kwargs):
+        result = route(logits, threshold, heads, **kwargs)
+        selected = logits.double().sigmoid() > threshold
+        assert torch.equal(result[1], selected)
+        assert torch.equal(result[2], (~selected).repeat_interleave(heads // selected.shape[-1], -1).unsqueeze(-1))
+        routes.append(result)
+        return result
+
+    # Check the Boolean decisions independently at both input precisions.
+    with mock.patch.object(attention, "routing_masks_from_logits", checked_route):
+        o_ref, dx_ref, g_ref = run(use_math_reference=True)
+        wide_ref, _, _ = run(use_math_reference=True, amp=False)
+        wide_actual, _, _ = run(amp=False)
+        wide_low, _, _ = run(use_math_reference=True, compute_dtype=torch.bfloat16, amp=False)
+    assert len(routes) == 4
+    for other in routes[2:]:
+        assert all(torch.equal(a, b) for a, b in zip(routes[1][1:], other[1:]))
+    precision_policy.assert_close(wide_actual, wide_ref, baseline=wide_low, kind="forward")
+
+    # Widen arithmetic while keeping the AMP route fixed for the precision check.
+    with mock.patch.object(attention, "routing_masks_from_logits", return_value=routes[0]):
+        o_wide, _, _ = run(use_math_reference=True, amp=False)
+    o_low, dx_low, g_low = run(use_math_reference=True, compute_dtype=torch.bfloat16)
+
+    def check_layer(out, dx, grads):
+        # Isolate attention at common AMP projections and routes in addition
+        # to the end-to-end no-autocast comparison.
+        precision_policy.assert_close(out, o_ref, baseline=o_low, kind="forward")
+        precision_policy.assert_close(out, o_wide, baseline=o_low, kind="forward")
+        # Compiled backward may materialize zeros for unused parameters.
+        for name, ref in g_ref.items():
+            if ref is None:
+                assert grads[name] is None or not torch.count_nonzero(grads[name])
+                assert g_low[name] is None or not torch.count_nonzero(g_low[name])
+        def flatten(dx, grads):
+            return torch.cat([dx.double().flatten(), *(grads[n].double().flatten()
+                              for n in g_ref if g_ref[n] is not None)])
+        precision_policy.assert_close(flatten(dx, grads), flatten(dx_ref, g_ref),
+                                      baseline=flatten(dx_low, g_low), kind="backward")
+
     o_new, dx_new, g_new = run()
+    check_layer(o_new, dx_new, g_new)
     check("layer out (reference vs custom op)", o_ref, o_new, 5e-3, rtol=5e-3)
     # dx/param grads flow through the v2 dkdv (reordered fp32 accumulation).
     check("layer dx (reference vs custom op)", dx_ref, dx_new, 2e-3, rtol=2e-3)
@@ -342,6 +414,7 @@ def test_ark_layer_forward_and_gradients_preserve_reference_and_compile_parity(c
     if not compile_model:
         return
     o_c, dx_c, g_c = run(compiled=True)
+    check_layer(o_c, dx_c, g_c)
     # Compare against the independently computed attention path with the same
     # surrounding layer operations. Packed-op fullgraph parity is tested
     # separately; the reference layer may use graph breaks.
@@ -537,10 +610,12 @@ def test_packed_attention_default_indices_preserve_inference_outputs(context, co
 if __name__ == "__main__":
     assert torch.cuda.is_available(), "GPU required"
     from tests.precision_policy import get_precision_policy
-    test_packed_attention_forward_and_gradients_match_oracle_and_fullgraph(get_precision_policy("fixed-budget"))
-    test_logstate_prefill_forward_and_gradients_match_reference_under_fullgraph()
-    test_ark_layer_forward_and_gradients_preserve_reference_and_compile_parity(False)
-    test_ark_layer_forward_and_gradients_preserve_reference_and_compile_parity(True)
+    policy = get_precision_policy("fixed-budget")
+    with pytest.MonkeyPatch.context() as patch:
+        test_packed_attention_forward_and_gradients_match_oracle_and_fullgraph(policy, patch)
+    test_logstate_prefill_forward_and_gradients_match_reference_under_fullgraph(policy)
+    test_ark_layer_forward_and_gradients_preserve_reference_and_compile_parity(False, policy)
+    test_ark_layer_forward_and_gradients_preserve_reference_and_compile_parity(True, policy)
     print()
     if FAILURES:
         print(f"PARITY: {len(FAILURES)} FAILURES")

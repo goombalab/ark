@@ -39,10 +39,7 @@ def _exp_terms(a, b, c, d, e, f, MASS_SHIFT: tl.constexpr = 0, ACCURATE: tl.cons
         high = total
     # Halving keeps exp2 away from its subnormal flush range. Explicit RN
     # products preserve representable subnormals when reconstructing exp(high).
-    if MASS_SHIFT and ACCURATE:
-        half = libdevice.exp(high * 0.5) * (2.0 ** (MASS_SHIFT / 2))
-    else:
-        half = tl.exp(high * 0.5) * (2.0 ** (MASS_SHIFT / 2))
+    half = libdevice.exp(high * 0.5) * (2.0 ** (MASS_SHIFT / 2))
     whole = tl.inline_asm_elementwise(
         "mul.rn.f32 $0, $1, $1;",
         constraints="=f,f",
@@ -55,9 +52,7 @@ def _exp_terms(a, b, c, d, e, f, MASS_SHIFT: tl.constexpr = 0, ACCURATE: tl.cons
         # Use the full-accuracy exponential in its normal range. Squaring the
         # half exponential is needed only to avoid underflow of tiny masses.
         whole = tl.where(high > -80.0, libdevice.exp(high) * (2.0 ** MASS_SHIFT), whole)
-        correction = libdevice.exp(low)
-    else:
-        correction = tl.exp(low)
+    correction = libdevice.exp(low)
     return tl.inline_asm_elementwise(
         "mul.rn.f32 $0, $1, $2;",
         constraints="=f,f,f",
@@ -66,6 +61,13 @@ def _exp_terms(a, b, c, d, e, f, MASS_SHIFT: tl.constexpr = 0, ACCURATE: tl.cons
         is_pure=True,
         pack=1,
     )
+
+
+@triton.jit
+def _query_offset(q):
+    peak = tl.max(q, 1)
+    peak -= tl.clamp(peak, -1., 1.)
+    return tl.where(peak == -float("inf"), 0., peak)
 
 
 @triton.jit
@@ -89,7 +91,7 @@ def _causal_factors(Q, K, Route, Gate, E, base, h, qi, kj,
     center = tl.where(km == -float("inf"), 0., km)
     row = (base + qi * 16 + i) * HQ + h
     q = tl.load(Q + row[:, None] * D + d[None, :], d[None, :] < D, -float("inf")).to(tl.float32)
-    q = q + km[None, :]
+    q = q - _query_offset(q)[:, None] + km[None, :]
     delta = shifted - center[None, :]
     # Recover decay lost to rounding when a large key cancels its query.
     # Recenter before exponentiation so even a large residual cannot overflow.
@@ -100,10 +102,14 @@ def _causal_factors(Q, K, Route, Gate, E, base, h, qi, kj,
     adjustment = tl.where(peak == -float("inf"), 0., peak)
     delta -= adjustment[None, :]
     q += adjustment[None, :]
-    kp = tl.exp(delta) * _MASS_SCALE
+    # Peel off the common factor of each key after centering. The
+    # readout applies the decay directly to avoid a rounded log sum.
+    peak_key = tl.max(delta, 1)
+    key_shift = tl.where(peak_key == -float("inf"), 0., peak_key)
+    kp = libdevice.exp(delta - key_shift[:, None]) * _MASS_SCALE
     qm = tl.max(q, 1)
-    qp = tl.exp(q - tl.where(qm == -float("inf"), 0., qm)[:, None])
-    return qp, kp, qm, active
+    qp = libdevice.exp(q - tl.where(qm == -float("inf"), 0., qm)[:, None])
+    return qp, kp, qm, active, key_shift - decay
 
 
 @triton.jit(do_not_specialize=["T"])
@@ -114,10 +120,10 @@ def _lower_scores(Q, K, Route, Gate, E, Scores, T, HQ: tl.constexpr, HS: tl.cons
     # Invert the triangular tile index, skipping the diagonal.
     qi = ((1. + tl.sqrt(1. + 8. * tile)) * 0.5).to(tl.int32)
     kj = tile - qi * (qi - 1) // 2
-    q, k, shift, _ = _causal_factors(Q, K, Route, Gate, E, base, h, qi, kj, HQ, HS, D)
+    q, k, shift, _, key_shift = _causal_factors(Q, K, Route, Gate, E, base, h, qi, kj, HQ, HS, D)
     precision: tl.constexpr = "ieee" if Q.dtype.element_ty == tl.float32 else "tf32x3"
     mass = tl.dot(q, tl.trans(k), input_precision=precision)
-    log = tl.where(mass > 0, shift[:, None] + tl.log(mass / _MASS_SCALE), -float("inf"))
+    log = tl.where(mass > 0, shift[:, None] + (libdevice.log(mass / _MASS_SCALE) + key_shift[None, :]), -float("inf"))
     t, j = qi * 16 + tl.arange(0, 16), kj * 16 + tl.arange(0, 16)
     tl.store(Scores + ((base + t[:, None]) * HQ + h) * BT + j[None, :], log)
     tl.store(Scores + ((base + j[:, None]) * HQ + h) * BT + t[None, :], -float("inf"))
@@ -143,6 +149,7 @@ def _diagonal_scores(Q, K, Route, Scores, T, HQ: tl.constexpr, HS: tl.constexpr,
     q = tl.load(Q + ((base + rows[:, None]) * HQ + h) * D + d[None, :]).to(tl.float32)
     k = tl.load(K + ((base + cols[:, None]) * HS + sh) * D + d[None, :]).to(tl.float32)
     active = tl.load(Route + (base + cols) * HS + sh).to(tl.int1)
+    q = q - _query_offset(q)[:, None]
     # Keep pair lanes adjacent so a thread can reduce several features
     # locally before sharing its partial sums with the rest of the warp.
     terms = tl.trans(q)[:, :, None] + tl.trans(k)[:, None, :]
@@ -153,8 +160,8 @@ def _diagonal_scores(Q, K, Route, Scores, T, HQ: tl.constexpr, HS: tl.constexpr,
                                   -shift[None, :, :], 0., 0., 0., MASS_SHIFT=2), 0) * 0.25
         score = shift + libdevice.log(tl.where(total > 0, total, 1.))
     else:
-        total = tl.sum(tl.exp(terms - shift[None, :, :]), 0)
-        score = shift + tl.log(tl.where(total > 0, total, 1.))
+        total = tl.sum(libdevice.exp(terms - shift[None, :, :]), 0)
+        score = shift + libdevice.log(tl.where(total > 0, total, 1.))
     visible = (rows[:, None] >= cols[None, :]) & active[None, :] & (total > 0)
     tl.store(dest, tl.where(visible, score, -float("inf")))
 
@@ -179,6 +186,8 @@ def readout_weights_tile(query, Scores, Gate, E, P, L, ci, base, sh,
                          HS: tl.constexpr, D: tl.constexpr, BD: tl.constexpr,
                          BT: tl.constexpr, BQ: tl.constexpr, qi, h, G: tl.constexpr):
     q = query.to(tl.float32)
+    offset = _query_offset(q)
+    q = q - offset[:, None]
     t = qi * BQ + tl.arange(0, BQ)
     j, d = tl.arange(0, BT), tl.arange(0, BD)
     tok = (base + t) * HS + sh
@@ -193,12 +202,6 @@ def readout_weights_tile(query, Scores, Gate, E, P, L, ci, base, sh,
     gate = tl.load(Gate + col + HS, j + 1 < BT, 0.)
     decay = tl.cumsum(tl.where((t[:, None] > j[None, :]) & (gate[None, :] != -float("inf")),
                                gate[None, :], 0.), 1, reverse=True)
-    # Off-diagonal scores already include decay to the end of the key tile.
-    # Broadcast that endpoint within each tile without a full-row gather.
-    tiles = tl.reshape(decay, (BQ, BT // 16, 16))
-    last = tl.sum(tl.where(tl.arange(0, 16)[None, None, :] == 15, tiles, 0.), 2)
-    same = t[:, None] // 16 == tl.arange(0, BT // 16)[None, :]
-    decay = tl.reshape(tl.where(same[:, :, None], tiles, last[:, :, None]), (BQ, BT))
     local = tl.where(visible, log_scale + decay, -float("inf"))
     ell = tl.load(L + ci * D + d, d < D, -float("inf"))
     prefix = tl.load(P + tok).to(tl.float32)
@@ -209,9 +212,9 @@ def readout_weights_tile(query, Scores, Gate, E, P, L, ci, base, sh,
         w = _exp_terms(tl.where(visible, log_scale, -float("inf")), decay, -shift[:, None], 0., 0., 0., MASS_SHIFT=2)
         bw = _exp_terms(tl.where(epoch[:, None] == 0, q, -float("inf")), ell[None, :], prefix[:, None],
                         -shift[:, None], 0., 0., MASS_SHIFT=2)
-        return w * 0.25, bw * 0.25, shift
+        return w * 0.25, bw * 0.25, shift + offset
     else:
-        return tl.exp(local - shift[:, None]), tl.exp(boundary - shift[:, None]), shift
+        return libdevice.exp(local - shift[:, None]), libdevice.exp(boundary - shift[:, None]), shift + offset
 
 
 @triton.jit
@@ -260,7 +263,7 @@ def matrix_readout_kernel(Gate, Scores, P, E, L, V, O, OL, AM, AL, Blend, T,
     if need_log:
         z = tl.sum(b_w, 1) + tl.sum(w, 1)
         tail = tl.sum(tl.where(b_w < 1., b_w, 0.), 1) + tl.sum(tl.where(w < 1., w, 0.), 1)
-        log_z = tl.where((z == 1.) & (tail < 0.5), libdevice.log1p(tail), tl.log(tl.where(z > 0., z, 1.)))
+        log_z = tl.where((z == 1.) & (tail < 0.5), libdevice.log1p(tail), libdevice.log(tl.where(z > 0., z, 1.)))
         lm = tl.where(z > 0., peak + log_z + LS, -float("inf"))
     state = StateView.load([b, chunk, sh, 0, vi * BV]).reshape(D, BV)
     values = tl.load(V + ((base + j[:, None]) * HS + sh) * DV + v[None, :], v[None, :] < DV, 0.)

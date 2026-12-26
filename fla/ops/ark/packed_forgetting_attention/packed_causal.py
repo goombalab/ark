@@ -969,17 +969,19 @@ def _packed_attention_fwd_tile(
             v_ptrs = V + b * stride_vb + k_offs[:, None] * stride_vt + hk * stride_vh + dv_offs[None, :] * stride_vd
             v_block = tl.load(v_ptrs, mask=k_mask[:, None] & dv_mask[None, :], other=0.0)
 
+            # Keep probabilities in FP32 until the tensor-core product.
+            # The backward decay reduction uses this mean to center scores.
             if USE_INT32_OFFSETS:
                 acc = tl.dot(
-                    p_unnorm.to(v_block.dtype), v_block, acc * alpha[:, None],
+                    p_unnorm, v_block.to(tl.float32), acc * alpha[:, None],
                     input_precision="tf32x3",
                 )
             elif v_block.dtype == tl.float32:
                 wv = dot_fp32_fp32(p_unnorm, v_block)
             else:
                 wv = tl.dot(
-                    p_unnorm.to(v_block.dtype),
-                    v_block,
+                    p_unnorm,
+                    v_block.to(tl.float32),
                     input_precision="tf32x3",
                 )
             l_curr = tl.sum(p_unnorm, 1)

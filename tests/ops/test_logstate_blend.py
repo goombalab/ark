@@ -81,7 +81,7 @@ def test_normalized_blend_zero_extends_rows_with_no_branch_mass():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='Ark log-state prefill requires CUDA')
-def test_normalized_blend_vjp_matches_fp64_autograd_without_raw_mass_gradients(ark_execution):
+def test_normalized_blend_vjp_matches_fp64_autograd_without_raw_mass_gradients(ark_execution, precision_policy):
     generator = torch.Generator(device="cuda").manual_seed(22525)
     linear = torch.randn((1, 3, 2, 16), device="cuda", generator=generator)
     attention = torch.randn_like(linear)
@@ -114,11 +114,14 @@ def test_normalized_blend_vjp_matches_fp64_autograd_without_raw_mass_gradients(a
     torch.testing.assert_close(attention_u.cpu().double(), tm.grad, rtol=2e-5, atol=2e-6)
     torch.testing.assert_close(attention_r.cpu().double(), tlm.grad, rtol=2e-5, atol=2e-6)
     expected_c = ll.grad - torch.sum(lm.grad * lm.detach(), dim=-1)
+    for got, ref in zip((linear_u, linear_r, attention_u, attention_r, linear_c),
+                        (lm.grad, ll.grad, tm.grad, tlm.grad, expected_c)):
+        precision_policy.assert_close(got.cpu().double(), ref, kind="state")
     torch.testing.assert_close(linear_c.cpu().double(), expected_c, rtol=2e-5, atol=2e-6)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='Ark log-state prefill requires CUDA')
-def test_normalized_blend_vjp_handles_noncontiguous_fp64_inputs():
+def test_normalized_blend_vjp_handles_noncontiguous_fp64_inputs(precision_policy):
     generator = torch.Generator(device="cuda").manual_seed(4501)
     shape = (2, 5, 3, 17)
     log_shape = shape[:-1]
@@ -173,6 +176,9 @@ def test_normalized_blend_vjp_handles_noncontiguous_fp64_inputs():
     assert linear_r.is_contiguous()
     assert attention_u.is_contiguous()
     assert attention_r.is_contiguous()
+    for got, ref in zip((linear_u, linear_r, attention_u, attention_r, linear_c),
+                        (lm.grad, ll.grad, tm.grad, tlm.grad, expected_c)):
+        precision_policy.assert_close(got.cpu(), ref, kind="state")
     torch.testing.assert_close(linear_u.cpu(), lm.grad, rtol=2e-13, atol=2e-13)
     torch.testing.assert_close(linear_c.cpu(), expected_c, rtol=2e-13, atol=2e-13)
     torch.testing.assert_close(linear_r.cpu(), ll.grad, rtol=2e-13, atol=2e-13)
@@ -204,7 +210,7 @@ def test_blend_vjp_tiny_linear_only_mass_never_forms_inverse_mass():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='Ark log-state prefill requires CUDA')
 @pytest.mark.parametrize("regime", sorted(_BLEND_LOG_GAPS))
-def test_blend_vjp_log_cotangents_are_antisymmetric_and_never_flush(regime):
+def test_blend_vjp_log_cotangents_are_antisymmetric_and_never_flush(regime, precision_policy):
     """Factored branch log-mass cotangents survive balanced and tiny tails."""
 
     B, T, H, V = 1, 8, 1, 16
@@ -256,6 +262,7 @@ def test_blend_vjp_log_cotangents_are_antisymmetric_and_never_flush(regime):
             dim=-1,
         )
     )
+    precision_policy.assert_close(attention_r.double(), expected, kind="log")
     torch.testing.assert_close(
         attention_r.double(), expected, rtol=2e-5, atol=0.0
     )

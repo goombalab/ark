@@ -78,16 +78,7 @@ def test_probability_rounding_cancellation(
     record_property('reference_mode', 'fp32-probabilities' if fp32_probabilities else 'full-fp64')
     record_property('max_error', (actual - expected).abs().max().item())
     record_property('baseline_max_error', (baseline.double() - expected).abs().max().item())
-    try:
-        precision_policy.assert_close(actual, expected, kind='forward', baseline=baseline.double())
-    except AssertionError as error:
-        # Preserve the full mathematical check as an executed diagnostic. Only
-        # this documented baseline-rounding coincidence is non-blocking; kernel
-        # errors, nonfinite outputs and all other precision failures still fail.
-        if (not fp32_probabilities and branch == 'scan' and high == 129
-                and low == 127 and precision_policy.name == 'baseline-budget'):
-            pytest.xfail('Known FP32 exponential residual versus lucky FP32 baseline: ' + str(error))
-        raise
+    precision_policy.assert_close(actual, expected, kind="forward", baseline=baseline.double())
 
 
 @pytest.mark.parametrize('value', [1e30, 3e38])
@@ -125,9 +116,7 @@ def test_equal_large_branch_means_remain_finite(value, precision_policy, monkeyp
     out, _ = importlib.import_module(
         'fla.ops.ark.log_state_recurrence.decode'
     )._fused_decode_step_logstate(**args)
-    precision_policy.assert_close(
-        out[:, 0].double(), expected, kind='forward', baseline=expected,
-    )
+    torch.testing.assert_close(out[:, 0].double(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize('log_mass', [-80.0, -90.0, -100.0, -104.0, -106.0, -110.0])
@@ -207,7 +196,7 @@ def test_opposite_extreme_means(branch, value, sign, precision_policy, monkeypat
         a['k_feature_log'][..., 0] = 0; a['v_linear'].fill_(-sign * value)
     out, state = importlib.import_module('fla.ops.ark.log_state_recurrence.decode')._fused_decode_step_logstate(**a)
     expected = torch.zeros_like(out, dtype=torch.float64)
-    precision_policy.assert_close(out.double(), expected, kind='forward', baseline=expected)
+    torch.testing.assert_close(out.double(), expected, rtol=0, atol=0)
     if branch == 'update':
         precision_policy.assert_close(state.mean.double(), torch.zeros_like(state.mean, dtype=torch.float64), kind='state')
 

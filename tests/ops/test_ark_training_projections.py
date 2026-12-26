@@ -117,7 +117,7 @@ def test_packed_training_projections_cuda_graph_replay_reads_live_inputs_and_wei
                     assert b is None
                     continue
                 assert torch.equal(a, b)
-                precision_policy.assert_close(a.double(), b.double(), baseline=b.double(), kind='backward')
+                torch.testing.assert_close(a.double(), b.double(), rtol=0, atol=0)
     torch.cuda.current_stream().wait_stream(stream)
 
 @pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])

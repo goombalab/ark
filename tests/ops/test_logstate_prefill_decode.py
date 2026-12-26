@@ -11,7 +11,8 @@ from fla.ops.ark.state import LogArkState
 from tests.ops.ark_decode_test_helpers import _feature_log, _update_state_oracle, _decode_oracle
 from tests.ops.recurrent_storage import state_comparison_value, to_state_dtype
 from tests.ops.ark_log_feature_reference import structural_zero_log_prefill
-from tests.precision_policy import PrecisionPolicy, get_precision_policy
+from tests.precision_policy import PrecisionPolicy
+from tests.ops.ark_decode_test_helpers import eager_decode
 
 
 pytestmark = pytest.mark.skipif(
@@ -21,7 +22,7 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.mark.parametrize("feature_map", ["exp", "1+elu", "relu"])
 @pytest.mark.parametrize("sequence_length", [64, 65, 231])
-@pytest.mark.parametrize("value_dtype", [torch.bfloat16, pytest.param(torch.float32, marks=pytest.mark.xfail(reason="FP32 values are outside the production mixed-precision regime"))])
+@pytest.mark.parametrize("value_dtype", [torch.bfloat16, torch.float32])
 def test_stable_prefill_returns_canonical_fp32_state(
     feature_map: str,
     sequence_length: int,
@@ -107,7 +108,7 @@ def test_stable_prefill_returns_canonical_fp32_state(
     )
 
 
-@pytest.mark.parametrize("value_dtype", [torch.bfloat16, pytest.param(torch.float32, marks=pytest.mark.xfail(reason="FP32 values are outside the production mixed-precision regime"))])
+@pytest.mark.parametrize("value_dtype", [torch.bfloat16, torch.float32])
 def test_stable_prefill_state_is_canonical_after_reciprocal_feature_balance(
     precision_policy: PrecisionPolicy,
     value_dtype,
@@ -159,7 +160,7 @@ def test_stable_prefill_state_is_canonical_after_reciprocal_feature_balance(
     )
 
 
-@pytest.mark.parametrize("value_dtype", [torch.bfloat16, pytest.param(torch.float32, marks=pytest.mark.xfail(reason="FP32 values are outside the production mixed-precision regime"))])
+@pytest.mark.parametrize("value_dtype", [torch.bfloat16, torch.float32])
 def test_log_feature_prefill_state_drives_multistep_decode_against_fp64_oracle(
     precision_policy: PrecisionPolicy,
     state_dtype,
@@ -297,7 +298,7 @@ def test_log_feature_prefill_state_drives_multistep_decode_against_fp64_oracle(
             n_valid,
             K**-0.5,
         )
-        output, decode_state = fused_decode_step_logstate(
+        inputs = dict(
             q_feature_log=q_decode,
             k_feature_log=k_decode,
             v_linear=value_decode,
@@ -315,6 +316,8 @@ def test_log_feature_prefill_state_drives_multistep_decode_against_fp64_oracle(
             initial_state=decode_state,
             n_valid=n_valid,
         )
+        baseline = eager_decode(inputs)
+        output, decode_state = fused_decode_step_logstate(**inputs)
         if step in checkpoints:
             precision_policy.assert_close(
                 state_comparison_value(decode_state.mean, expected_decode_state.mean),
@@ -326,6 +329,7 @@ def test_log_feature_prefill_state_drives_multistep_decode_against_fp64_oracle(
                 expected_decode_state.log_mass,
                 kind="log",
             )
+            precision_policy.assert_close(output[:, 0].double(), expected_output, kind="forward", baseline=baseline)
             torch.testing.assert_close(
                 output[:, 0].double(),
                 expected_output,
@@ -337,6 +341,7 @@ def test_log_feature_prefill_state_drives_multistep_decode_against_fp64_oracle(
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("feature_map", ["exp", "1+elu", "relu"])
 def test_fused_logstate_decode_matches_fp64_extreme_oracle(
+    precision_policy,
     feature_map: str, dtype: torch.dtype,
     state_dtype):
     B, HQ, H, HK, K, V, TK = 1, 2, 1, 1, 16, 16, 5
@@ -396,7 +401,7 @@ def test_fused_logstate_decode_matches_fp64_extreme_oracle(
         torch.empty_like(mean0), torch.empty_like(log0)
     ), state_dtype)
 
-    actual, state_actual = fused_decode_step_logstate(
+    inputs = dict(
         q_feature_log=q_log,
         k_feature_log=k_log,
         v_linear=v_new,
@@ -415,6 +420,8 @@ def test_fused_logstate_decode_matches_fp64_extreme_oracle(
         final_state_buffers=state_buffers,
         n_valid=n_valid,
     )
+    baseline = eager_decode(inputs)
+    actual, state_actual = fused_decode_step_logstate(**inputs)
     expected = _decode_oracle(
         q_log[:, 0],
         state_expected,
@@ -438,11 +445,16 @@ def test_fused_logstate_decode_matches_fp64_extreme_oracle(
     torch.testing.assert_close(
         state_comparison_value(state_actual.mean, state_expected.mean), state_expected.mean, rtol=1e-12, atol=1e-10
     )
+    precision_policy.assert_close(state_comparison_value(state_actual.mean, state_expected.mean),
+                                  state_expected.mean, kind="state")
+    precision_policy.assert_close(state_comparison_value(state_actual.log_mass, state_expected.log_mass),
+                                  state_expected.log_mass, kind="log")
     output_tolerance = {
         torch.float32: 2e-5,
         torch.bfloat16: 2e-2,
         torch.float16: 3e-3,
     }[dtype]
+    precision_policy.assert_close(actual[:, 0].double(), expected, kind="forward", baseline=baseline)
     torch.testing.assert_close(
         actual[:, 0].double(),
         expected,
@@ -606,7 +618,7 @@ def test_fused_logstate_decode_multistep_downcast_extreme_state_matches_policy(
             n_valid,
             K**-0.5,
         )
-        output, next_state = fused_decode_step_logstate(
+        inputs = dict(
             q_feature_log=q_log,
             k_feature_log=k_log,
             v_linear=value,
@@ -624,6 +636,8 @@ def test_fused_logstate_decode_multistep_downcast_extreme_state_matches_policy(
             initial_state=state,
             n_valid=n_valid,
         )
+        baseline = eager_decode(inputs)
+        output, next_state = fused_decode_step_logstate(**inputs)
         precision_policy.assert_close(
             state_comparison_value(next_state.log_mass, expected_state.log_mass),
             expected_state.log_mass,
@@ -634,6 +648,7 @@ def test_fused_logstate_decode_multistep_downcast_extreme_state_matches_policy(
             expected_state.mean,
             kind="state",
         )
+        precision_policy.assert_close(output[:, 0].double(), expected_output, kind="forward", baseline=baseline)
         torch.testing.assert_close(
             output[:, 0].double(),
             expected_output,
@@ -644,7 +659,7 @@ def test_fused_logstate_decode_multistep_downcast_extreme_state_matches_policy(
 
 
 @pytest.mark.parametrize("feature_map", ["exp", "1+elu", "relu"])
-def test_fused_logstate_decode_extreme_state_carrier(feature_map: str, state_dtype):
+def test_fused_logstate_decode_extreme_state_carrier(feature_map: str, state_dtype, precision_policy):
     """Extreme |ell| in each supported storage dtype, against the FP64 oracle.
 
     The same extreme state as the FP64 multistep test, downcast to the carrier
@@ -654,7 +669,7 @@ def test_fused_logstate_decode_extreme_state_carrier(feature_map: str, state_dty
     explicitly so the assertion does not move with ``--precision``.
     """
 
-    policy = get_precision_policy("fp32")
+    policy = precision_policy
     B, HQ, H, HK, K, V, TK = 1, 2, 1, 1, 16, 16, 8
     generator = torch.Generator(device="cuda").manual_seed(9401)
     wide = LogArkState(
@@ -735,7 +750,7 @@ def test_fused_logstate_decode_extreme_state_carrier(feature_map: str, state_dty
 
 
 @pytest.mark.parametrize("feature_map", ["exp", "1+elu", "relu"])
-@pytest.mark.parametrize("value_dtype", [torch.bfloat16, pytest.param(torch.float32, marks=pytest.mark.xfail(reason="FP32 values are outside the production mixed-precision regime"))])
+@pytest.mark.parametrize("value_dtype", [torch.bfloat16, torch.float32])
 def test_production_prefill_state_multistep_decode_contract(
     feature_map: str,
     precision_policy: PrecisionPolicy,
@@ -841,7 +856,7 @@ def test_production_prefill_state_multistep_decode_contract(
         oracle = _update_state_oracle(
             oracle, k_step[:, 0], v_step[:, 0], gate_step[:, 0], route_step[:, 0, :, 0]
         )
-        output, state = fused_decode_step_logstate(
+        inputs = dict(
             q_feature_log=q_step,
             k_feature_log=k_step,
             v_linear=v_step,
@@ -859,6 +874,8 @@ def test_production_prefill_state_multistep_decode_contract(
             initial_state=state,
             n_valid=n_valid,
         )
+        baseline = eager_decode(inputs)
+        output, state = fused_decode_step_logstate(**inputs)
         if state_dtype == torch.bfloat16:
             for name, actual, expected, lo, hi in zip(
                 ("mean", "log_mass"), state, oracle, history_lower, history_upper,
@@ -884,6 +901,7 @@ def test_production_prefill_state_multistep_decode_contract(
             state_comparison_value(state.mean, update_reference.mean), update_reference.mean, kind="state",
             msg=lambda m, s=step: f"{feature_map}/step {s}/mu: {m}",
         )
+        precision_policy.assert_close(output[:, 0].double(), expected_output, kind="forward", baseline=baseline)
         torch.testing.assert_close(
             output[:, 0].double(), expected_output, rtol=2e-5, atol=2e-5
         )
@@ -891,7 +909,7 @@ def test_production_prefill_state_multistep_decode_contract(
 
 @pytest.mark.parametrize('inplace', [False, True])
 @torch.inference_mode()
-def test_recurrent_storage_matches_fp64_update_oracle(inplace, state_dtype):
+def test_recurrent_storage_matches_fp64_update_oracle(inplace, state_dtype, precision_policy):
     torch.manual_seed(731)
     B, H, G, K, V = 2, 2, 3, 17, 129
     state = to_state_dtype(LogArkState(torch.zeros(B, H, K, V, device='cuda', dtype=torch.bfloat16),
@@ -911,16 +929,20 @@ def test_recurrent_storage_matches_fp64_update_oracle(inplace, state_dtype):
         expected = _update_state_oracle(state, key[:, 0], value[:, 0], gate[:, 0], route[:, 0, :, 0])
         expected_output = _decode_oracle(q[:, 0], expected, K**-0.5, q[:, 0], cache_k,
                                        cache_v, idx, pos, decay, decay, valid, K**-0.5)
-        output, state = fused_decode_step_logstate(
+        inputs = dict(
             q_feature_log=q, k_feature_log=key, v_linear=value, linear_route=route,
             logf_linear=gate, q_attn=q, k_buf=cache_k, v_buf=cache_v, key_idx=idx,
             q_pos_start=pos, logf_cumsum=decay, logk_buf=decay, n_valid=valid,
             attention_scale=K**-0.5, linear_scale=K**-0.5, initial_state=state,
             inplace_state=inplace,
         )
+        baseline = eager_decode(inputs)
+        output, state = fused_decode_step_logstate(**inputs)
         assert state.mean.dtype == state.log_mass.dtype == state_dtype
+        precision_policy.assert_close(output[:, 0].double(), expected_output, kind="forward", baseline=baseline)
         torch.testing.assert_close(output[:, 0].double(), expected_output, rtol=2e-5, atol=2e-5)
-        for stored, reference in zip(state, expected):
+        for stored, reference, kind in zip(state, expected, ("state", "log")):
+            precision_policy.assert_close(state_comparison_value(stored, reference), reference, kind=kind)
             if state_dtype == torch.bfloat16:
                 torch.testing.assert_close(stored, reference.bfloat16(), rtol=0, atol=0)
             else:

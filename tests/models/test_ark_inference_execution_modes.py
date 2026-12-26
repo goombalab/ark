@@ -97,17 +97,17 @@ def compare_cache(actual, expected, policy, state_dtype, *, exact=False, recurre
         for name in ("_k", "_v"):
             av, ev = getattr(a, name), getattr(e, name)
             mask = live[..., None].expand_as(av)
-            policy.assert_close(av[mask], ev[mask], baseline=ev[mask], kind="state")
+            policy.assert_close(av[mask], ev[mask], kind='state')
         for av, ev in zip(a.recurrent_state, e.recurrent_state):
             assert av.dtype == ev.dtype == state_dtype
             kind = "log" if torch.isneginf(ev).any() else "state"
-            policy.assert_close(av, ev, baseline=ev, kind=kind)
+            policy.assert_close(av, ev, kind=kind)
         length = expected.get_seq_length()
         for name in ("_log_cum", "_last_log_cum"):
             av, ev = getattr(a, name), getattr(e, name)
             if name == "_log_cum":
                 av, ev = av[:, :length], ev[:, :length]
-            policy.assert_close(av, ev, baseline=ev, kind="state")
+            policy.assert_close(av, ev, kind='state')
 
 
 @pytest.mark.parametrize("prompt_tokens", [1, 63, 65])

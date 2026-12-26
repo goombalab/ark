@@ -276,10 +276,12 @@ def _prefill_attention(
         cache_state.initialize_recurrent_state(state, take_ownership=_inference_mode_enabled())
     attentions = None
     if output_attentions:
+        # Reporting contracts features in FP32. Widen before the activation
+        # so the exp/ELU value and its derivative are not rounded to BF16.
         attentions = materialize_mixture_attention(
             features.q, features.k,
-            feature_map_fn(features.q_feature_preactivation),
-            feature_map_fn(features.k_feature_preactivation),
+            feature_map_fn(features.q_feature_preactivation.float()),
+            feature_map_fn(features.k_feature_preactivation.float()),
             logf_cumsum, features.is_softmax, log_mass,
             scale=scale, use_nope=use_nope,
         )

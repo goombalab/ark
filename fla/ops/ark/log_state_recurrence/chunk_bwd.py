@@ -26,7 +26,7 @@ _GRADIENT_STORE_TILE = (16, 1024, 4)
 _SUMMARY_GRAD_TILE = (64, 32, 4)
 
 
-def prepare_matrix_backward(q, k, value, route, aux: PrefillWorkspaces, gate, blend=None, *, bf16_inputs=False) -> BackwardWorkspaces:
+def prepare_matrix_backward(q, k, value, route, aux: PrefillWorkspaces, gate, blend=None) -> BackwardWorkspaces:
     """Recompute FP32 derivative operands; never called by forward.
 
     BF16 numerator rounding in the frozen forward is suitable for its output,
@@ -63,9 +63,8 @@ def prepare_matrix_backward(q, k, value, route, aux: PrefillWorkspaces, gate, bl
         f_tile, value_tile, sum_warps = _SUMMARY_MEAN_TILE
         f_tile = min(max(16,triton.next_power_of_2(D)), f_tile)
         value_tile = min(max(16,triton.next_power_of_2(DV)), value_tile)
-        summary_precision = "bf16" if bf16_inputs else "tf32x3"
         kernels._backward_summary_mean[(host_cdiv(D,f_tile)*host_cdiv(DV,value_tile),T//64,B*HS)](
-            prob,value,lm,T,HS,D,DV,f_tile,value_tile,num_warps=sum_warps,PREC=summary_precision,
+            prob,value,lm,T,HS,D,DV,f_tile,value_tile,num_warps=sum_warps,PREC="tf32x3",
             ValueScale=blend.value_exponent if blend is not None and value.dtype == torch.bfloat16 else None,
         )
         chunk_log_state_fwd_kernel_h[(D, 1, B * HS)](
@@ -145,7 +144,8 @@ def chunk_log_state_gla_bwd(
     q_dtype, k_dtype, v_dtype = storage_dtypes if storage_dtypes is not None else (torch.float32,) * 3
     bf16_inputs = q_dtype == k_dtype == v_dtype == u.dtype == torch.bfloat16
     bf16_features = q_dtype == k_dtype == v_dtype == torch.bfloat16
-    da_precision = "bf16" if bf16_features else "tf32x3"
+    # The history operand is the difference between a running mean and
+    # an anchor. Rounding that difference to BF16 corrupts small dQ terms.
     G = HQ // HS
     N = T // 64
     need_boundary = N > 1 and (need_k or need_v or need_gate)
@@ -207,7 +207,7 @@ def chunk_log_state_gla_bwd(
         raw_gg=TensorDescriptor.from_tensor(u,[1,score_q,1,raw_depth]) if raw_tma else None
         kernels._dA_contract[(N,B*HQ,64//score_q)](
             u,value,bm,s,dq,T,HQ,HS,D,V,score_q,max(16,triton.next_power_of_2(D)),score_k,
-            USE_TMA=score_tma, PREC=da_precision, UV=uv, VV=vv, HV=hv, PIPE=_BWD_PIPE_STAGES if bf16_inputs else 2, num_warps=score_warps, LW=linear_weight, Exp=value_exponent, RawValue=raw_vv, RawAnchor=original_value if local_bf16 else None,RawGrad=raw_gg,RawDepth=raw_depth,ValueScale=value_scale,DIRECT_ACC=bf16_inputs,
+            USE_TMA=score_tma, PREC="tf32x3", UV=uv, VV=vv, HV=hv, PIPE=_BWD_PIPE_STAGES if bf16_inputs else 2, num_warps=score_warps, LW=linear_weight, Exp=value_exponent, RawValue=raw_vv, RawAnchor=original_value if local_bf16 else None,RawGrad=raw_gg,RawDepth=raw_depth,ValueScale=value_scale,DIRECT_ACC=bf16_inputs,
         )
         kernels.chunk_log_state_bwd_kernel_dA_boundary[(N, B * HQ, boundary_parts)](
             value,
@@ -242,6 +242,7 @@ def chunk_log_state_gla_bwd(
         # Keep the same product rounding when only one gradient is requested.
         kernels._diagonal_dqk[(4, N, B * HQ)](
             q, k, aux.states.log_scores, s, dq if need_q else None, kp, T, HQ, HS, D, triton.next_power_of_2(D),
+            attention_grad_log if attention_mean is not None else grad_log, attention_mean is not None,
             num_warps=min(8, max(1, triton.next_power_of_2(D) // 32)),
             enable_fp_fusion=False,
         )
@@ -280,7 +281,7 @@ def chunk_log_state_gla_bwd(
                 D,
                 V,
                 sum_f,
-                VK=sum_k, UV=uv, VV=vv, PIPE=_SUMMARY_PIPE_STAGES, PREC="bf16" if bf16_features else "tf32", num_warps=sum_w, ValueScale=value_scale,
+                VK=sum_k, UV=uv, VV=vv, PIPE=_SUMMARY_PIPE_STAGES, PREC="tf32x3", num_warps=sum_w, ValueScale=value_scale,
             )
 
         if need_v:

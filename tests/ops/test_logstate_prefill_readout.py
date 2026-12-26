@@ -109,9 +109,7 @@ def test_readout_preserves_value_dtype(dtype, source, precision_policy):
     )
     expected = values.double().expand_as(output)
     # An eager single-source weighted mean has zero error in this construction.
-    precision_policy.assert_close(
-        output.double(), expected, kind="forward", baseline=expected,
-    )
+    torch.testing.assert_close(output.double(), expected, rtol=0, atol=0)
     precision_policy.assert_close(
         log_mass.double(), torch.zeros_like(log_mass).double(), kind="log",
     )
@@ -204,7 +202,13 @@ def _check_readout(q, k, route, prefix, epoch, chunk_size, policy, *, atol, rtol
         expected_mass = torch.logsumexp(scores, -1)
         policy.assert_close(actual_mass[..., rows], expected_mass, kind="log")
         expected = torch.exp(scores - expected_mass.masked_fill(expected_mass.isneginf(), 0.)[..., None])
+        # Eager normalization works on the shared coordinates in FP32.
+        low = terms.float().logsumexp(-1) + (p[..., rows, None].float() - p[..., None, :].float())
+        low.masked_fill_(~valid, -torch.inf)
+        low_mass = low.logsumexp(-1, keepdim=True)
+        low_weights = (low - low_mass.masked_fill(low_mass.isneginf(), 0.)).exp()
         weights = actual[..., rows, :]
+        policy.assert_close(weights.double(), expected, baseline=low_weights, kind="forward")
         assert (weights[scores.isneginf()] == 0).all()
         torch.testing.assert_close(weights.double(), expected, atol=atol, rtol=rtol)
 
@@ -284,7 +288,7 @@ def test_matrix_output_blend_preserves_resets_and_extreme_branch_masses(features
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("batch,length", [(64, 16384), (256, 4096)])
-def test_production_output_launcher_at_failed_table_shapes(batch, length):
+def test_production_output_launcher_at_failed_table_shapes(batch, length, precision_policy):
     """Exercise the real launcher with cheap feature/value dimensions.
 
     Four state heads retain the failing table's 65,536 chunk programs.
@@ -302,6 +306,7 @@ def test_production_output_launcher_at_failed_table_shapes(batch, length):
     log_mass = result.linear_log
     torch.testing.assert_close(mean, torch.full_like(mean, 3.), rtol=0, atol=0)
     expected_log = torch.arange(1, length + 1, device="cuda", dtype=torch.float32).log()
+    precision_policy.assert_close(log_mass, expected_log[None, :, None].expand_as(log_mass), kind="log")
     torch.testing.assert_close(
         log_mass, expected_log[None, :, None].expand_as(log_mass),
         rtol=1e-5, atol=1e-6,

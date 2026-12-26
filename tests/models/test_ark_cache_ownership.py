@@ -409,7 +409,7 @@ def test_cache_stores_distinct_decay_heads_and_int32_slots():
             torch.ones(1, 5, 1, 4), torch.ones(1, 5, 1, 4),
             decay, torch.ones(1, 5, 1, dtype=torch.bool),
         )
-        torch.testing.assert_close(layer._log_cum[:, :5, 0], decay[:, :, 0])
+        torch.testing.assert_close(layer._log_cum[:, :5, 0], decay[:, :, 0], rtol=0, atol=0)
         assert torch.equal(layer._key_idx[:, :5, 0], torch.arange(5, dtype=torch.int32)[None])
 
 

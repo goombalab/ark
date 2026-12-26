@@ -13,7 +13,12 @@ def dense_matrix(q,k,v,g,route,tm,tl,scale,query_start=0,query_end=None):
     outputs=[]
     for start in range(query_start,t if query_end is None else query_end,16):
         end=min(t,start+16)
-        scores=torch.logsumexp(q[:,start:end,:,None,:]+k.permute(0,2,1,3)[:,None],-1)
+        terms = q[:, start:end, :, None, :] + k.permute(0, 2, 1, 3)[:, None]
+        # Disjoint ReLU supports have zero mass and zero derivative.
+        # logsumexp over only -inf has an undefined PyTorch VJP.
+        absent = torch.isneginf(terms).all(-1)
+        scores = torch.logsumexp(terms.masked_fill(absent[..., None], 0.), -1)
+        scores = scores.masked_fill(absent, -torch.inf)
         scores=scores+(prefix[:,start:end,:,None]-prefix.permute(0,2,1)[:,None])+math.log(scale)
         valid=(keys[None,:]<=keys[start:end,None])[None,:,None,:]&route.permute(0,2,1)[:,None]
         scores=scores.masked_fill(~valid,-torch.inf)
@@ -26,13 +31,24 @@ def dense_matrix(q,k,v,g,route,tm,tl,scale,query_start=0,query_end=None):
     return torch.cat(outputs,1)
 
 
-def install_attention_vjps(monkeypatch):
+def install_attention_vjps(monkeypatch, *, eager=False):
     """Replace only attention derivatives, preserving actual forward/routes."""
+    from tests.ark_low_precision_baseline import eager_log_feature_prefill
     from tests.ops.packed_attention_reference import packed_attention_reference
     def matrix(q_log, raw_gate, scale, k_log, value, route, tall_mean, tall_log, *rest):
         grad_output, q_dtype, k_dtype, layer_idx, strict_branch, needs = rest[-6:]
         originals = (q_log, k_log, value, raw_gate, tall_mean, tall_log)
         with torch.enable_grad():
+            if eager:
+                # Same saved operands and incoming gradient. The eager recurrence
+                # rounds readout operands to BF16 and carries the state in FP32.
+                xs = tuple(x.detach().requires_grad_() for x in originals)
+                if route.ndim == 4:
+                    route = route.squeeze(-1)
+                y = eager_log_feature_prefill(*xs[:4], route, *xs[4:], scale=scale)
+                gradients = torch.autograd.grad(y, xs, grad_output.to(y.dtype))
+                dtypes = (q_dtype, k_dtype, value.dtype, raw_gate.dtype, tall_mean.dtype, tall_log.dtype)
+                return tuple(g.to(dt) if need else None for g, dt, need in zip(gradients, dtypes, needs))
             xs = tuple(x.detach().double().requires_grad_() for x in originals)
             # Bound reference memory for production sequence lengths. Each
             # query block contributes to the same FP64 gradient sums; no
@@ -49,8 +65,9 @@ def install_attention_vjps(monkeypatch):
     def packed(q, k, v, key_idx, q_pos_start, out, saved_max, inv_sum, grad_out, grad_log_norm, logf_cumsum, n_valid, scaling, causal_counts=None):
         originals = (q, k, v) + ((logf_cumsum,) if logf_cumsum is not None else ())
         with torch.enable_grad():
-            xs = tuple(x.detach().double().requires_grad_() for x in originals)
-            mean, log = packed_attention_reference(*xs[:3], q_pos_start=q_pos_start, logf_cumsum=xs[3] if len(xs)>3 else None, scaling=scaling, key_idx=key_idx, n_valid=n_valid)
+            xs = tuple(x.detach().to(x.dtype if eager else torch.float64).requires_grad_() for x in originals)
+            mean, log = packed_attention_reference(*xs[:3], q_pos_start=q_pos_start, logf_cumsum=xs[3] if len(xs)>3 else None, scaling=scaling, key_idx=key_idx, n_valid=n_valid,
+                compute_dtype=torch.bfloat16 if eager else torch.float64)
             go = torch.zeros_like(mean) if grad_out is None else grad_out.double()
             gl = torch.zeros_like(log) if grad_log_norm is None else grad_log_norm.double()
             gradients = torch.autograd.grad((mean, log), xs, (go, gl))

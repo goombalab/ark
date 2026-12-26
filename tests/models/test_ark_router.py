@@ -29,7 +29,7 @@ def test_router_uses_main_projection_input():
     from fla.ops.ark.routing import routing_masks_from_logits
     _, soft, linear = routing_masks_from_logits(router_logits, layer.router_threshold, layer.num_state_heads)
     assert not hasattr(layer, "router_norm")
-    torch.testing.assert_close(router_logits, expected_logits)
+    torch.testing.assert_close(router_logits, expected_logits, rtol=0, atol=0)
 
 
 def test_ark_block_passes_router_options_from_config():
@@ -57,7 +57,7 @@ def test_ark_block_passes_router_options_from_config():
 
 @pytest.mark.parametrize("detach", [False, True])
 @pytest.mark.usefixtures("ark_cuda_defaults")
-def test_unified_routing_preserves_input_gradient_policy(detach, monkeypatch):
+def test_unified_routing_preserves_input_gradient_policy(detach, monkeypatch, precision_policy):
     layer = _tiny_layer(detach_inputs_for_aux_loss=detach).train()
     x = torch.randn(2, 3, layer.hidden_size, requires_grad=True)
     updates = []
@@ -66,14 +66,17 @@ def test_unified_routing_preserves_input_gradient_policy(detach, monkeypatch):
     from fla.ops.ark.routing import routing_masks_from_logits
     _, soft, linear = routing_masks_from_logits(logits, layer.router_threshold, layer.num_state_heads)
     assert not updates  # Statistics belong to attention execution, not routing.
-    torch.testing.assert_close(soft, logits > 0)  # default threshold is 0.5
-    torch.testing.assert_close(linear, (~soft).unsqueeze(-1))
+    torch.testing.assert_close(soft, logits > 0, rtol=0, atol=0)  # default threshold is 0.5
+    torch.testing.assert_close(linear, (~soft).unsqueeze(-1), rtol=0, atol=0)
     dx, dw = torch.autograd.grad(logits.sum(), (x, layer.input_proj.router_proj.weight), allow_unused=True)
     assert dw is not None
     if detach:
         assert dx is None
     else:
-        torch.testing.assert_close(dx, layer.input_proj.router_proj.weight.sum(0).expand_as(x))
+        weight = layer.input_proj.router_proj.weight
+        precision_policy.assert_close(dx.double(), weight.double().sum(0).expand_as(x),
+                                      baseline=weight.sum(0).expand_as(x), kind="backward")
+        torch.testing.assert_close(dx, weight.sum(0).expand_as(x))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

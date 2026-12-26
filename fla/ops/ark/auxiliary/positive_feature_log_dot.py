@@ -14,10 +14,9 @@ Query reductions use two disjoint sums per token for short sequences
 and per tile for longer sequences.  The backward is the exact
 feature-axis softmax VJP multiplied by ``d log(phi(x)) / dx`` and therefore
 never exposes the overflowing ``1 / dot`` intermediate that a decomposed
-autograd chain would create.  It combines the signed cotangent, softmax
-log-weight, and log-Jacobian before exponentiation, so a large finite
-cotangent can recover a gradient whose weight or 1+ELU Jacobian would
-underflow if materialized first.
+autograd chain would create. The softmax product is split into bounded
+factors so large cotangents can recover tiny weights. The 1+ELU derivative
+is applied by division using the original preactivation after accumulation.
 """
 
 from __future__ import annotations
@@ -35,6 +34,8 @@ from triton.language.extra import libdevice
 from fla.utils import host_cdiv, host_next_power_of_2
 
 
+_MAX_FEATURE_DIM = 256
+_LOG_WEIGHT_FLOOR = tl.constexpr(math.log(torch.finfo(torch.float32).tiny * _MAX_FEATURE_DIM) + 1.)
 _HALF_FP32_MAX = tl.constexpr(torch.finfo(torch.float32).max / 2)
 
 _FEATURE_EXP = 0
@@ -73,20 +74,6 @@ def _log_feature(value, FEATURE_CODE: tl.constexpr):
     return tl.where(finite, mapped, float("nan"))
 
 
-@triton.jit
-def _log_feature_log_jacobian_from_log(
-    log_feature,
-    FEATURE_CODE: tl.constexpr,
-):
-    """Recover ``log(d log(phi(x)) / dx)`` from canonical log-features."""
-
-    if FEATURE_CODE == 0:
-        return tl.zeros(log_feature.shape, tl.float32)
-    # For 1+ELU, log(phi(x)) == x < 0 on the exponential branch and is
-    # log1p(x) >= 0 otherwise. Thus the exact log-Jacobian is 0 or -log(phi).
-    return tl.where(log_feature < 0.0, 0.0, -log_feature)
-
-
 @triton.jit(do_not_specialize=["N_QUERY", "N_KEYS"])
 def _materialize_log_feature_pair_kernel(
     query_input, query_log, key_input, key_log, N_QUERY, N_KEYS,
@@ -104,28 +91,6 @@ def _materialize_log_feature_pair_kernel(
     present = offsets < limit
     value = tl.load(preactivation + offsets, mask=present, other=0.0).to(tl.float32)
     tl.store(log_feature + offsets, _log_feature(value, FEATURE_CODE), mask=present)
-
-
-@triton.jit
-def _signed_exp_product(value, log_factor):
-    """Return ``value * exp(log_factor)`` without premature underflow."""
-
-    sign = tl.where(value > 0.0, 1.0, tl.where(value < 0.0, -1.0, 0.0))
-    log_product = sign * tl.exp(tl.log(tl.abs(value)) + log_factor)
-    # exp(log(finfo.max)) can round to infinity.  A normal nonpositive
-    # multiplier is <= 1, so direct multiplication cannot overflow a finite
-    # FP32 cotangent.  Use signed-log multiplication only in the subnormal
-    # tail where forming the factor first would lose a recoverable gradient.
-    direct = value * tl.exp(log_factor)
-    result = tl.where(
-        # Conservative margin above log(FP32 tiny) (~-87.34): libdevice's
-        # approximate exp can already flush at that exact boundary.
-        log_factor >= -80.0,
-        direct,
-        log_product,
-    )
-    result = tl.where(value == 0.0, 0.0, result)
-    return tl.where(value != value, value, result)
 
 
 @triton.jit
@@ -237,17 +202,16 @@ def _exp_aux_log_fwd_kernel(
 
 
 @triton.jit
-def _recompute_log_weight_vector(
+def _feature_vjp(
+    upstream,
     q_log_value,
     k_log_value,
     feature_mask,
 ):
-    """Recompute one feature-axis log-softmax exactly as forward does.
+    """Compute the softmax-weighted upstream gradient for a feature vector.
 
     Backward deliberately recomputes this small vector instead of retaining the
-    full ``[B,Q,T,H,G,D]`` tensor.  Keeping the arithmetic identical to the
-    forward kernel preserves the exact VJP contract while making saved storage
-    linear in the input/output sizes.
+    full ``[B,Q,T,H,G,D]`` tensor.
     """
 
     q_high_range = tl.max(
@@ -269,12 +233,17 @@ def _recompute_log_weight_vector(
     pair_scale = tl.where(use_half, 2.0, 1.0)
     maximum = tl.max(pair, axis=0)
     delta = (pair - maximum) * pair_scale
-    log_denominator = tl.log(tl.sum(tl.exp(delta), axis=0))
-    return delta - log_denominator
+    # Avoid rounding a log probability and then exponentiating it again.
+    # Each exponential is bounded by one, even for a maximum cotangent.
+    # Reserve headroom for a denominator up to the feature width.
+    major = tl.maximum(delta, _LOG_WEIGHT_FLOOR)
+    weight = libdevice.div_rn(libdevice.exp(major), tl.sum(libdevice.exp(delta), 0))
+    return (upstream * weight) * libdevice.exp(delta - major)
 
 
 @triton.jit(do_not_specialize=["sk_b", "sgo_b", "sgo_q", "sdk_b"])
 def _exp_aux_log_bwd_k_kernel(
+    preactivation, sp_b, sp_t, sp_h, sp_g, sp_d,
     q_log,
     k_log,
     grad_out,
@@ -329,9 +298,11 @@ def _exp_aux_log_bwd_k_kernel(
         mask=mask,
         other=0.0,
     ).to(tl.float32)
-    k_log_jacobian = _log_feature_log_jacobian_from_log(
-        k_log_value, FEATURE_CODE,
-    )
+    divisor = tl.full((BLOCK_D,), 1., tl.float32)
+    if FEATURE_CODE != 0:
+        raw = tl.load(preactivation + batch * sp_b + t * sp_t + h * sp_h
+                      + kg * sp_g + d * sp_d, mask=d < D, other=0.).to(tl.float32)
+        divisor += tl.maximum(raw, 0.)
     acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
     has_nan = tl.zeros((BLOCK_D,), dtype=tl.int1)
     has_pos_inf = tl.zeros((BLOCK_D,), dtype=tl.int1)
@@ -340,47 +311,52 @@ def _exp_aux_log_bwd_k_kernel(
     # Keep small residuals separate while the largest terms cancel.
     # Both sums have headroom for the entire reduction, including all groups.
     large_threshold = _HALF_FP32_MAX / (Q * REDUCE_GROUPS)
-    for reduction_idx in tl.range(
-        0,
-        Q * REDUCE_GROUPS,
-        loop_unroll_factor=1,
-    ):
-        query = reduction_idx // REDUCE_GROUPS
-        reduce_group = reduction_idx % REDUCE_GROUPS
-        g = reduce_group if K_GROUPS == 1 else kg
-        upstream = tl.load(
-            grad_out
-            + batch * sgo_b
-            + query * sgo_q
-            + t * sgo_t
-            + h * sgo_h
-            + g * sgo_g,
-        ).to(tl.float32)
-        # Skip zero cotangents from the causal mask, while propagating NaN
-        # and infinities through the explicit flags.
-        if upstream != 0.0:
-            q_log_value = tl.load(
-                q_log
-                + batch * sq_b
-                + query * sq_q
-                + h * sq_h
-                + g * sq_g
-                + d * sq_d,
-                mask=d < D,
-                other=0.0,
+    for sweep in tl.range(2, loop_unroll_factor=1):
+        for reduction_idx in tl.range(
+            0,
+            Q * REDUCE_GROUPS,
+            loop_unroll_factor=1,
+        ):
+            query = reduction_idx // REDUCE_GROUPS
+            reduce_group = reduction_idx % REDUCE_GROUPS
+            g = reduce_group if K_GROUPS == 1 else kg
+            upstream = tl.load(
+                grad_out
+                + batch * sgo_b
+                + query * sgo_q
+                + t * sgo_t
+                + h * sgo_h
+                + g * sgo_g,
             ).to(tl.float32)
-            log_weight = _recompute_log_weight_vector(q_log_value, k_log_value, d < D)
-            contribution = _signed_exp_product(upstream, log_weight + k_log_jacobian)
-            contribution = tl.where(mask, contribution, 0.0)
-            finite, has_nan, has_pos_inf, has_neg_inf = _finite_or_flag(
-                contribution,
-                has_nan,
-                has_pos_inf,
-                has_neg_inf,
-            )
-            large = tl.abs(finite) >= large_threshold
-            upper += tl.where(large, finite, 0.0) * 2.0 ** -32
-            acc += tl.where(large, 0.0, finite)
+            # Skip zero cotangents from the causal mask, while propagating NaN
+            # and infinities through the explicit flags.
+            if upstream != 0.0:
+                q_log_value = tl.load(
+                    q_log
+                    + batch * sq_b
+                    + query * sq_q
+                    + h * sq_h
+                    + g * sq_g
+                    + d * sq_d,
+                    mask=d < D,
+                    other=0.0,
+                ).to(tl.float32)
+                contribution = _feature_vjp(upstream, q_log_value, k_log_value, d < D)
+                contribution = tl.where(mask, contribution, 0.0)
+                finite, has_nan, has_pos_inf, has_neg_inf = _finite_or_flag(
+                    contribution,
+                    has_nan,
+                    has_pos_inf,
+                    has_neg_inf,
+                )
+                # Accumulate the middle range before unit-sized contributions.
+                # Both sweeps use the same arithmetic and two original accumulators.
+                finite = tl.where((tl.abs(finite) >= 2.0 ** 32) == (sweep == 0), finite, 0.)
+                large = tl.abs(finite) >= large_threshold
+                upper += tl.where(large, finite, 0.0) * 2.0 ** -32
+                acc += tl.where(large, 0.0, finite)
+    acc = libdevice.div_rn(acc, divisor)
+    upper = libdevice.div_rn(upper, divisor)
     acc = tl.fma(upper, 2.0 ** 32, acc)
     acc = _restore_nonfinite(
         acc,
@@ -402,6 +378,7 @@ def _exp_aux_log_bwd_k_kernel(
 
 @triton.jit(do_not_specialize=["T", "NT", "sk_b", "sgo_b", "sgo_q"])
 def _exp_aux_log_bwd_q_partial_kernel(
+    preactivation, sp_b, sp_t, sp_h, sp_g, sp_d,
     q_log,
     k_log,
     grad_out,
@@ -454,9 +431,11 @@ def _exp_aux_log_bwd_q_partial_kernel(
         mask=d < D,
         other=0.0,
     ).to(tl.float32)
-    q_log_jacobian = _log_feature_log_jacobian_from_log(
-        q_log_value, FEATURE_CODE,
-    )
+    divisor = tl.full((BLOCK_D,), 1., tl.float32)
+    if FEATURE_CODE != 0:
+        raw = tl.load(preactivation + batch * sp_b + query * sp_t + h * sp_h
+                      + g * sp_g + d * sp_d, mask=d < D, other=0.).to(tl.float32)
+        divisor += tl.maximum(raw, 0.)
     acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
     has_nan = tl.zeros((BLOCK_D,), dtype=tl.int1)
     has_pos_inf = tl.zeros((BLOCK_D,), dtype=tl.int1)
@@ -465,44 +444,69 @@ def _exp_aux_log_bwd_q_partial_kernel(
     large_threshold = _HALF_FP32_MAX / T
     token_start = token_tile * BLOCK_T
     token_end = tl.minimum(token_start + BLOCK_T, T)
-    for t in tl.range(token_start, token_end, loop_unroll_factor=1):
-        upstream = tl.load(
-            grad_out
-            + batch * sgo_b
-            + query * sgo_q
-            + t * sgo_t
-            + h * sgo_h
-            + g * sgo_g,
-        ).to(tl.float32)
-        # Skip zero cotangents from the causal mask, while propagating NaN
-        # and infinities through the explicit flags.
-        if upstream != 0.0:
-            k_log_value = tl.load(
-                k_log
-                + batch * sk_b
-                + t * sk_t
-                + h * sk_h
-                + kg * sk_g
-                + d * sk_d,
-                mask=d < D,
-                other=0.0,
+    for sweep in tl.range(1 if BLOCK_T == 1 else 2, loop_unroll_factor=1):
+        for t in tl.range(token_start, token_end, loop_unroll_factor=1):
+            upstream = tl.load(
+                grad_out
+                + batch * sgo_b
+                + query * sgo_q
+                + t * sgo_t
+                + h * sgo_h
+                + g * sgo_g,
             ).to(tl.float32)
-            log_weight = _recompute_log_weight_vector(q_log_value, k_log_value, d < D)
-            contribution = _signed_exp_product(upstream, log_weight + q_log_jacobian)
-            contribution = tl.where(d < D, contribution, 0.0)
-            finite, has_nan, has_pos_inf, has_neg_inf = _finite_or_flag(
-                contribution,
-                has_nan,
-                has_pos_inf,
-                has_neg_inf,
-            )
-            large = tl.abs(finite) >= large_threshold
-            upper += tl.where(large, finite, 0.0) * 2.0 ** -32
-            acc += tl.where(large, 0.0, finite)
+            # Skip zero cotangents from the causal mask, while propagating NaN
+            # and infinities through the explicit flags.
+            if upstream != 0.0:
+                k_log_value = tl.load(
+                    k_log
+                    + batch * sk_b
+                    + t * sk_t
+                    + h * sk_h
+                    + kg * sk_g
+                    + d * sk_d,
+                    mask=d < D,
+                    other=0.0,
+                ).to(tl.float32)
+                contribution = _feature_vjp(upstream, q_log_value, k_log_value, d < D)
+                contribution = tl.where(d < D, contribution, 0.0)
+                finite, has_nan, has_pos_inf, has_neg_inf = _finite_or_flag(
+                    contribution,
+                    has_nan,
+                    has_pos_inf,
+                    has_neg_inf,
+                )
+                # Accumulate the middle range before unit-sized contributions.
+                # Both sweeps use the same arithmetic and two original accumulators.
+                if BLOCK_T != 1:
+                    finite = tl.where((tl.abs(finite) >= 2.0 ** 32) == (sweep == 0), finite, 0.)
+                large = tl.abs(finite) >= large_threshold
+                upper += tl.where(large, finite, 0.0) * 2.0 ** -32
+                acc += tl.where(large, 0.0, finite)
+    acc = libdevice.div_rn(acc, divisor)
+    upper = libdevice.div_rn(upper, divisor)
     element = (row * NT + token_tile) * D + d
     tl.store(partials + element, acc, mask=d < D)
     upper = _restore_nonfinite(upper, has_nan, has_pos_inf, has_neg_inf)
     tl.store(upper_partials + element, upper, mask=d < D)
+
+
+@triton.jit
+def _sum_four(terms, ROWS: tl.constexpr, BLOCK_D: tl.constexpr):
+    # Sum adjacent pairs before combining the two partials.
+    x = tl.reshape(terms, (ROWS, 2, 2, BLOCK_D))
+    a, b = tl.split(tl.permute(x, (0, 1, 3, 2)))
+    left, right = tl.split(tl.permute(a + b, (0, 2, 1)))
+    return left + right
+
+
+@triton.jit
+def _sum_token_tiles(terms, BLOCK_D: tl.constexpr):
+    # A fixed balanced tree gives every feature width the same rounding
+    # order. Reduce each 4x4 tile down its columns, then across the row.
+    tiles = tl.reshape(terms, (2, 4, 4, BLOCK_D))
+    columns = _sum_four(tl.permute(tiles, (0, 2, 1, 3)), 8, BLOCK_D)
+    halves = _sum_four(columns, 2, BLOCK_D)
+    return tl.sum(halves, 0)
 
 
 @triton.jit(do_not_specialize=["NT"])
@@ -536,12 +540,15 @@ def _exp_aux_log_bwd_q_finalize_kernel(
     upper = tl.zeros((BLOCK_D,), dtype=tl.float32)
     # Sum independent tile partials in a tree so several same-sign
     # rounding errors do not accumulate in a single sequential chain.
-    tile_lanes = tl.arange(0, 16)
-    for start in tl.range(0, NT, 16, loop_unroll_factor=1):
+    tile_lanes = tl.arange(0, 32)
+    for start in tl.range(0, NT, 32, loop_unroll_factor=1):
         token_tile = start + tile_lanes
         mask = (token_tile[:, None] < NT) & present[None, :]
         element = (row.to(tl.int64) * NT + token_tile[:, None]) * D + d[None, :]
-        acc += tl.sum(tl.load(partials + element, mask=mask, other=0.0), axis=0)
+        terms = tl.load(partials + element, mask=mask, other=0.0)
+        high = tl.abs(terms) >= 2.0 ** 32
+        acc += _sum_token_tiles(tl.where(high, terms, 0.), BLOCK_D)
+        acc += _sum_token_tiles(tl.where(high, 0., terms), BLOCK_D)
         upper += tl.sum(tl.load(upper_partials + element, mask=mask, other=0.0), axis=0)
     acc = tl.fma(upper, 2.0 ** 32, acc)
     tl.store(
@@ -611,7 +618,7 @@ def _validate(
             "log-feature auxiliary reductions support at most 131072 "
             "terms"
         )
-    if q_preactivation.shape[-1] > 256:
+    if q_preactivation.shape[-1] > _MAX_FEATURE_DIM:
         raise ValueError("log-feature auxiliary dimension must be in [1, 256]")
     if int(feature_code) not in _FEATURE_CODES.values():
         raise ValueError(f"unsupported log-feature code {feature_code}")
@@ -765,8 +772,6 @@ def _run_bwd(
         memory_format=torch.contiguous_format,
     ) if need_k else None
     _, block_d, num_warps = _tile_shape(D)
-    # Reduce short sequences directly over their token contributions;
-    # longer sequences stage one partial per 256-token tile.
     q_block_t = 1 if T <= 32 else 256
     q_token_tiles = host_cdiv(T, q_block_t)
     q_rows = B * Q * H * G
@@ -776,6 +781,7 @@ def _run_bwd(
         _exp_aux_log_bwd_k_kernel[
             (T, B * H * K_GROUPS)
         ](
+            k_preactivation, *k_preactivation.stride(),
             *common,
             dk,
             *q_feature_log.stride(),
@@ -803,6 +809,7 @@ def _run_bwd(
             dtype=torch.float32,
         )
         _exp_aux_log_bwd_q_partial_kernel[(q_rows, q_token_tiles)](
+            q_preactivation, *q_preactivation.stride(),
             *common,
             q_partials,
             q_upper_partials,

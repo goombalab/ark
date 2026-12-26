@@ -53,31 +53,31 @@ def _one_dimensional_case(*, valid_count: int | None, state_dtype=torch.float32)
 
 def test_logstate_reference_blends_equal_branch_masses_and_keeps_autograd(state_dtype):
     output, state, linear_value, v_cache = _one_dimensional_case(valid_count=1, state_dtype=state_dtype)
-    torch.testing.assert_close(output, torch.full_like(output, 4.0))
-    torch.testing.assert_close(state.mean, torch.full_like(state.mean, 3.0))
-    torch.testing.assert_close(state.log_mass, torch.zeros_like(state.log_mass))
+    torch.testing.assert_close(output, torch.full_like(output, 4.0), rtol=0, atol=0)
+    torch.testing.assert_close(state.mean, torch.full_like(state.mean, 3.0), rtol=0, atol=0)
+    torch.testing.assert_close(state.log_mass, torch.zeros_like(state.log_mass), rtol=0, atol=0)
     dlinear, dattention = torch.autograd.grad(output.sum(), (linear_value, v_cache))
-    torch.testing.assert_close(dlinear, torch.full_like(dlinear, 0.5))
-    torch.testing.assert_close(dattention, torch.full_like(dattention, 0.5))
+    torch.testing.assert_close(dlinear, torch.full_like(dlinear, 0.5), rtol=0, atol=0)
+    torch.testing.assert_close(dattention, torch.full_like(dattention, 0.5), rtol=0, atol=0)
 
 
 def test_logstate_reference_none_valid_count_means_full_cache(state_dtype):
     implicit, implicit_state, _, _ = _one_dimensional_case(valid_count=None, state_dtype=state_dtype)
     explicit, explicit_state, _, _ = _one_dimensional_case(valid_count=1, state_dtype=state_dtype)
-    torch.testing.assert_close(implicit, explicit)
-    torch.testing.assert_close(implicit_state.mean, explicit_state.mean)
-    torch.testing.assert_close(implicit_state.log_mass, explicit_state.log_mass)
+    torch.testing.assert_close(implicit, explicit, rtol=0, atol=0)
+    torch.testing.assert_close(implicit_state.mean, explicit_state.mean, rtol=0, atol=0)
+    torch.testing.assert_close(implicit_state.log_mass, explicit_state.log_mass, rtol=0, atol=0)
 
 
 def test_logstate_reference_empty_packed_attention_cache_uses_linear_branch_only(state_dtype):
     output, _, linear_value, v_cache = _one_dimensional_case(valid_count=0, state_dtype=state_dtype)
-    torch.testing.assert_close(output, torch.full_like(output, 3.0))
+    torch.testing.assert_close(output, torch.full_like(output, 3.0), rtol=0, atol=0)
     dlinear, dattention = torch.autograd.grad(
         output.sum(),
         (linear_value, v_cache),
         allow_unused=True,
     )
-    torch.testing.assert_close(dlinear, torch.ones_like(dlinear))
+    torch.testing.assert_close(dlinear, torch.ones_like(dlinear), rtol=0, atol=0)
     assert dattention is None
 
 
@@ -122,12 +122,11 @@ def test_logstate_reference_fills_final_state_buffers(state_dtype):
         initial_state=initial_state,
         final_state_buffers=buffers,
     )
-    torch.testing.assert_close(buffered_output, output)
-    torch.testing.assert_close(buffered_state.mean, expected_state.mean.to(state_dtype))
+    torch.testing.assert_close(buffered_output, output, rtol=0, atol=0)
+    torch.testing.assert_close(buffered_state.mean, expected_state.mean.to(state_dtype), rtol=0, atol=0)
     torch.testing.assert_close(
         buffered_state.log_mass,
-        expected_state.log_mass.to(state_dtype),
-    )
+        expected_state.log_mass.to(state_dtype), rtol=0, atol=0)
     assert buffered_state.mean.data_ptr() == buffers.mean.data_ptr()
     assert buffered_state.log_mass.data_ptr() == buffers.log_mass.data_ptr()
     assert not buffered_state.mean.requires_grad

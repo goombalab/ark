@@ -329,7 +329,6 @@ class ArkModel(ArkPreTrainedModel):
             torch.zeros((), dtype=torch.bool),
             persistent=True,
         )
-        self._budget_deficit_ema_initialized_py = False
         # Transient dual-update state. Gradient accumulation can span several
         # forwards, so collect their deficits and let Flame identify the final
         # microbatch. This is intentionally absent from checkpoints, which are
@@ -349,11 +348,6 @@ class ArkModel(ArkPreTrainedModel):
 
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
         result = super().load_state_dict(state_dict, strict=strict, assign=assign)
-        # Keep the persistent checkpoint buffer, but avoid a per-step device->host
-        # sync from bool(tensor) in the hot training path.
-        self._budget_deficit_ema_initialized_py = bool(
-            self.budget_deficit_ema_initialized.detach().cpu().item()
-        )
         self._budget_deficit_accum_sum = None
         self._budget_deficit_accum_count = 0
         return result
@@ -399,12 +393,14 @@ class ArkModel(ArkPreTrainedModel):
         self._budget_deficit_accum_count = 0
 
         momentum = float(self.config.budget_deficit_ema_momentum)
-        if self._budget_deficit_ema_initialized_py:
-            new_ema = momentum * self.budget_deficit_ema + (1.0 - momentum) * signed_deficit
-        else:
-            new_ema = signed_deficit
-            self.budget_deficit_ema_initialized.fill_(True)
-            self._budget_deficit_ema_initialized_py = True
+        # CUDA graph replay must read the current initialization flag, including
+        # after restoring a checkpoint or undoing capture-time warmup.
+        new_ema = torch.where(
+            self.budget_deficit_ema_initialized,
+            momentum * self.budget_deficit_ema + (1.0 - momentum) * signed_deficit,
+            signed_deficit,
+        )
+        self.budget_deficit_ema_initialized.fill_(True)
         self.budget_deficit_ema.copy_(new_ema)
 
         updated = (
@@ -749,7 +745,9 @@ class ArkForCausalLM(ArkPreTrainedModel, GenerationMixin):
             if fuse_linear_and_cross_entropy:
                 loss = criterion(hidden_states, labels, self.lm_head.weight, self.lm_head.bias)
             else:
-                loss = criterion(logits.view(labels.numel(), -1), labels.view(-1))
+                # Make the loss precision explicit across eager and compiled AMP.
+                scores = logits.float() if logits.dtype in (torch.float16, torch.bfloat16) else logits
+                loss = criterion(scores.view(labels.numel(), -1), labels.view(-1))
                 loss = l2_warp(loss, logits) if self.config.use_l2warp else loss
 
             # Get aggregated auxiliary loss from the decoder (separate from main loss).

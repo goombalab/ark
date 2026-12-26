@@ -248,7 +248,7 @@ def test_prefill_initializer_sets_pre_update_snapshot(monkeypatch):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 @torch.inference_mode()
-def test_prefill_and_decode_commit_positions_and_outputs(state_dtype):
+def test_prefill_and_decode_commit_positions_and_outputs(state_dtype, precision_policy):
     """Second-token output catches a cache position rewind after the first step."""
     torch.manual_seed(0)
     hq, hk, d = 16, 4, 64
@@ -290,6 +290,11 @@ def test_prefill_and_decode_commit_positions_and_outputs(state_dtype):
         logits = (query.double() * repeated_keys).sum(-1) * d**-.5
         logits += (timeline[:, -1:].double() - timeline.double()).repeat_interleave(hq // hk, 2)
         reference = (logits.softmax(1)[..., None] * repeated_values).sum(1, keepdim=True)
+        scores = (query.float() * repeated_keys.float()).sum(-1).to(query.dtype).float() * d**-.5
+        scores += (timeline[:, -1:].float() - timeline.float()).repeat_interleave(hq // hk, 2)
+        probs = scores.softmax(1).to(values.dtype).float()
+        low = (probs[..., None] * repeated_values.float()).sum(1, keepdim=True).to(output.dtype)
+        precision_policy.assert_close(output.double(), reference, baseline=low, kind="forward")
         torch.testing.assert_close(output, reference.to(output.dtype), atol=1e-4, rtol=0)
         assert state._pos.tolist() == [T_PREFILL + step + 1]
         assert state._q_pos_start.tolist() == [T_PREFILL + step]

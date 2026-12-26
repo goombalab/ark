@@ -200,7 +200,7 @@ def test_router_default_is_checkpoint_compatible():
     _, soft, linear = routing_masks_from_logits(router_logits, layer.router_threshold, layer.num_state_heads)
 
     assert router_logits.shape == (2, 3, layer.num_kv_heads)
-    torch.testing.assert_close(router_logits, layer.input_proj.router_proj(x))
+    torch.testing.assert_close(router_logits, layer.input_proj.router_proj(x), rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("checkpoint", [None, False, True])
@@ -240,18 +240,18 @@ def test_block_output_fields_and_checkpoint_gradients(checkpoint, with_auxiliary
     assert len(output) == 6
     assert output.attentions is None
     assert output.past_key_values is None
-    torch.testing.assert_close(output.hidden_states, 4 * x)
+    torch.testing.assert_close(output.hidden_states, 4 * x, rtol=0, atol=0)
     loss = output.hidden_states.sum()
     if with_auxiliary:
-        torch.testing.assert_close(output.alignment, x.square().sum())
-        torch.testing.assert_close(output.linear_sum, x.sum(dim=-1))
-        torch.testing.assert_close(output.token_count, torch.ones(1))
+        torch.testing.assert_close(output.alignment, x.square().sum(), rtol=0, atol=0)
+        torch.testing.assert_close(output.linear_sum, x.sum(dim=-1), rtol=0, atol=0)
+        torch.testing.assert_close(output.token_count, torch.ones(1), rtol=0, atol=0)
         loss = loss + output.alignment + output.linear_sum.sum()
     else:
         assert output.alignment is output.linear_sum is output.token_count is None
     loss.backward()
     expected = 5 + 2 * x.detach() if with_auxiliary else torch.full_like(x, 4)
-    torch.testing.assert_close(x.grad, expected)
+    torch.testing.assert_close(x.grad, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize('settings', [

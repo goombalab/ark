@@ -345,7 +345,7 @@ def test_bind_scenario(scenario):
 @pytest.mark.parametrize("groups", [1, 4, 5])
 @pytest.mark.parametrize("length", [31, 32, 33, 65, 257, 1025, 4097])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_router_only_matches_full_vjp(log_input, groups, budget_only, length, monkeypatch, dtype):
+def test_router_only_matches_full_vjp(log_input, groups, budget_only, length, monkeypatch, dtype, precision_policy):
     custom = alignment_budget._fused_aux_log_v2_fwd_op if log_input else alignment_budget._fused_aux_v2_fwd_op
     backward = custom._backward_fn
     def checked(ctx, grad_kl, *rest):
@@ -390,6 +390,9 @@ def test_router_only_matches_full_vjp(log_input, groups, budget_only, length, mo
         source = logits.double().requires_grad_()
         budget = -0.03 * source.sigmoid().sum()
         expected = torch.autograd.grad(budget, source)[0]
+        eager = logits.detach().requires_grad_()
+        baseline, = torch.autograd.grad(-0.03 * eager.float().sigmoid().sum(), eager)
+        precision_policy.assert_close(router[1].double(), expected, baseline=baseline.double(), kind="backward")
         torch.testing.assert_close(router[1], expected.to(router[1].dtype))
 
 

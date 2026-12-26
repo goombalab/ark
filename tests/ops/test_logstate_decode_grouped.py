@@ -157,7 +157,7 @@ def test_unequal_head_counts(dtype,mode,monkeypatch,precision_policy, state_dtyp
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("groups", [1, 4, 5])
 @torch.inference_mode()
-def test_direct_shared_position_decode(dtype, groups, state_dtype, ark_execution):
+def test_direct_shared_position_decode(dtype, groups, state_dtype, ark_execution, precision_policy):
     torch.manual_seed(917)
     b, hk, d, t = 2, 2, 32, 65
     hq = hk * groups
@@ -196,6 +196,13 @@ def test_direct_shared_position_decode(dtype, groups, state_dtype, ark_execution
     compact, compact_state = ark_execution.inference_operator(
         fused_decode_step_logstate, dict(q_pos_start=positions, **args),
     )
+    state64 = common._update_state_oracle(args["initial_state"], args["k_feature_log"][:, 0],
+        args["v_linear"][:, 0], args["logf_linear"][:, 0], args["linear_route"][:, 0, :, 0])
+    expected = common._decode_oracle(args["q_feature_log"][:, 0], state64, args["linear_scale"],
+        args["q_attn"][:, 0], args["k_buf"], args["v_buf"], indices, positions.repeat(1, hq),
+        log.repeat_interleave(hq // hk, -1), log, counts, args["attention_scale"])
+    eager = common.eager_decode(dict(args, q_pos_start=positions))
+    precision_policy.assert_close(compact[:, 0].double(), expected, baseline=eager, kind="forward")
     torch.testing.assert_close(compact, dense, rtol=1e-4, atol=1e-4)
     for got, expected in zip(compact_state, dense_state):
         torch.testing.assert_close(got, expected, rtol=0, atol=0)

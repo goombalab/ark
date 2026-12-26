@@ -53,7 +53,7 @@ def _log_feature_linear_eager(q_log, k_log, linear_scale):
     )
 
 
-def test_log_feature_linear_log_eager_exp_matches_fp64_value_and_vjp():
+def test_log_feature_linear_log_eager_exp_matches_fp64_value_and_vjp(precision_policy):
     generator = torch.Generator().manual_seed(48001)
     q_log = (
         3.0 * torch.randn((1, 3, 1, 2, 8), generator=generator)
@@ -90,7 +90,11 @@ def test_log_feature_linear_log_eager_exp_matches_fp64_value_and_vjp():
         rtol=2e-5,
         atol=2e-5,
     )
-    for got, want in zip(actual_gradients, expected_gradients):
+    low = torch.logsumexp(q_log[:, :, None] + k_log[:, None], -1) + math.log(scale)
+    low_grads = torch.autograd.grad(low, (q_log, k_log), upstream)
+    precision_policy.assert_close(actual.double(), expected, baseline=low, kind="forward")
+    for got, want, baseline in zip(actual_gradients, expected_gradients, low_grads):
+        precision_policy.assert_close(got.double(), want, baseline=baseline, kind="backward")
         assert torch.isfinite(got).all()
         torch.testing.assert_close(
             got.double(),
@@ -104,7 +108,7 @@ def test_log_feature_linear_log_eager_exp_matches_fp64_value_and_vjp():
     "dtype",
     [torch.float32, torch.bfloat16, torch.float16],
 )
-def test_log_feature_linear_log_eager_exp_disjoint_extrema_vjp_stays_finite(dtype):
+def test_log_feature_linear_log_eager_exp_disjoint_extrema_vjp_stays_finite(dtype, precision_policy):
     # The independent query/key maxima occupy different feature dimensions.
     # Their shifted dot is positive but subnormal in FP32, so a decomposed
     # log(dot) VJP materializes 1/dot=inf before the EXP Jacobian can cancel it.
@@ -131,6 +135,11 @@ def test_log_feature_linear_log_eager_exp_disjoint_extrema_vjp_stays_finite(dtyp
     assert torch.isfinite(actual).all()
     assert torch.isfinite(dq).all()
     assert torch.isfinite(dk).all()
+    low = torch.logsumexp(q_log.float()[:, :, None] + k_log.float()[:, None], -1)
+    low_grads = torch.autograd.grad(low.sum(), (q_log, k_log))
+    precision_policy.assert_close(actual.double(), expected, baseline=low, kind="forward")
+    for got, want, baseline in zip((dq, dk), (expected_dq, expected_dk), low_grads):
+        precision_policy.assert_close(got.double(), want, baseline=baseline, kind="backward")
     torch.testing.assert_close(actual.double(), expected, rtol=0.0, atol=2e-2)
     torch.testing.assert_close(
         dq.double(), expected_dq, rtol=2e-2, atol=2e-2
@@ -383,7 +392,7 @@ def old_mix_vs_quadratic_KL(p_softmax, p_linear, logits_att, logits_lin):
 
 
 @pytest.mark.usefixtures('_isolate_diagnostics_and_assert_records')
-def test_one_sided_dp(device):
+def test_one_sided_dp(device, precision_policy):
     from tests.ops.auxiliary_reference import mix_vs_quadratic_KL
 
     case = f"one-sided-dp[{device}]"
@@ -420,6 +429,8 @@ def test_one_sided_dp(device):
         nonzero = pl.grad.flatten()[0].item() != 0.0
         record(case, f"{tag} dp_l finite+NONZERO at p_l=0", finite and nonzero,
                f"dp_l[0]={pl.grad.flatten()[0].item():.6e}")
+    for actual, target, base in zip(grads[torch.float64], (dp_s_closed, dp_l_closed), grads[torch.float32]):
+        precision_policy.assert_close(actual, target, baseline=base, kind="backward")
     check_close(case, "fp64 dp_l vs closed form", grads[torch.float64][1], dp_l_closed,
                 rtol=1e-12, atol=1e-15)
     check_close(case, "fp64 dp_s vs closed form", grads[torch.float64][0], dp_s_closed,
@@ -452,7 +463,7 @@ def test_one_sided_dp(device):
 
 
 @pytest.mark.usefixtures('_isolate_diagnostics_and_assert_records')
-def test_logit_space_router_vjp_survives_bf16_probability_saturation(device):
+def test_logit_space_router_vjp_survives_bf16_probability_saturation(device, precision_policy):
     """Opposed branch supports must not create an endpoint score VJP NaN."""
 
     from tests.ops.auxiliary_reference import mix_logits_vs_quadratic_KL
@@ -500,6 +511,11 @@ def test_logit_space_router_vjp_survives_bf16_probability_saturation(device):
     )
     loss64 = mix_logits_vs_quadratic_KL(z64, att.double(), lin.double())
     loss64.backward()
+    low_z = z.detach().float().requires_grad_()
+    low = mix_logits_vs_quadratic_KL(low_z, att, lin)
+    low_grad, = torch.autograd.grad(low, low_z)
+    precision_policy.assert_close(loss.double(), loss64, baseline=low, kind="forward")
+    precision_policy.assert_close(z.grad.double(), z64.grad, baseline=low_grad.to(z.dtype), kind="backward")
     check_close(case, "loss vs fp64", loss, loss64, rtol=2e-4, atol=1e-7)
     check_close(case, "dlogit vs fp64", z.grad, z64.grad, rtol=8e-3, atol=2e-5)
     print()
@@ -611,7 +627,7 @@ def test_full_path_matches_fp64_oracle(device, scenario):
 
 
 @pytest.mark.usefixtures('_isolate_diagnostics_and_assert_records')
-def test_all_absent_pure_softmax(device):
+def test_all_absent_pure_softmax(device, precision_policy):
     """A fully lin-absent batch (q_lin == 0 everywhere) must reduce to the
     PURE-SOFTMAX MIXTURE of the contract: mix_k = log(p_s) + la_k exactly
     (p_s still weights per key; the LIN TERM is the exact algebraic zero).
@@ -639,6 +655,10 @@ def test_all_absent_pure_softmax(device):
     mix = la + torch.log(rs)
     mix = mix - torch.logsumexp(mix, dim=2, keepdim=True)
     ref = (la.exp() * (la - mix)).sum(dim=2).mean()
+    la64 = att.double().log_softmax(dim=2)
+    mix64 = (la64 + rs.double().log()).log_softmax(dim=2)
+    oracle = (la64.exp() * (la64 - mix64)).sum(dim=2).mean()
+    precision_policy.assert_close(loss.double(), oracle, baseline=ref, kind="forward")
     check_close(case, "KL == pure-softmax-mixture ref", loss, ref)
     record(case, "dp_l == 0 EXACTLY by algebra", (pl.grad == 0).all().item(),
            f"max|dp_l|={pl.grad.abs().max().item():.3e}")

@@ -15,8 +15,9 @@ from tests.ops.test_logstate_decode_readout import _update32
     reason="Large-value prefill final-state mean exceeds the FP32 state bound",
     strict=False,
 )
+@pytest.mark.parametrize("feature_dtype", [torch.float32, torch.bfloat16])
 @torch.inference_mode()
-def test_large_value_prefill_final_state_mean(precision_policy):
+def test_large_value_prefill_final_state_mean(precision_policy, feature_dtype):
     shape = (1, 257, 4, 128)
     generator = torch.Generator(device="cuda").manual_seed(349)
     q = 0.3 * torch.randn(shape, device="cuda", generator=generator)
@@ -25,6 +26,7 @@ def test_large_value_prefill_final_state_mean(precision_policy):
     value = (value.float() * 2.0 ** 95).to(torch.bfloat16)
     gate = -0.1 * torch.rand(shape[:-1], device="cuda", generator=generator)
     route = torch.rand(shape[:-1], device="cuda", generator=generator) > 0.3
+    q, k = q.to(feature_dtype), k.to(feature_dtype)
     attention = torch.zeros_like(value)
     attention_log = torch.full(shape[:-1], -torch.inf, device="cuda")
     scale = shape[-1] ** -0.5
@@ -38,7 +40,7 @@ def test_large_value_prefill_final_state_mean(precision_policy):
 
 @pytest.mark.parametrize("width", [64, 128])
 @torch.inference_mode()
-def test_decode_state_against_fp32_reference(width, monkeypatch):
+def test_decode_state_against_fp32_reference(width, monkeypatch, precision_policy):
     class Captured(Exception):
         pass
 
@@ -68,5 +70,6 @@ def test_decode_state_against_fp32_reference(width, monkeypatch):
         inputs["linear_route"][:, 0, :, 0],
     )
     _, actual = fused_decode_step_logstate(**inputs)
-    for observed, expected in zip(actual, reference):
+    for observed, expected, kind in zip(actual, reference, ("state", "log")):
+        precision_policy.assert_close(observed.float(), expected.float(), kind=kind)
         torch.testing.assert_close(observed.float(), expected.float(), atol=2e-5, rtol=2e-5)

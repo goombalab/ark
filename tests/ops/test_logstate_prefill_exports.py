@@ -82,7 +82,7 @@ def test_inference_exports_follow_debug_mode(monkeypatch, debug, context):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 @pytest.mark.parametrize("debug", [False, True])
-@pytest.mark.parametrize("value_dtype", [torch.bfloat16, pytest.param(torch.float32, marks=pytest.mark.xfail(reason="FP32 values are outside the production mixed-precision regime"))])
+@pytest.mark.parametrize("value_dtype", [torch.bfloat16, torch.float32])
 def test_training_omits_unused_mean_and_preserves_backward(monkeypatch, debug, value_dtype):
     import importlib
     chunk = importlib.import_module("fla.ops.ark.log_state_recurrence.chunk")
@@ -114,7 +114,7 @@ def test_training_omits_unused_mean_and_preserves_backward(monkeypatch, debug, v
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 @pytest.mark.parametrize("compiled", [False, True])
-@pytest.mark.parametrize("value_dtype", [torch.bfloat16, pytest.param(torch.float32, marks=pytest.mark.xfail(reason="FP32 values are outside the production mixed-precision regime"))])
+@pytest.mark.parametrize("value_dtype", [torch.bfloat16, torch.float32])
 def test_prefill_compiled_autograd_contract(compiled, value_dtype):
     from fla.ops.ark.log_state_recurrence.chunk import normalized_ark_log_feature_prefill
     fn = normalized_ark_log_feature_prefill

@@ -15,7 +15,7 @@ from fla.ops.ark.packed_forgetting_attention.cache_packing import pack_prefill_c
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 @pytest.mark.parametrize("t", [0, 1, 17, 65, 513])
 @pytest.mark.parametrize("fraction", [0.0, 0.3, 1.0])
-def test_pack_metadata_outputs_and_gradients(t, fraction, ark_execution):
+def test_pack_metadata_outputs_and_gradients(t, fraction, ark_execution, precision_policy):
     torch.manual_seed(33)
     b, h, d = 2, 2, 7
     hq = 4
@@ -68,6 +68,7 @@ def test_pack_metadata_outputs_and_gradients(t, fraction, ark_execution):
         )
         expected = torch.autograd.grad((kr, vr, log, log[:, -1], lr), (k, v, log), g)
         for a, r in zip(actual, expected):
+            precision_policy.assert_close(a, r, kind="state")
             torch.testing.assert_close(a, r, rtol=1e-6, atol=1e-6)
 
 
@@ -221,7 +222,7 @@ def test_metadata_gradient_reference_precision_and_saved_indices(
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 @pytest.mark.parametrize("ordered", [False, True])
 @pytest.mark.parametrize("part", ["copy", "last", "packed", "all"])
-def test_metadata_second_derivative_and_destination_tail(ordered, part):
+def test_metadata_second_derivative_and_destination_tail(ordered, part, precision_policy):
     torch.manual_seed(9)
     b, t, s, h, hk = 1, 17, 23, 4, 2
     index = torch.randint(-1, t, (b, s, hk), device="cuda")
@@ -265,6 +266,7 @@ def test_metadata_second_derivative_and_destination_tail(ordered, part):
         if expected is None:
             assert actual is None
         else:
+            precision_policy.assert_close(actual, expected, kind="state")
             torch.testing.assert_close(actual, expected, atol=2e-11, rtol=2e-11)
 
 
@@ -336,7 +338,7 @@ def test_interleaved_disjoint_buffers_are_not_alias_fallback(monkeypatch):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
-def test_compile_gpu_gradients():
+def test_compile_gpu_gradients(precision_policy):
     def pack_loss(k, v, m):
         ko = torch.empty_like(k)
         vo = torch.empty_like(v)
@@ -381,6 +383,7 @@ def test_compile_gpu_gradients():
     actual = torch.autograd.grad(
         torch.compile(metadata_loss, fullgraph=True)(log, idx), log
     )[0]
+    precision_policy.assert_close(actual, expected, kind="state")
     torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-6)
 
 
@@ -442,7 +445,7 @@ def test_metadata_masked_nonfinite_and_cancellation(empty):
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 @pytest.mark.parametrize("which", ["key", "value", "metadata", "all"])
 @pytest.mark.parametrize("trainable", ["all", "kv", "log"])
-def test_fused_cache_pack_partial_gradients(which, trainable, monkeypatch):
+def test_fused_cache_pack_partial_gradients(which, trainable, monkeypatch, precision_policy):
     from fla.ops.ark.packed_forgetting_attention import cache_packing
     k = torch.randn(1, 7, 1, 3, device="cuda", requires_grad=trainable != "log")
     v = torch.randn(1, 7, 1, 5, device="cuda", requires_grad=trainable != "log")
@@ -468,6 +471,7 @@ def test_fused_cache_pack_partial_gradients(which, trainable, monkeypatch):
     loss = sum(terms) + sum(x.sum() * 0 for x in sources)
     expected = torch.autograd.grad(loss, sources)
     for a, b in zip(actual, expected):
+        precision_policy.assert_close(a, b, kind="state")
         torch.testing.assert_close(a, b, rtol=0, atol=1e-6)
     assert calls["kv"] == int(trainable != "log" and which in ("key", "value", "all"))
     assert calls["metadata"] == int(trainable != "kv" and which in ("metadata", "all"))

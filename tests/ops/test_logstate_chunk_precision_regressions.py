@@ -67,6 +67,7 @@ def _absent_packed_attention(
 
 
 def _assert_log_close(
+    precision_policy,
     actual: torch.Tensor,
     expected: torch.Tensor,
     *,
@@ -74,6 +75,7 @@ def _assert_log_close(
 ) -> None:
     actual64 = actual.detach().cpu().double()
     expected64 = expected.detach().cpu().double()
+    precision_policy.assert_close(actual64, expected64, kind="log")
     assert torch.equal(torch.isfinite(actual64), torch.isfinite(expected64))
     present = torch.isfinite(expected64)
     torch.testing.assert_close(
@@ -82,7 +84,7 @@ def _assert_log_close(
 
 
 @pytest.mark.parametrize("storage_dtype", [torch.bfloat16, torch.float32])
-def test_logstate_prefill_bf16_fp32_outputs_and_state_match_fp64(
+def test_logstate_prefill_bf16_fp32_outputs_and_state_match_fp64(precision_policy,
     storage_dtype: torch.dtype,
 ) -> None:
     """Supported BF16/FP32 output and canonical FP32 state track exact FP64."""
@@ -140,6 +142,9 @@ def test_logstate_prefill_bf16_fp32_outputs_and_state_match_fp64(
         output_final_state=True,
     )
 
+    from tests.ark_low_precision_baseline import eager_log_feature_prefill
+    low = eager_log_feature_prefill(q_log, k_log, value, raw_gate, route, attention_mean, attention_log, scale=scale)
+    precision_policy.assert_close(output.cpu().double(), reference.mean, baseline=low.cpu(), kind="forward")
     assert output.dtype == storage_dtype
     assert final_state.mean.dtype == torch.float32
     assert final_state.log_mass.dtype == torch.float32
@@ -154,20 +159,21 @@ def test_logstate_prefill_bf16_fp32_outputs_and_state_match_fp64(
         rtol=output_rtol,
         atol=output_atol,
     )
+    precision_policy.assert_close(final_state.mean.detach().cpu().double(), reference.final_state.mean, kind="state")
     torch.testing.assert_close(
         final_state.mean.detach().cpu().double(),
         reference.final_state.mean,
         rtol=4.0e-4,
         atol=4.0e-4,
     )
-    _assert_log_close(
+    _assert_log_close(precision_policy,
         final_state.log_mass,
         reference.final_state.log_mass,
         atol=8.0e-5,
     )
 
 
-def test_deep_empty_chunks_preserve_subnormal_log_history() -> None:
+def test_deep_empty_chunks_preserve_subnormal_log_history(precision_policy) -> None:
     """Eight empty chunks cannot erase a live FP32-subnormal source."""
 
     B, T, H, D, V = 1, 512, 1, 4, 4
@@ -230,20 +236,22 @@ def test_deep_empty_chunks_preserve_subnormal_log_history() -> None:
     assert torch.count_nonzero(internal_state.mean[..., 2:, :]) == 0
     assert torch.isfinite(linear_log).all()
     assert bool((linear_log[:, -1] < -2000.0).all())
+    precision_policy.assert_close(linear_mean.detach().cpu().double(), reference.mean, kind="state")
     torch.testing.assert_close(
         linear_mean.detach().cpu().double(),
         reference.mean,
         rtol=2.0e-5,
         atol=2.0e-5,
     )
-    _assert_log_close(linear_log, reference.log_mass, atol=5.0e-4)
+    _assert_log_close(precision_policy, linear_log, reference.log_mass, atol=5.0e-4)
+    precision_policy.assert_close(internal_state.mean.detach().cpu().double(), reference.final_state.mean, kind="state")
     torch.testing.assert_close(
         internal_state.mean.detach().cpu().double(),
         reference.final_state.mean,
         rtol=2.0e-5,
         atol=2.0e-5,
     )
-    _assert_log_close(
+    _assert_log_close(precision_policy,
         internal_state.log_mass,
         reference.final_state.log_mass,
         atol=5.0e-4,
@@ -269,7 +277,7 @@ def test_deep_empty_chunks_preserve_subnormal_log_history() -> None:
     assert torch.count_nonzero(value.grad).item() == 1
 
 
-def test_chunk_two_history_only_row_keeps_extreme_finite_log_mass() -> None:
+def test_chunk_two_history_only_row_keeps_extreme_finite_log_mass(precision_policy) -> None:
     """Chunk two begins from history even when its first source row is empty."""
 
     B, T, H, D, V = 1, 128, 1, 4, 4
@@ -334,19 +342,21 @@ def test_chunk_two_history_only_row_keeps_extreme_finite_log_mass() -> None:
     assert linear_log[0, token, 0] < -1200.0
     expected_boundary_log = source_log - 20.0 * 63
     expected_token_log = source_log - 20.0 * 64 + math.log(scale)
+    precision_policy.assert_close(boundary_log[0, boundary_index, 0, 0].double(), torch.tensor(expected_boundary_log, device='cuda', dtype=torch.float64), kind="log")
     torch.testing.assert_close(
         boundary_log[0, boundary_index, 0, 0].double(),
         torch.tensor(expected_boundary_log, device="cuda", dtype=torch.float64),
         rtol=0.0,
         atol=2.0e-4,
     )
+    precision_policy.assert_close(linear_log[0, token, 0].double(), torch.tensor(expected_token_log, device='cuda', dtype=torch.float64), kind="log")
     torch.testing.assert_close(
         linear_log[0, token, 0].double(),
         torch.tensor(expected_token_log, device="cuda", dtype=torch.float64),
         rtol=0.0,
         atol=2.0e-4,
     )
-    _assert_log_close(linear_log, reference.log_mass, atol=5.0e-4)
+    _assert_log_close(precision_policy, linear_log, reference.log_mass, atol=5.0e-4)
     torch.testing.assert_close(
         linear_mean[0, token],
         source_value.cuda().to(linear_mean.dtype).reshape(1, V),
@@ -365,7 +375,7 @@ def test_chunk_two_history_only_row_keeps_extreme_finite_log_mass() -> None:
         rtol=0.0,
         atol=0.0,
     )
-    _assert_log_close(
+    _assert_log_close(precision_policy,
         internal_state.log_mass,
         reference.final_state.log_mass,
         atol=5.0e-4,
@@ -385,7 +395,12 @@ def test_chunk_two_history_only_row_keeps_extreme_finite_log_mass() -> None:
     assert torch.count_nonzero(value.grad).item() == 1
 
 
-def test_task_shape_chunk_state_and_output_match_analytic_fp64() -> None:
+def test_task_shape_chunk_state_and_output_match_analytic_fp64(precision_policy) -> None:
+    for log_dtype in (torch.float32, torch.bfloat16):
+        _check_task_shape(precision_policy, log_dtype)
+
+
+def _check_task_shape(precision_policy, log_dtype):
     """The live 8K/D128/V128 GQA path retains H/O numerical coverage.
 
     The retired kernel test depended on a private capture and mixed numerical,
@@ -398,8 +413,8 @@ def test_task_shape_chunk_state_and_output_match_analytic_fp64() -> None:
     B, T, HS, HQ, D, V = 1, 8192, 4, 32, 128, 128
     group = HQ // HS
     scale = D**-0.5
-    q_log = torch.zeros((B, T, HQ, D), device="cuda", dtype=torch.float32)
-    k_log = torch.zeros((B, T, HS, D), device="cuda", dtype=torch.float32)
+    q_log = torch.zeros((B, T, HQ, D), device="cuda", dtype=log_dtype)
+    k_log = torch.zeros((B, T, HS, D), device="cuda", dtype=log_dtype)
     token = torch.arange(T, device="cuda", dtype=torch.float32)
     head = torch.arange(HS, device="cuda", dtype=torch.float32)
     lane = torch.arange(V, device="cuda", dtype=torch.float32)
@@ -441,6 +456,13 @@ def test_task_shape_chunk_state_and_output_match_analytic_fp64() -> None:
     expected_output = prefix_mean64[:, sample_tokens].repeat_interleave(
         group, dim=2
     )
+    # With uniform mass the eager result is a prefix mean, rounded on output.
+    prefix32 = value.float().cumsum(1) / torch.arange(
+        1, T + 1, device=value.device, dtype=torch.float32
+    ).view(1, T, 1, 1)
+    low = prefix32[:, sample_tokens.cuda()].repeat_interleave(group, dim=2).to(value.dtype)
+    precision_policy.assert_close(output_mean[:, sample_tokens.cuda()].detach().cpu().double(),
+                                  expected_output, baseline=low.cpu().double(), kind="forward")
     torch.testing.assert_close(
         output_mean[:, sample_tokens.cuda()].detach().cpu().double(),
         expected_output,
@@ -450,6 +472,7 @@ def test_task_shape_chunk_state_and_output_match_analytic_fp64() -> None:
     expected_output_log = torch.log(
         (sample_tokens.double() + 1.0) * D * scale
     ).reshape(1, -1, 1).expand(B, -1, HQ)
+    precision_policy.assert_close(output_log[:, sample_tokens.cuda()].detach().cpu().double(), expected_output_log, kind="log")
     torch.testing.assert_close(
         output_log[:, sample_tokens.cuda()].detach().cpu().double(),
         expected_output_log,
@@ -459,12 +482,14 @@ def test_task_shape_chunk_state_and_output_match_analytic_fp64() -> None:
 
     feature_samples = torch.tensor([0, D // 2, D - 1], dtype=torch.long)
     local_expected = value64.reshape(B, chunks, chunk_size, HS, V).mean(dim=2)
+    precision_policy.assert_close(local_mean[..., feature_samples.cuda(), :].detach().cpu().double(), local_expected[..., None, :].expand(-1, -1, -1, 3, -1), kind="state")
     torch.testing.assert_close(
         local_mean[..., feature_samples.cuda(), :].detach().cpu().double(),
         local_expected[..., None, :].expand(-1, -1, -1, 3, -1),
         rtol=4.0e-4,
         atol=4.0e-4,
     )
+    precision_policy.assert_close(local_log[..., feature_samples.cuda()].detach().cpu().double(), torch.full((B, chunks, HS, 3), math.log(float(chunk_size)), dtype=torch.float64), kind="log")
     torch.testing.assert_close(
         local_log[..., feature_samples.cuda()].detach().cpu().double(),
         torch.full((B, chunks, HS, 3), math.log(float(chunk_size)), dtype=torch.float64),
@@ -474,6 +499,7 @@ def test_task_shape_chunk_state_and_output_match_analytic_fp64() -> None:
 
     boundary_expected = torch.zeros((B, chunks, HS, V), dtype=torch.float64)
     boundary_expected[:, 1:] = prefix_mean64[:, chunk_size - 1:-1:chunk_size]
+    precision_policy.assert_close(boundary_mean[..., feature_samples.cuda(), :].detach().cpu().double(), boundary_expected[..., None, :].expand(-1, -1, -1, 3, -1), kind="state")
     torch.testing.assert_close(
         boundary_mean[..., feature_samples.cuda(), :].detach().cpu().double(),
         boundary_expected[..., None, :].expand(-1, -1, -1, 3, -1),
@@ -484,6 +510,7 @@ def test_task_shape_chunk_state_and_output_match_analytic_fp64() -> None:
     expected_boundary_log = torch.log(
         torch.arange(1, chunks, dtype=torch.float64) * chunk_size
     ).reshape(1, chunks - 1, 1, 1).expand(B, -1, HS, 3)
+    precision_policy.assert_close(boundary_log[:, 1:, :, feature_samples.cuda()].detach().cpu().double(), expected_boundary_log, kind="log")
     torch.testing.assert_close(
         boundary_log[:, 1:, :, feature_samples.cuda()]
         .detach()
@@ -493,6 +520,7 @@ def test_task_shape_chunk_state_and_output_match_analytic_fp64() -> None:
         rtol=0.0,
         atol=8.0e-5,
     )
+    precision_policy.assert_close(final_state.mean[..., feature_samples.cuda(), :].detach().cpu().double(), prefix_mean64[:, -1, :, None, :].expand(-1, -1, 3, -1), kind="state")
     torch.testing.assert_close(
         final_state.mean[..., feature_samples.cuda(), :]
         .detach()
@@ -502,6 +530,7 @@ def test_task_shape_chunk_state_and_output_match_analytic_fp64() -> None:
         rtol=4.0e-4,
         atol=4.0e-4,
     )
+    precision_policy.assert_close(final_state.log_mass[..., feature_samples.cuda()].detach().cpu().double(), torch.full((B, HS, 3), math.log(float(T)), dtype=torch.float64), kind="log")
     torch.testing.assert_close(
         final_state.log_mass[..., feature_samples.cuda()]
         .detach()
@@ -531,5 +560,5 @@ def test_bf16_readout_scale_is_causal(future, precision_policy):
     value[:, future] = 1e38
     after = readout()
     torch.testing.assert_close(after[:, :future], before[:, :future], rtol=0, atol=0)
-    precision_policy.assert_close(after[:, 0], value[:, 0], baseline=value[:, 0], kind="forward")
+    torch.testing.assert_close(after[:, 0], value[:, 0], rtol=0, atol=0)
     assert torch.equal(after[:, 0], value[:, 0])

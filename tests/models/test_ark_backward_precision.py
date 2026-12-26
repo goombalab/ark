@@ -71,7 +71,9 @@ def test_whole_model_attention_backward_budget(batch,tokens,precision_policy,mon
     actual_hidden,actual=snapshot(candidate,ids)
     del candidate
     baseline_model=make_model(batch,tokens,saturated=saturated)
-    baseline_hidden,baseline=snapshot(baseline_model,ids)
+    with monkeypatch.context() as patch:
+        install_attention_vjps(patch, eager=True)
+        baseline_hidden,baseline=snapshot(baseline_model,ids)
     del baseline_model
     reference_model=make_model(batch,tokens,saturated=saturated)
     with monkeypatch.context() as patch:
@@ -99,5 +101,5 @@ def test_checkpoint_preserves_forward_and_gradients(reentrant, precision_policy)
     )
     hidden, gradients = snapshot(checkpointed, ids)
     assert torch.equal(hidden, expected_hidden)
-    precision_policy.assert_close(gradients.double(), expected_gradients.double(), baseline=expected_gradients.double(), kind="backward")
+    torch.testing.assert_close(gradients.double(), expected_gradients.double(), rtol=0, atol=0)
     assert torch.equal(gradients, expected_gradients)

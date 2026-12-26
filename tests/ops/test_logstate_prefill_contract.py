@@ -46,7 +46,7 @@ def test_log_input_dtypes_preserved(
     [torch.bfloat16, torch.float16, torch.float32],
     ids=["bf16", "fp16", "fp32"],
 )
-def test_log_inputs_preserve_sub_bf16_precision(log_prefill, log_dtype):
+def test_log_inputs_preserve_sub_bf16_precision(log_prefill, log_dtype, precision_policy):
     """A BF16 downcast changes the scalar attention weight and its derivative."""
 
     def scalar(value, dtype):
@@ -74,6 +74,18 @@ def test_log_inputs_preserve_sub_bf16_precision(log_prefill, log_dtype):
 
     weight = torch.sigmoid(q_log.detach().double() + k_log.detach().double())
     derivative = weight * (1.0 - weight)
+    eager_weight = (q_log.detach().float() + k_log.detach().float()).sigmoid()
+    eager_derivative = eager_weight * (1 - eager_weight)
+    precision_policy.assert_close(output.double(), weight, baseline=eager_weight.to(value.dtype), kind="forward")
+    for actual, ref, low in (
+        (q_log.grad, derivative, eager_derivative),
+        (k_log.grad, derivative, eager_derivative),
+        (value.grad, weight, eager_weight),
+        (attention_mean.grad, 1 - weight, 1 - eager_weight),
+        (attention_log.grad, -derivative.squeeze(-1), -eager_derivative.squeeze(-1)),
+    ):
+        precision_policy.assert_close(actual.double(), ref, baseline=low.to(actual.dtype), kind="backward")
+    assert torch.count_nonzero(gate.grad) == 0
     torch.testing.assert_close(output, weight.to(torch.bfloat16), rtol=0, atol=0)
     torch.testing.assert_close(
         state.log_mass,
@@ -162,6 +174,8 @@ def test_log_prefill_stream_consistency_at_structural_zeros(
         stream=torch.cuda.Stream(),
     )
     _assert_close(streamed, reference)
+    for name in reference:
+        assert torch.equal(streamed[name], reference[name]), name
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
@@ -225,7 +239,7 @@ def test_unsupported_architecture_rejected_before_launch(monkeypatch):
 @pytest.mark.parametrize('log_dtype', [torch.float16, torch.bfloat16, torch.float32])
 @pytest.mark.parametrize('value_dtype', [
     torch.bfloat16,
-    pytest.param(torch.float32, marks=pytest.mark.xfail(reason="FP32 values are outside the production mixed-precision regime")),
+    torch.float32,
 ])
 def test_public_matrix_forward_backward_and_compile(log_dtype, value_dtype):
     args = _inputs('cuda', dtype=value_dtype)
@@ -432,6 +446,7 @@ def test_fused_logstate_rejects_nonfinite_bf16_storage_output(monkeypatch, requi
     ],
 )
 def test_fused_logstate_routed_gqa_matches_independent_fp64_autograd(
+    precision_policy,
     feature_dtype,
     value_dtype,
 ):
@@ -509,6 +524,14 @@ def test_fused_logstate_routed_gqa_matches_independent_fp64_autograd(
     torch.sum(reference * upstream.double()).backward()
     expected = (q64.grad, k64.grad, v64.grad, gate64.grad, attention_mean64.grad, attention_log64.grad)
 
+    from tests.ark_low_precision_baseline import eager_log_feature_prefill
+    low_inputs = tuple(x.detach().requires_grad_() for x in (q, k, v, raw_gate, attention_mean, attention_log))
+    low = eager_log_feature_prefill(low_inputs[0].float().log(), low_inputs[1].float().log(),
+                                   *low_inputs[2:4], route, *low_inputs[4:], scale=scale)
+    low_grads = torch.autograd.grad(low, low_inputs, upstream)
+    precision_policy.assert_close(output.double(), reference, baseline=low, kind="forward")
+    for got, want, base in zip(actual, expected, low_grads):
+        precision_policy.assert_close(got.double(), want, baseline=base, kind="backward")
     torch.testing.assert_close(output.double(), reference, rtol=2e-2, atol=2e-2)
     assert torch.equal(k.grad[~route], torch.zeros_like(k.grad[~route]))
     assert torch.equal(v.grad[~route], torch.zeros_like(v.grad[~route]))
@@ -574,9 +597,7 @@ def test_fused_logstate_mixed_fp32_features_bf16_values():
 @pytest.mark.parametrize('sequence', [1, 70, 193])
 @pytest.mark.parametrize('coordinates', ['ordinary', 'extreme-log'])
 @pytest.mark.parametrize("value_dtype", [
-    pytest.param(torch.float32, marks=pytest.mark.xfail(
-        reason="FP32 value inputs are outside the BF16 production path", strict=False,
-    )),
+    torch.float32,
     torch.bfloat16,
 ])
 def test_logstate_prefill_fp32_forward_and_gradients_match_independent_oracle(precision_policy, sequence, coordinates, value_dtype):
@@ -592,9 +613,7 @@ def test_logstate_prefill_fp32_forward_and_gradients_match_independent_oracle(pr
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 @pytest.mark.parametrize('mode', ['reset', 'constant', 'empty', 'absent', 'extreme'])
 @pytest.mark.parametrize("value_dtype", [
-    pytest.param(torch.float32, marks=pytest.mark.xfail(
-        reason="FP32 value inputs are outside the BF16 production path", strict=False,
-    )),
+    torch.float32,
     torch.bfloat16,
 ])
 def test_fp32_matrix_edge_values_and_gradients(precision_policy, mode, value_dtype):
