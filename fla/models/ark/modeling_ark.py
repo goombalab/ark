@@ -393,7 +393,7 @@ class ArkModel(ArkPreTrainedModel):
         if torch.distributed.is_initialized():
             deficit_stats = torch.stack((
                 deficit_sum,
-                deficit_sum.new_tensor(float(deficit_count)),
+                deficit_sum.new_full((), float(deficit_count)),
             ))
             torch.distributed.all_reduce(deficit_stats, op=torch.distributed.ReduceOp.SUM)
             deficit_sum, global_count = deficit_stats.unbind()
