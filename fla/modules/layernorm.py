@@ -265,7 +265,7 @@ def layer_norm_fwd_kernel(
 
 # Warp count changes the reduction tree. Select it deterministically from
 # padded width in layer_norm_fwd, rather than from noisy autotune timings.
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=["res", "y"])
 def layer_norm_fwd_kernel1(
     x,  # pointer to the input
     y,  # pointer to the output
@@ -490,6 +490,7 @@ def layer_norm_bwd_kernel1(
     RECOMPUTE_OUTPUT: tl.constexpr,
     INPUT_HEADS: tl.constexpr = 1,
     INPUT_TOKEN_STRIDE: tl.constexpr = 0,
+    UNFUSED_ADD: tl.constexpr = False,
 ):
     i_s = tl.program_id(0)
     i_g, i_sg = i_s // GS, i_s % GS
@@ -544,7 +545,13 @@ def layer_norm_bwd_kernel1(
                 b_dx = (b_wdy - b_xhat * b_c1) * b_rstd
             if HAS_DRESIDUAL:
                 b_dres = tl.load(dres + i_t * D + o_d, mask=mask, other=0).to(tl.float32)
-                b_dx += b_dres
+                if UNFUSED_ADD:
+                    # Match a separate residual add after rounding the norm gradient.
+                    b_dx = tl.inline_asm_elementwise(
+                        "add.rn.f32 $0, $1, $2;", "=f,f,f", [b_dx, b_dres], tl.float32, True, 1,
+                    )
+                else:
+                    b_dx += b_dres
             # Write dx
             b_dx = tl.cast(b_dx, dtype=dx.dtype.element_ty, fp_downcast_rounding='rtne')
             if STORE_DRESIDUAL:
@@ -596,7 +603,7 @@ def layer_norm_fwd(
     num_groups: int = 1,
     workspace: NormalizationWorkspace = None,
 ):
-    if residual is not None:
+    if residual is not None and residual_dtype is None:
         residual_dtype = residual.dtype
     T, D, G = *x.shape, num_groups
     if residual is not None:
@@ -699,6 +706,7 @@ def layer_norm_bwd(
     compute_weight_grad: bool = True,
     compute_bias_grad: bool = True,
     eps: float = None,
+    unfused_add: bool = False,
 ):
     T, D = dy.shape
     G = num_groups
@@ -790,6 +798,7 @@ def layer_norm_bwd(
             BD=BD,
             GS=GS,
             IS_RMS_NORM=is_rms_norm,
+            UNFUSED_ADD=unfused_add,
             HAS_DRESIDUAL=dres is not None,
             STORE_DRESIDUAL=dres_in is not None,
             HAS_WEIGHT=weight is not None,

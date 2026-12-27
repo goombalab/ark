@@ -71,12 +71,10 @@ def _query_offset(q):
 
 
 @triton.jit
-def _causal_factors(Q, K, Route, Gate, E, base, h, qi, kj,
-                    HQ: tl.constexpr, HS: tl.constexpr, D: tl.constexpr):
+def _causal_keys(K, Route, Gate, E, base, sh, kj, HS: tl.constexpr, D: tl.constexpr):
     # A strictly lower rectangle sees the entire key tile after its last
     # reset. Include decay through that tile's end before choosing scales.
     # The remaining decay is common to all its keys for each query.
-    sh = h // (HQ // HS)
     i = tl.arange(0, 16)
     d = tl.arange(0, max(16, triton.next_power_of_2(D)))
     key = (base + kj * 16 + i) * HS + sh
@@ -89,9 +87,6 @@ def _causal_factors(Q, K, Route, Gate, E, base, h, qi, kj,
     shifted = k + decay[:, None]
     km = tl.max(shifted, 0)
     center = tl.where(km == -float("inf"), 0., km)
-    row = (base + qi * 16 + i) * HQ + h
-    q = tl.load(Q + row[:, None] * D + d[None, :], d[None, :] < D, -float("inf")).to(tl.float32)
-    q = q - _query_offset(q)[:, None] + km[None, :]
     delta = shifted - center[None, :]
     # Recover decay lost to rounding when a large key cancels its query.
     # Recenter before exponentiation so even a large residual cannot overflow.
@@ -101,32 +96,54 @@ def _causal_factors(Q, K, Route, Gate, E, base, h, qi, kj,
     peak = tl.max(delta, 0)
     adjustment = tl.where(peak == -float("inf"), 0., peak)
     delta -= adjustment[None, :]
-    q += adjustment[None, :]
     # Peel off the common factor of each key after centering. The
     # readout applies the decay directly to avoid a rounded log sum.
     peak_key = tl.max(delta, 1)
     key_shift = tl.where(peak_key == -float("inf"), 0., peak_key)
     kp = libdevice.exp(delta - key_shift[:, None]) * _MASS_SCALE
+    return kp, km, adjustment, active, key_shift - decay
+
+
+@triton.jit
+def _causal_queries(Q, base, h, qi, km, adjustment, HQ: tl.constexpr, D: tl.constexpr):
+    i = tl.arange(0, 16)
+    d = tl.arange(0, max(16, triton.next_power_of_2(D)))
+    row = (base + qi * 16 + i) * HQ + h
+    q = tl.load(Q + row[:, None] * D + d[None, :], d[None, :] < D, -float("inf")).to(tl.float32)
+    q = q - _query_offset(q)[:, None] + km[None, :]
+    q += adjustment[None, :]
     qm = tl.max(q, 1)
     qp = libdevice.exp(q - tl.where(qm == -float("inf"), 0., qm)[:, None])
-    return qp, kp, qm, active, key_shift - decay
+    return qp, qm
+
+
+@triton.jit
+def _causal_factors(Q, K, Route, Gate, E, base, h, qi, kj,
+                    HQ: tl.constexpr, HS: tl.constexpr, D: tl.constexpr):
+    kp, km, adjustment, active, shift = _causal_keys(K, Route, Gate, E, base, h // (HQ // HS), kj, HS, D)
+    qp, qm = _causal_queries(Q, base, h, qi, km, adjustment, HQ, D)
+    return qp, kp, qm, active, shift
 
 
 @triton.jit(do_not_specialize=["T"])
 def _lower_scores(Q, K, Route, Gate, E, Scores, T, HQ: tl.constexpr, HS: tl.constexpr, D: tl.constexpr, BT: tl.constexpr):
-    tile, chunk, bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    kj, chunk, bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    if kj >= BT // 16 - 1:
+        return
     base = (bh // HQ).to(tl.int64) * T + chunk * BT
     h = bh % HQ
-    # Invert the triangular tile index, skipping the diagonal.
-    qi = ((1. + tl.sqrt(1. + 8. * tile)) * 0.5).to(tl.int32)
-    kj = tile - qi * (qi - 1) // 2
-    q, k, shift, _, key_shift = _causal_factors(Q, K, Route, Gate, E, base, h, qi, kj, HQ, HS, D)
-    precision: tl.constexpr = "ieee" if Q.dtype.element_ty == tl.float32 else "tf32x3"
-    mass = tl.dot(q, tl.trans(k), input_precision=precision)
-    log = tl.where(mass > 0, shift[:, None] + (libdevice.log(mass / _MASS_SCALE) + key_shift[None, :]), -float("inf"))
-    t, j = qi * 16 + tl.arange(0, 16), kj * 16 + tl.arange(0, 16)
-    tl.store(Scores + ((base + t[:, None]) * HQ + h) * BT + j[None, :], log)
-    tl.store(Scores + ((base + j[:, None]) * HQ + h) * BT + t[None, :], -float("inf"))
+    # Every later query tile uses the same centered keys and decay factors.
+    k, km, adjustment, _, key_shift = _causal_keys(
+        K, Route, Gate, E, base, h // (HQ // HS), kj, HS, D,
+    )
+    for qi in tl.range(kj + 1, BT // 16, num_stages=1):
+        q, shift = _causal_queries(Q, base, h, qi, km, adjustment, HQ, D)
+        precision: tl.constexpr = "ieee" if Q.dtype.element_ty == tl.float32 else "tf32x3"
+        mass = tl.dot(q, tl.trans(k), input_precision=precision)
+        log = tl.where(mass > 0, shift[:, None] + (libdevice.log(mass / _MASS_SCALE) + key_shift[None, :]), -float("inf"))
+        t, j = qi * 16 + tl.arange(0, 16), kj * 16 + tl.arange(0, 16)
+        tl.store(Scores + ((base + t[:, None]) * HQ + h) * BT + j[None, :], log)
+        tl.store(Scores + ((base + j[:, None]) * HQ + h) * BT + t[None, :], -float("inf"))
 
 
 @triton.jit(do_not_specialize=["T"])
@@ -172,7 +189,7 @@ def _log_scores(q, k, route, gates, epoch, chunk_size):
     block = 8
     tiles = chunk_size // 16
     grid = (4 * tiles, tokens // chunk_size, batch * heads)
-    _lower_scores[(tiles * (tiles - 1) // 2, *grid[1:])](
+    _lower_scores[(tiles - 1, *grid[1:])](
         q, k, route, gates, epoch, scores, tokens, heads, k.shape[2], features, chunk_size,
         num_warps=max(1, features // 64),
     )
@@ -322,7 +339,13 @@ def chunk_log_state_fwd_o(
         blended = torch.empty(output_shape, device=q.device, dtype=output_dtype)
 
     # Bound shared memory for wide FP32 state and query descriptors.
-    query_tile = 64
+    # For the FP32 attention output used by AMP training, four warps
+    # process 32 rows with less cross-warp communication.
+    half_tile = (
+        features == values == 64 and q.dtype == value.dtype == torch.bfloat16
+        and blended is not None and blended.dtype == torch.float32
+    )
+    query_tile = 32 if half_tile else 64
     value_tile = min(64 if features > 128 else 128, values)
     query_view = TensorDescriptor.from_tensor(q, [1, query_tile, 1, features])
     state_view = TensorDescriptor.from_tensor(mean, [1, 1, 1, features, value_tile])
@@ -334,6 +357,6 @@ def chunk_log_state_fwd_o(
         attention_mean, attention_log_mass, blended, tokens,
         query_heads, state_heads, features, values, chunk_size, query_tile,
         value_tile, math.log(scale),
-        query_view, state_view, num_warps=8 if features >= 64 else 4, num_stages=1,
+        query_view, state_view, num_warps=8 if features >= 64 and not half_tile else 4, num_stages=1,
     )
     return out, log_mass, blended

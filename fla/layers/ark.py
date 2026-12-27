@@ -293,6 +293,8 @@ class Ark(nn.Module):
         norm_workspace=None,
         prefill_q_pos_start: Optional[torch.Tensor] = None,
         aux_loss_state=None,
+        prepared_projections=None,
+        fuse_output=False,
         **kwargs: Unpack[Dict],
     ) -> Tuple[
         torch.Tensor,
@@ -325,7 +327,9 @@ class Ark(nn.Module):
             output_attentions=output_attentions,
             kwargs=kwargs,
         )
-        projected = project_ark(self, hidden_states, is_decode=is_decode)
+        projected = prepared_projections
+        if projected is None:
+            projected = project_ark(self, hidden_states, is_decode=is_decode)
         load_output_weights_early = (
             is_decode
             and not (self.use_output_gate or self.use_output_norm)
@@ -344,16 +348,20 @@ class Ark(nn.Module):
             assert projected.output_gate is not None, "output gating requires a projected gate"
             gate = projected.output_gate.unflatten(-1, (self.num_heads, self.head_v_dim))
 
-        if self.use_output_norm:
-            if gate is None:
-                output = self.o_norm(output, workspace=norm_workspace)
-            else:
-                output = rms_norm_with_projected_gate(self.o_norm, output, gate)
-        elif gate is not None:
-            output = output * F.silu(gate)
+        if fuse_output:
+            from fla.ops.ark.training import project_output
+            output = project_output(self, output, gate)
+        else:
+            if self.use_output_norm:
+                if gate is None:
+                    output = self.o_norm(output, workspace=norm_workspace)
+                else:
+                    output = rms_norm_with_projected_gate(self.o_norm, output, gate)
+            elif gate is not None:
+                output = output * F.silu(gate)
 
-        output = output.flatten(-2)
-        output = self.o_proj(output, load_weights_early=load_output_weights_early)["output"]
+            output = output.flatten(-2)
+            output = self.o_proj(output, load_weights_early=load_output_weights_early)["output"]
         return output, result.attentions, past_key_values, result.aux_losses
 
 

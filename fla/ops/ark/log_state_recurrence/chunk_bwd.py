@@ -246,10 +246,18 @@ def chunk_log_state_gla_bwd(
             num_warps=min(8, max(1, triton.next_power_of_2(D) // 32)),
             enable_fp_fusion=False,
         )
+        factors = None
+        if need_q:
+            tiles = B * N * HS * 3
+            factors = q.new_empty((tiles, 19, D), dtype=torch.float32)
+            kernels._query_key_factors_kernel[(tiles,)](
+                k, route, gate, e, factors, T, HS, D, num_warps=min(8, max(1, D // 64)),
+            )
         for is_query, dest in ((True, dq if need_q else None), (False, kp)):
             if dest is not None:
-                kernels._lower_dqk[(3, N, B * HQ)](
-                    q, k, route, gate, e, s, dest, T, HQ, HS, D, is_query,
+                # Adjacent chunks reuse the same head layout within each triangular tile.
+                kernels._lower_dqk[(N, B * HQ, 3)](
+                    q, k, route, gate, e, factors if is_query else None, s, dest, T, HQ, HS, D, is_query,
                     num_warps=min(8, max(1, D // 64)), num_stages=1,
                 )
     dvs = None

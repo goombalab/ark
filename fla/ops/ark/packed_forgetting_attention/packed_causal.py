@@ -358,6 +358,7 @@ def _packed_attention_fwd_launch_meta(
     single_tile_keys=None,
     compact_registers=None,
     small_training=False,
+    save_normalization=False,
 ):
     """Resolve the complete forward tile before building the launch grid."""
     if profile is None:
@@ -383,7 +384,12 @@ def _packed_attention_fwd_launch_meta(
         if reuse and query_length is not None and batch_heads is not None:
             reuse = batch_heads * host_cdiv(query_length, 128) > _packed_attention_sm_count(device)
         stages = 2 if dtype == torch.bfloat16 and block_d == block_dv == 128 else 3
-        tile = (128 if reuse else 64), 64, 4, stages
+        # Keeping the FP32 attention mean live for backward spills registers
+        # on a four-warp 128-row tile. Share it across eight warps instead.
+        if reuse and save_normalization and profile == "H100":
+            tile = 128, 64, 8, 2
+        else:
+            tile = (128 if reuse else 64), 64, 4, stages
     q, k, warps, stages = tile
     meta = dict(BLOCK_Q=q, BLOCK_K=k, BLOCK_D=block_d, BLOCK_DV=block_dv,
                 num_warps=warps, num_stages=stages)
@@ -1934,6 +1940,7 @@ def _launch_packed_attention_forward(
     meta = _packed_attention_fwd_launch_meta(
         query_length=T_q, batch_heads=BH, device=device, profile=profile,
         block_d=BLOCK_D, block_dv=BLOCK_DV, dtype=Q.dtype,
+        save_normalization=save_normalization,
         compact_registers=registers, single_tile_keys=T_k if single_tile else None,
         small_training=(
             save_normalization and not has_logf and T_q >= 8192 and T_k <= 128
