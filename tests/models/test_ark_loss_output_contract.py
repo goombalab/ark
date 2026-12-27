@@ -95,8 +95,7 @@ def test_criterion_survives_mode_switches(first_training, fused, compiled, fixed
         with torch.autocast("cuda", dtype=torch.bfloat16):
             actual = actual_forward(ids)
             expected = expected_forward(ids)
-        precision_policy.assert_close(actual.double(), expected.double(),
-                                      baseline=expected.double(), kind="forward")
+        torch.testing.assert_close(actual.double(), expected.double(), rtol=0, atol=0)
         assert model.cross_entropy is criteria[0]
         assert model.linear_cross_entropy is criteria[1]
 

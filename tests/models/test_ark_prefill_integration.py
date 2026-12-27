@@ -17,7 +17,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA requ
 @pytest.mark.parametrize("length", [1, 65])
 @pytest.mark.parametrize("checkpoint", [None, False, True])
 def test_shared_offsets_match_local_offsets_and_survive_other_forwards(
-    monkeypatch, length, checkpoint
+    monkeypatch, length, checkpoint, precision_policy
 ):
     torch.manual_seed(17)
     config = _small_config("1+elu", num_hidden_layers=2)
@@ -71,6 +71,7 @@ def test_shared_offsets_match_local_offsets_and_survive_other_forwards(
             assert grads.keys() == reference[1].keys()
             for name, grad in grads.items():
                 # Tight FP32 backward comparison; independent launches contain atomics.
+                precision_policy.assert_close(grad, reference[1][name], kind="state")
                 torch.testing.assert_close(
                     grad, reference[1][name], rtol=1e-4, atol=1e-5, msg=name
                 )

@@ -582,15 +582,14 @@ def _qk_norm_forward(eps, rms, tile, warps, feature_map, args, *, need_stats, re
 
 @triton.jit
 def _normalization_sum(values, D: tl.constexpr, BC: tl.constexpr):
-    if D > 1 and D <= 64:
-        col = tl.arange(0, BC)
-        for step in tl.static_range(6):
-            if (BC >> (step + 1)) != 0:
-                partner = col ^ (BC >> (step + 1))
-                indices = tl.broadcast_to(partner[None, :], values.shape)
-                values += tl.gather(values, indices, 1)
-        return tl.sum(tl.where(col[None, :] == 0, values, 0.0), 1)
-    return tl.sum(values, 1)
+    # Fold the two halves in the original butterfly order, keeping only
+    # the first copy of each partial sum.
+    if BC > 1 and BC <= 64:
+        halves = tl.reshape(values, (values.shape[0], 2, BC // 2))
+        a, b = tl.split(tl.permute(halves, (0, 2, 1)))
+        return _normalization_sum(a + b, D, BC // 2)
+    else:
+        return tl.sum(values, 1)
 
 
 @triton.jit

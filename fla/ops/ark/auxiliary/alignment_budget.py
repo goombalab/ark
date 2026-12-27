@@ -33,9 +33,9 @@ from fla.ops.ark.auxiliary.positive_feature_log_dot import _is_h100
 from fla.utils import host_cdiv, host_next_power_of_2
 
 import torch
-import torch.nn.functional as F
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 # The eps-free contract has no floor and no clamp: the former _TINY and
 # _CLAMP_MIN constants are deleted (contract: configs/tests referencing them
@@ -51,6 +51,34 @@ _NEG_INF = tl.constexpr(float("-inf"))
 
 
 @triton.jit
+def _normalizer_exp(delta, dtype: tl.constexpr):
+    # Keep the fast FP32 exponential for BF16 dot products. FP32 inputs
+    # require the full-accuracy exponential for small KL differences.
+    if dtype == tl.bfloat16:
+        return tl.exp(delta)
+    return libdevice.exp(delta)
+
+
+@triton.jit
+def _mixture_gradient(la, mix, normalizer, mass, w, sigma, valid):
+    # Compute mass * sigma - w without subtracting near-equal probabilities.
+    delta = mix - la - normalizer[:, None]
+    difference = tl.where(
+        mix - normalizer[:, None] >= la,
+        -sigma * libdevice.expm1(tl.minimum(-delta, 0.)),
+        w * libdevice.expm1(tl.minimum(delta, 0.)),
+    )
+    return tl.where(valid, tl.fma(mass[:, None] - 1., sigma, difference), 0.)
+
+
+@triton.jit
+def _budget_derivative(z, upstream):
+    # sigmoid(z) * sigmoid(-z) without rounding both probabilities.
+    tail = libdevice.exp(-tl.abs(z))
+    return libdevice.div_rn(upstream * tail, (1. + tail) * (1. + tail))
+
+
+@triton.jit
 def _aux_mix_tile(
     att_full, lin_full,
     rz_bh_ptr, sz_t,
@@ -62,7 +90,7 @@ def _aux_mix_tile(
     """Per-key max-shift mixture for one tile (eps-free contract; module
     docstring and fla/models/ark/ark_aux_loss.py).
 
-    Returns (la, ll, att_w, lin_w, mass, valid, mix_raw, ps, pl, z):
+    Returns (la, ll, att_w, lin_w, mass, valid, mix_raw, ps, pl, z, log_ratio):
       la, ll   normalized branch log-probs, full range (fp32; -inf at masked
                keys and absent lin mass; ll forced to -inf for rows with no
                lin mass anywhere, the has_lin gate on LSEl == -inf).
@@ -73,6 +101,7 @@ def _aux_mix_tile(
       mix_raw  m + log(mass) at valid keys, -inf elsewhere.
       ps, pl are FP32 router probabilities for backward.
       z is the raw router logit for the hard budget comparison.
+      log_ratio is la - mix_raw, retaining the small branch.
     """
     t_off = t0 + tl.arange(0, TB)
     tmask = t_off < T
@@ -91,13 +120,15 @@ def _aux_mix_tile(
     lin_branch = ll + log_pl[None, :]
     m = tl.maximum(att_branch, lin_branch)
     m_safe = tl.where(m > _NEG_INF, m, 0.0)
-    att_w = tl.exp(att_branch - m_safe)
-    lin_w = tl.exp(lin_branch - m_safe)
+    att_w = libdevice.exp(att_branch - m_safe)
+    lin_w = libdevice.exp(lin_branch - m_safe)
     mass = att_w + lin_w
-    ps = tl.exp(log_ps)
-    pl = tl.exp(log_pl)
+    ps = libdevice.exp(log_ps)
+    pl = libdevice.exp(log_pl)
     valid = mass > 0.0
-    mix_raw = tl.where(valid, m_safe + tl.log(mass), _NEG_INF)
+    mix_raw = tl.where(valid, m_safe + libdevice.log1p(tl.minimum(att_w, lin_w)), _NEG_INF)
+    # Subtract the shared scale before adding the smaller branch.
+    ratio = (la - m_safe) - libdevice.log1p(tl.minimum(att_w, lin_w))
     return (
         la,
         ll,
@@ -109,6 +140,7 @@ def _aux_mix_tile(
         ps,
         pl,
         z,
+        ratio,
     )
 
 
@@ -246,7 +278,7 @@ def _aux_logits_tile_one_group(
             lacc = tl.gather(lacc, tl.broadcast_to(tl.arange(0, ROW_TILE)[:, None], (ROW_TILE, TB)), 0)
         v = lacc * LS
         gate_lin = v > 0.0
-        linlog = tl.where(gate_lin, tl.log(v), _NEG_INF)
+        linlog = tl.where(gate_lin, libdevice.log(v), _NEG_INF)
 
     fdense = tl.load(
         f_b_ptr + t_off[None, :] * sf_t + hq_sf,
@@ -356,7 +388,7 @@ def _fused_aux_v2_fwd_kernel(
         )
         ta = tl.max(att_full, axis=1)
         m_new = tl.maximum(m_a, ta)
-        s_a = s_a * tl.exp(m_a - m_new) + tl.sum(tl.exp(att_full - m_new[:, None]), axis=1)
+        s_a = s_a * _normalizer_exp(m_a - m_new, q_ptr.dtype.element_ty) + tl.sum(_normalizer_exp(att_full - m_new[:, None], q_ptr.dtype.element_ty), axis=1)
         m_a = m_new
         tlin = tl.max(lin_full, axis=1)
         m_new = tl.maximum(m_l, tlin)
@@ -365,16 +397,16 @@ def _fused_aux_v2_fwd_kernel(
         # LSE_lin == -inf, the has_lin gate of the eps-free contract.  (The
         # att LSE needs no guard: every row sees the always-valid t == 0 key
         # in its first tile, so m_a is finite from tile 0.)
-        l_scale = tl.where(m_new > _NEG_INF, tl.exp(m_l - m_new), 0.0)
+        l_scale = tl.where(m_new > _NEG_INF, _normalizer_exp(m_l - m_new, q_ptr.dtype.element_ty), 0.0)
         s_l = s_l * l_scale + tl.sum(
-            tl.where(m_new[:, None] > _NEG_INF, tl.exp(lin_full - m_new[:, None]), 0.0),
+            tl.where(m_new[:, None] > _NEG_INF, _normalizer_exp(lin_full - m_new[:, None], q_ptr.dtype.element_ty), 0.0),
             axis=1,
         )
         m_l = m_new
     # Normalize with separate maximum/log-sum components. Rounding their
     # sum first loses small residuals that matter for the scalar KL loss.
-    log_sa = tl.log(s_a)
-    log_sl = tl.log(tl.where(s_l > 0.0, s_l, 1.0))
+    log_sa = libdevice.log(s_a)
+    log_sl = libdevice.log(tl.where(s_l > 0.0, s_l, 1.0))
     LSEa = m_a + log_sa
     LSEl = m_l + log_sl  # exactly -inf when linear mass is absent
 
@@ -405,6 +437,7 @@ def _fused_aux_v2_fwd_kernel(
             _,
             _,
             z,
+            ratio,
         ) = _aux_mix_tile(
             att_full,
             lin_full,
@@ -426,24 +459,24 @@ def _fused_aux_v2_fwd_kernel(
         )
         # valid already excludes masked keys and padding columns; sums run
         # over valid keys only (eager per-key has-mass exclusion).
-        w = tl.where(valid, tl.exp(la), 0.0)
-        a_acc += tl.sum(tl.where(valid, w * (la - mix_raw), 0.0), axis=1)
+        w = tl.where(valid, libdevice.exp(la), 0.0)
+        a_acc += tl.sum(tl.where(valid, w * ratio, 0.0), axis=1)
         sq_acc += tl.sum(w, axis=1)
         tz = tl.max(mix_raw, axis=1)
         m_new = tl.maximum(m_z, tz)
         # Guard the online update for all-invalid tiles (mix_raw == -inf).
-        z_scale = tl.where(m_new > _NEG_INF, tl.exp(m_z - m_new), 0.0)
+        z_scale = tl.where(m_new > _NEG_INF, _normalizer_exp(m_z - m_new, q_ptr.dtype.element_ty), 0.0)
         s_z = s_z * z_scale + tl.sum(
-            tl.where(m_new[:, None] > _NEG_INF, tl.exp(mix_raw - m_new[:, None]), 0.0),
+            tl.where(m_new[:, None] > _NEG_INF, _normalizer_exp(mix_raw - m_new[:, None], q_ptr.dtype.element_ty), 0.0),
             axis=1,
         )
         m_z = m_new
-    Z = m_z + tl.log(s_z)
+    Z = m_z + libdevice.log(s_z)
 
     out_off = b * so_b + qrow * so_q + h * so_h + group * so_g
     # Empty rows: Z == -inf with a_acc == sq_acc == 0 -> exact-0 KL row.
     Z_safe = tl.where(Z > _NEG_INF, Z, 0.0)
-    tl.store(klout_ptr + out_off, a_acc + Z_safe * sq_acc, mask=row_mask)
+    tl.store(klout_ptr + out_off, tl.fma(Z_safe, sq_acc, a_acc), mask=row_mask)
     tl.store(lsea_ptr + out_off, LSEa, mask=row_mask)
     tl.store(lsel_ptr + out_off, LSEl, mask=row_mask)
     tl.store(lsem_ptr + out_off, Z, mask=row_mask)
@@ -547,7 +580,7 @@ def _fused_aux_v2_bwd_kernel(
                 t0, T, SQRT_D, LS,
                 LOG_INPUT, GROUP, D, DBLK, DL, DLBLK, TB,
             )
-            la, ll, att_w, lin_w, mass, valid, mix_raw, ps, pl, _ = _aux_mix_tile(
+            la, ll, att_w, lin_w, mass, valid, mix_raw, ps, pl, z, _ = _aux_mix_tile(
                 att_full,
                 lin_full,
                 rz_bh,
@@ -562,11 +595,11 @@ def _fused_aux_v2_bwd_kernel(
             # gated on valid (mass > 0); invalid keys have w == sigma == 0 and
             # alpha/beta forced to an exact 0 (mix' is a constant -inf there, so
             # no gradient flows by definition of the masked limit).
-            w = tl.where(valid, tl.exp(la), 0.0)
-            sigma = tl.where(valid, tl.exp(mix_raw - Z[:, None]), 0.0)
-            Gt = Sq[:, None] * sigma - w
-            alpha = tl.where(valid, att_w / mass, 0.0)
-            beta = tl.where(valid, lin_w / mass, 0.0)
+            w = tl.where(valid, libdevice.exp(la), 0.0)
+            sigma = tl.where(valid, libdevice.exp(mix_raw - Z[:, None]), 0.0)
+            Gt = _mixture_gradient(la, mix_raw, Z, Sq, w, sigma, valid)
+            alpha = tl.where(valid, libdevice.div_rn(att_w, mass), 0.0)
+            beta = tl.where(valid, libdevice.div_rn(lin_w, mass), 0.0)
             s_a += tl.sum(Gt * alpha, axis=1)
             s_l += tl.sum(Gt * beta, axis=1)
 
@@ -586,7 +619,7 @@ def _fused_aux_v2_bwd_kernel(
             t0, T, SQRT_D, LS,
             LOG_INPUT, GROUP, D, DBLK, DL, DLBLK, TB,
         )
-        la, ll, att_w, lin_w, mass, valid, mix_raw, ps, pl, _ = _aux_mix_tile(
+        la, ll, att_w, lin_w, mass, valid, mix_raw, ps, pl, z, _ = _aux_mix_tile(
             att_full,
             lin_full,
             rz_bh,
@@ -600,11 +633,11 @@ def _fused_aux_v2_bwd_kernel(
         t_off = t0 + tl.arange(0, TB)
         tmask1 = t_off < T
         tmask = tmask1[None, :]
-        w = tl.where(valid, tl.exp(la), 0.0)
-        sigma = tl.where(valid, tl.exp(mix_raw - Z[:, None]), 0.0)
-        Gt = Sq[:, None] * sigma - w
-        alpha = tl.where(valid, att_w / mass, 0.0)
-        beta = tl.where(valid, lin_w / mass, 0.0)
+        w = tl.where(valid, libdevice.exp(la), 0.0)
+        sigma = tl.where(valid, libdevice.exp(mix_raw - Z[:, None]), 0.0)
+        Gt = _mixture_gradient(la, mix_raw, Z, Sq, w, sigma, valid)
+        alpha = tl.where(valid, libdevice.div_rn(att_w, mass), 0.0)
+        beta = tl.where(valid, libdevice.div_rn(lin_w, mass), 0.0)
         E = Gt * alpha
         F = Gt * beta
 
@@ -637,11 +670,10 @@ def _fused_aux_v2_bwd_kernel(
                 ) + sdz
             if G == 1 or GROUP == G - 1:
                 # The budget STE soft path is 1-sigmoid(z), whose derivative
-                # is exactly -p*(1-p).  Both factors come from stable
-                # log-sigmoid weights above.
+                # is exactly -p*(1-p).
                 tl.store(
                     drs_ptr + drs_off,
-                    sdz_total - tl.load(gls_ptr + b) * ps * pl,
+                    sdz_total - _budget_derivative(z, tl.load(gls_ptr + b)),
                     mask=tmask1,
                 )
             else:
@@ -654,8 +686,8 @@ def _fused_aux_v2_bwd_kernel(
         if INPUT_GRADS:
             # --- logits grads (full-range la/ll; exact 0 at -inf, no clamp
             # gates) ---
-            pi = tl.where(tmask, tl.exp(la), 0.0)
-            rho = tl.where(tmask, tl.exp(ll), 0.0)
+            pi = tl.where(tmask, libdevice.exp(la), 0.0)
+            rho = tl.where(tmask, libdevice.exp(ll), 0.0)
             gatt = tl.where(rv, c[:, None] * (E - pi * s_a[:, None]), 0.0)
             glin = tl.where(rv, c[:, None] * (F - rho * s_l[:, None]), 0.0)
 
@@ -862,10 +894,7 @@ def _fused_aux_group_finalize(
     head = x % HKV
     budget = tl.load(GLS + batch, mask, 0.0)
     z = tl.load(RZ + batch * sz_b + time * sz_t + head * sz_h, mask, 0.0).to(tl.float32)
-    log_ps, log_pl = logsigmoid_triton(z, return_pair=True)
-    ps = tl.exp(log_ps)
-    pl = tl.exp(log_pl)
-    out = psum - budget * ps * pl
+    out = psum - _budget_derivative(z, budget)
     tl.store(DRS + x, out, mask)
 
 
@@ -1067,6 +1096,14 @@ def _alignment_setup(ctx, inputs, output):
     ctx.set_materialize_grads(False)
 
 
+def _budget_logit_gradient(router_logits, grad_linear_sum):
+    # Match _budget_derivative even when the KL cotangent is omitted.
+    tail = torch.exp(-router_logits.float().abs())
+    upstream = grad_linear_sum.float().neg().view(router_logits.shape[0], 1, 1)
+    denominator = (1. + tail).square()
+    return (upstream * tail / denominator).to(router_logits.dtype)
+
+
 def _fused_aux_v2_backward(
     ctx, grad_kl, grad_lse_att, grad_lse_lin, grad_lse_mix, grad_sq, grad_linear_sum,
 ):
@@ -1078,16 +1115,7 @@ def _fused_aux_v2_backward(
     ) = ctx.saved_tensors
     B = router_logits.shape[0]
     if grad_kl is None:
-        probability_product = torch.exp(
-            F.logsigmoid(router_logits.float())
-            + F.logsigmoid(-router_logits.float())
-        )
-        drz = (
-            grad_linear_sum.to(torch.float32)
-            .neg()
-            .view(B, 1, 1)
-            * probability_product
-        ).to(router_logits.dtype)
+        drz = _budget_logit_gradient(router_logits, grad_linear_sum)
         return (
             None, None, None, None, None, drz, None, None, None
         )
@@ -1248,9 +1276,12 @@ def _fused_aux_log_v2_backward(
     ) = ctx.saved_tensors
     B = router_logits.shape[0]
     if grad_kl is None:
-        # Reuse the same router VJP arithmetic as the joint-output backward.
-        # Only materialize this consumed cotangent, never saved-output metadata.
-        grad_kl = torch.zeros(ctx.kl_shape, device=q.device, dtype=torch.float32)
+        # The budget depends only on logits. Preserve materialized zero
+        # gradients for the unused differentiable inputs of the log operator.
+        dz = _budget_logit_gradient(router_logits, grad_linear_sum)
+        zeros = tuple(torch.zeros_like(x) if need else None for x, need in
+                      zip((q, k, linear_logits, logf_cumsum), ctx.needs_input_grad[:4]))
+        return (*zeros, dz, None, None, None)
     input_grads = any(ctx.needs_input_grad[:4])
     gls = grad_linear_sum
     if gls is None:

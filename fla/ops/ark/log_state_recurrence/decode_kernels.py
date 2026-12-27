@@ -20,7 +20,7 @@ _MAX_DECAY_CORRECTION = tl.constexpr(2.0 ** -12)
 
 # Below this probability, scale up by one FP32 significand width to keep
 # low BF16 components from flushing to zero in the tensor-core product.
-_SMALL_PROBABILITY_THRESHOLD = tl.constexpr(2.0 ** -100)
+_SMALL_PROBABILITY_THRESHOLD = tl.constexpr(2.0 ** -96)
 _SMALL_PROBABILITY_SCALE = tl.constexpr(2.0 ** 24)
 _SMALL_PROBABILITY_INV_SCALE = tl.constexpr(2.0 ** -24)
 
@@ -37,20 +37,14 @@ def _safe_mean_interpolation(dominant, other, probability):
 
 
 @triton.jit
-def _bf16_truncate(x):
-    # Keep the top eight significand bits exactly (no rounding), so the
-    # three-term split below represents an FP32 value without residual.
-    return (x.to(tl.int32, bitcast=True) & -65536).to(tl.float32, bitcast=True)
-
-
-@triton.jit
-def _three_term_product(probability, value):
-    # Exact split: 8 + 8 + 8 significand bits cover the FP32 probability, and
-    # individual normal-range BF16 products fit FP32; accumulation still rounds.
-    # The caller scales exponent bands to avoid subnormal split components.
-    hi = _bf16_truncate(probability)
+def _three_term_product(probability, value, delta):
+    # Correct exp rounding in the existing low components of the normal band.
+    hi = probability.to(tl.bfloat16).to(tl.float32)
     rem = probability - hi
-    mid = _bf16_truncate(rem)
+    if delta is not None:
+        error = tl.where(probability > 0., delta - libdevice.log(probability), 0.)
+        rem = tl.fma(probability, error, rem)
+    mid = rem.to(tl.bfloat16).to(tl.float32)
     lo = rem - mid
     return (tl.dot(hi.to(tl.bfloat16), value)
             + tl.dot(mid.to(tl.bfloat16), value)
@@ -117,7 +111,7 @@ def _grouped_retained_scan_tile(
     p = tl.where(vm,libdevice.exp(logits-tl.where(mc>-float('inf'),mc,0.)[:,None]),0.)
     if VALUE_BF16:
         p = p * libdevice.exp(decay_error)
-        # Tensor-core contraction with an exact three-term split of
+        # Tensor-core contraction with a three-term split of
         # the FP32 probability. Split the exponent range so tensor
         # cores never flush a component of a small probability that
         # multiplies a large finite V. Contract both bands on every tile.
@@ -128,8 +122,9 @@ def _grouped_retained_scan_tile(
             args=[tl.where(large, 0., p), _SMALL_PROBABILITY_SCALE],
             dtype=tl.float32, is_pure=True, pack=1)
         vb16 = vb.to(tl.bfloat16)
-        product = _three_term_product(p_large, vb16)
-        product = product + _three_term_product(p_small, vb16) * _SMALL_PROBABILITY_INV_SCALE
+        delta = logits - tl.where(mc > -float("inf"), mc, 0.)[:, None] + decay_error
+        product = _three_term_product(p_large, vb16, delta)
+        product = product + _three_term_product(p_small, vb16, None) * _SMALL_PROBABILITY_INV_SCALE
     else:
         product = tl.dot(p, vb, input_precision="ieee")
     acc = acc*alpha[:,None] + product*beta[:,None]
@@ -536,6 +531,8 @@ def _grouped_recurrent_update_readout(
     maxes = tl.full((Q,), -float("inf"), tl.float32)
     masses = tl.zeros((Q,), tl.float32)
     accumulators = tl.zeros((Q, BV), tl.float32)
+    lower_mean = tl.full((BV,), float("inf"), tl.float32)
+    upper_mean = tl.full((BV,), -float("inf"), tl.float32)
     # Evaluate log coefficients in a one-dimensional layout before broadcasting
     # into the mean/readout tile. This avoids repeating libdevice math in the
     # value lanes. Bound the live coefficient vector independently of K.
@@ -608,10 +605,14 @@ def _grouped_recurrent_update_readout(
                 tl.store(final_log + b*s_final_log_b + h*s_final_log_h + o_k*s_final_log_k,
                          updated_log,mask=m_k)
             mean = updated_mean
+            # A positive weighted average cannot leave the range of its
+            # operands. Clamp rounding drift even when all rows are equal.
+            lower_mean = tl.minimum(lower_mean, tl.min(tl.where(m_kv, mean, float("inf")), 0))
+            upper_mean = tl.maximum(upper_mean, tl.max(tl.where(m_kv, mean, -float("inf")), 0))
             ql = tl.load(q_log + b*s_q_log_b + (h*G+oq[:,None])*s_q_log_h + o_k[None,:]*s_q_log_k,
                          mask=(oq[:,None]<G)&m_k[None,:],other=-float("inf")).to(tl.float32)
             present = (oq[:,None]<G)&m_k[None,:] & (ql>-float("inf")) & (ql<float("inf")) & state_present[None,:]
-            leaf = tl.where(present,updated_log[None,:]+ql+tl.full((), log_linear_scale, tl.float32),-float("inf"))
+            leaf = tl.where(present,updated_log[None,:]+ql,-float("inf"))
             bm = tl.max(leaf,1)
             any_present = tl.max(present.to(tl.int32),1) != 0
             safe = tl.where(any_present,bm,0.)
@@ -627,6 +628,7 @@ def _grouped_recurrent_update_readout(
             masses = masses*prev + block_mass*curr
             accumulators = accumulators*prev[:,None] + block_acc*curr[:,None]
             maxes = nm
+    maxes += tl.full((), log_linear_scale, tl.float32)
     if WAIT_FOR_SCAN:
         tl.extra.cuda.gdc_wait()
     # Merge all query rows together instead of extracting and reducing each row.
@@ -693,10 +695,13 @@ def _grouped_recurrent_update_readout(
     has_attention = (attention_max > -float("inf")) & (attention_max < float("inf")) & (attention_mass > 0.) & (attention_mass < float("inf"))
     attention_valid &= has_attention | ((attention_max == -float("inf")) & (attention_mass == 0.))
     safe_attention = tl.where(has_attention,attention_mass,1.)
-    attention_mean = tl.where(has_attention[:,None],attention_acc/safe_attention[:,None],0.)
+    attention_mean = tl.where(has_attention[:,None],attention_acc / safe_attention[:,None],0.)
     has_linear = (maxes > -float("inf")) & (maxes < float("inf")) & (masses > 0.) & (masses < float("inf"))
     safe_linear = tl.where(has_linear,masses,1.)
-    linear_mean = tl.where(has_linear[:,None],accumulators/safe_linear[:,None],0.)
+    mean = accumulators / safe_linear[:, None]
+    bounded = tl.clamp(mean, lower_mean[None, :], upper_mean[None, :])
+    mean = tl.where(tl.abs(mean) < float("inf"), bounded, mean)
+    linear_mean = tl.where(has_linear[:, None], mean, 0.)
     both = has_attention & has_linear
     mx = tl.where(both,tl.maximum(maxes,attention_max),0.)
     if SHARE_BLEND_STATISTICS:
@@ -709,10 +714,17 @@ def _grouped_recurrent_update_readout(
     else:
         linear_exp = libdevice.exp((tl.where(both,maxes,0.)-mx)*0.5)
         retained_exp = libdevice.exp((tl.where(both,attention_max,0.)-mx)*0.5)
-    linear_mass = (tl.where(both,masses,0.)*linear_exp)*linear_exp
-    retained_mass = (tl.where(both,attention_mass,0.)*retained_exp)*retained_exp
+    # Keep both scaled masses normal even when the final probability is subnormal.
+    linear_exp *= 2. ** 12
+    retained_exp *= 2. ** 12
+    linear_mass = tl.where(both,masses,0.)*(linear_exp*linear_exp)
+    retained_mass = tl.where(both,attention_mass,0.)*(retained_exp*retained_exp)
     denominator = tl.where(both,linear_mass+retained_mass,1.)
-    probability = tl.minimum(linear_mass,retained_mass)/denominator
+    probability = tl.inline_asm_elementwise(
+        "div.rn.f32 $0, $1, $2;", constraints="=f,f,f",
+        args=[tl.minimum(linear_mass, retained_mass), denominator],
+        dtype=tl.float32, is_pure=True, pack=1,
+    )
     linear_dominant = linear_mass >= retained_mass
     dominant = tl.where(linear_dominant[:,None],linear_mean,attention_mean)
     other = tl.where(linear_dominant[:,None],attention_mean,linear_mean)

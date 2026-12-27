@@ -176,7 +176,7 @@ def test_linear_tuple_precision_option(output_fp32, precision_policy):
     actual = torch.autograd.grad(outputs, leaves, incoming)
     baseline = torch.autograd.grad(singles, leaves, incoming)
     for got, expected in zip(actual, baseline):
-        precision_policy.assert_close(got, expected, baseline=expected, kind="backward")
+        torch.testing.assert_close(got, expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("hook_name", ["q_feature_preactivation", "q_feature_preactivation.0", "q_feature_preactivation.1"])
@@ -198,7 +198,7 @@ def test_owned_lora_hooks_run_once(hook_name):
         expected = _ordinary_qkv(reference, x)
         assert len(calls) == 2
         for a, b in zip(actual[:5], expected):
-            torch.testing.assert_close(a, b)
+            torch.testing.assert_close(a, b, rtol=0, atol=0)
     finally:
         handle.remove()
         ref_handle.remove()

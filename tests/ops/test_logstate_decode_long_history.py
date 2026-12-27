@@ -3,6 +3,7 @@
 import importlib
 
 import pytest
+from tests.ops.ark_decode_test_helpers import eager_decode
 import torch
 
 from fla.ops.ark.log_state_recurrence.decode import _fused_decode_step_logstate
@@ -160,13 +161,15 @@ def test_compact_long_scan_precision_and_resources(monkeypatch, batch, heads, wi
                                   a['q_pos_start'][:, None].expand(-1, heads),
                                   a['logf_cumsum'].repeat_interleave(heads // 4, -1),
                                   a['logk_buf'], a['n_valid'], a['attention_scale'])
+        eager = eager_decode(dict(a, initial_state=old))
         baseline, _ = mod.fused_decode_step_logstate(**dict(a, initial_state=old))
         output, state = mod.fused_decode_step_logstate(**a, inplace_state=True, log_mass_scratch=scratch)
         torch.testing.assert_close(scratch, old.log_mass, rtol=0, atol=0)
         policy = precision_policy
+        precision_policy.assert_close(output[:, 0].double(), expected, kind="forward", baseline=eager)
         policy.assert_close(output[:, 0].double(), expected, kind='forward', baseline=baseline[:, 0].double())
         policy.assert_close(state_comparison_value(state.mean, expected_state.mean), expected_state.mean, kind='state')
-        torch.testing.assert_close(state_comparison_value(state.log_mass, expected_state.log_mass), expected_state.log_mass, rtol=2e-5, atol=2e-5)
+        precision_policy.assert_close(state_comparison_value(state.log_mass, expected_state.log_mass), expected_state.log_mass, kind="log")
     if torch.cuda.get_device_capability() == (9, 0):
         assert all(k.n_spills == 0 for k in kernels), 'Long-history grouped scan unexpectedly spills'
 
@@ -210,13 +213,14 @@ def test_long_scan_history_and_head_imbalance(
             **a, inplace_state=True, log_mass_scratch=scratch)
         # Independent FP64 oracle rounded only at the output is a stronger
         # low-precision baseline than rounding its intermediate contractions.
+        eager = eager_decode(dict(a, initial_state=old))
         rounded_reference = expected.to(dtype).double()
         policy = precision_policy
+        precision_policy.assert_close(out[:, 0].double(), expected, kind="forward", baseline=eager)
         policy.assert_close(out[:,0].double(), expected, kind='forward',
                             baseline=rounded_reference)
         policy.assert_close(state_comparison_value(state.mean, expected_state.mean), expected_state.mean, kind='state')
-        torch.testing.assert_close(state_comparison_value(state.log_mass, expected_state.log_mass), expected_state.log_mass,
-                                   rtol=2e-5, atol=2e-5)
+        precision_policy.assert_close(state_comparison_value(state.log_mass, expected_state.log_mass), expected_state.log_mass, kind="log")
         torch.testing.assert_close(scratch, old.log_mass, rtol=0, atol=0)
 
 
@@ -271,11 +275,13 @@ def test_long_scan_non_power_of_two_kv_heads(dtype, lengths, precision_policy, s
         a['q_pos_start'][:, None].expand(-1, 12),
         a['logf_cumsum'].repeat_interleave(4, -1), a['logk_buf'],
         a['n_valid'], a['attention_scale'])
+    eager = eager_decode(dict(a, initial_state=old))
     baseline, _ = mod.fused_decode_step_logstate(**dict(a, initial_state=old))
     scratch = torch.full_like(old.log_mass, float('nan'))
     output, state = mod.fused_decode_step_logstate(
         **a, inplace_state=True, log_mass_scratch=scratch)
     torch.testing.assert_close(scratch, old.log_mass, rtol=0, atol=0)
+    precision_policy.assert_close(output[:, 0].double(), expected, kind="forward", baseline=eager)
     precision_policy.assert_close(output[:, 0].double(), expected, kind='forward',
                                   baseline=baseline[:, 0].double())
     precision_policy.assert_close(state_comparison_value(state.mean, expected_state.mean), expected_state.mean, kind='state')
@@ -314,6 +320,7 @@ def test_retained_partition_cap_graph_boundaries(monkeypatch,batch,heads,width,c
         old=LogArkState(*(x.clone() for x in a['initial_state']))
         expected_state=_update_state_oracle(old,a['k_feature_log'][:,0],a['v_linear'][:,0],a['logf_linear'][:,0],a['linear_route'][:,0,:,0])
         expected=_decode_oracle(a['q_feature_log'][:,0],expected_state,a['linear_scale'],a['q_attn'][:,0],a['k_buf'],a['v_buf'],a['key_idx'],a['q_pos_start'][:,None].expand(-1,heads),a['logf_cumsum'].repeat_interleave(heads//4,-1),a['logk_buf'],a['n_valid'],a['attention_scale'])
+        eager = eager_decode(dict(a, initial_state=old))
         baseline,_=mod.fused_decode_step_logstate(**dict(a,initial_state=old))
         for key in ('m_part','l_part','acc_part'):buffers[key].fill_(float('nan'))
         buffers['split_counts'].fill_(-1);scratch.fill_(float('nan'));out.fill_(float('nan'))
@@ -328,9 +335,10 @@ def test_retained_partition_cap_graph_boundaries(monkeypatch,batch,heads,width,c
         assert torch.all(buffers['split_counts']>=1)
         torch.testing.assert_close(scratch,old.log_mass,rtol=0,atol=0)
         policy=precision_policy
+        precision_policy.assert_close(out[:, 0].double(), expected, kind="forward", baseline=eager)
         policy.assert_close(out[:,0].double(),expected,kind='forward',baseline=baseline[:,0].double())
         policy.assert_close(state_comparison_value(state.mean, expected_state.mean),expected_state.mean,kind='state')
-        torch.testing.assert_close(state_comparison_value(state.log_mass, expected_state.log_mass),expected_state.log_mass,rtol=2e-5,atol=2e-5)
+        precision_policy.assert_close(state_comparison_value(state.log_mass, expected_state.log_mass), expected_state.log_mass, kind="log")
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
@@ -346,12 +354,14 @@ def test_retained_partition_cap_unequal_groups(dtype, precision_policy, state_dt
         old=LogArkState(*(x.clone() for x in a['initial_state']))
         expected_state=_update_state_oracle(old,a['k_feature_log'][:,0],a['v_linear'][:,0],a['logf_linear'][:,0],a['linear_route'][:,0,:,0])
         expected=_decode_oracle(a['q_feature_log'][:,0],expected_state,a['linear_scale'],a['q_attn'][:,0],a['k_buf'],a['v_buf'],a['key_idx'],a['q_pos_start'][:,None].expand(-1,6),a['logf_cumsum'].repeat_interleave(2,-1),a['logk_buf'],a['n_valid'],a['attention_scale'])
+        eager = eager_decode(dict(a, initial_state=old))
         baseline,_=mod.fused_decode_step_logstate(**dict(a,initial_state=old))
         out,state=mod.fused_decode_step_logstate(**a,inplace_state=True,log_mass_scratch=scratch)
         policy=precision_policy
+        precision_policy.assert_close(out[:, 0].double(), expected, kind="forward", baseline=eager)
         policy.assert_close(out[:,0].double(),expected,kind='forward',baseline=baseline[:,0].double())
         policy.assert_close(state_comparison_value(state.mean, expected_state.mean),expected_state.mean,kind='state')
-        torch.testing.assert_close(state_comparison_value(state.log_mass, expected_state.log_mass),expected_state.log_mass,rtol=2e-5,atol=2e-5)
+        precision_policy.assert_close(state_comparison_value(state.log_mass, expected_state.log_mass), expected_state.log_mass, kind="log")
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')

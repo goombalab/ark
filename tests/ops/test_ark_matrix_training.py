@@ -88,6 +88,15 @@ def test_matrix_prefill_forward_and_gradients_match_oracle(T, HQ, HS, D, V, mode
     if mode == "absent":
         q[..., ::3] = -torch.inf
         k[..., ::3] = -torch.inf
+    # Keep the original FP32 coordinates as a separate stress test.
+    grad = torch.randn(B, T, HQ, V, device=v.device, dtype=v.dtype)
+    for dtype in (torch.float32, torch.bfloat16):
+        _check_matrix_values(q.to(dtype), k.to(dtype), v, g, r, tm, tl, grad, precision_policy)
+
+
+def _check_matrix_values(q, k, v, g, r, tm, tl, grad, precision_policy):
+    T = q.shape[1]
+    value_dtype = v.dtype
     vals = (q, k, v, g, tm, tl)
     scale = 0.125
 
@@ -96,7 +105,6 @@ def test_matrix_prefill_forward_and_gradients_match_oracle(T, HQ, HS, D, V, mode
 
     xs = leaves()
     actual = Matrix.apply(*xs[:4], r, *xs[4:], scale)
-    grad = torch.randn_like(actual)
     ag = torch.autograd.grad(actual, xs, grad)
     assert actual.dtype == value_dtype
     assert all(a.dtype == x.dtype for a, x in zip(ag, xs))
@@ -107,6 +115,8 @@ def test_matrix_prefill_forward_and_gradients_match_oracle(T, HQ, HS, D, V, mode
     bs = leaves()
     base = eager_log_feature_prefill(*bs[:4], r, *bs[4:], scale=scale)
     bg = torch.autograd.grad(base, bs, grad)
+    assert base.dtype == grad.dtype == actual.dtype
+    assert all(a.dtype == b.dtype == x.dtype for a, b, x in zip(ag, bg, xs))
     # Required final-state writes are part of the forward contract.
     padded, _ = _pad_final_chunk(q, k, v, g, r, tm, tl)
     state = fwd(*padded[:5], scale=scale).final_state
@@ -193,7 +203,7 @@ def test_matrix_prefill_forward_and_gradients_match_oracle_across_head_groups(B,
     "T,tail,gap,coordinate",
     [(64, 1, 40.0, "token"), (128, 64, 20.0, "final"), (64, 33, 40.0, "final")],
 )
-def test_matrix_prefill_preserves_sub_ulp_mass_tail(T, tail, gap, coordinate):
+def test_matrix_prefill_preserves_sub_ulp_mass_tail(T, tail, gap, coordinate, precision_policy):
     q = torch.zeros((1, T, 1, 1), device="cuda")
     k = torch.full_like(q, -torch.inf)
     k[:, 0] = 0.0
@@ -210,6 +220,7 @@ def test_matrix_prefill_preserves_sub_ulp_mass_tail(T, tail, gap, coordinate):
         torch.exp(torch.tensor(-gap, device="cuda", dtype=torch.float64))
     )
     assert actual.item() > 0.0, (actual.item(), expected.item())
+    precision_policy.assert_close(actual.double(), expected, kind="log")
     torch.testing.assert_close(actual.double(), expected, rtol=2e-6, atol=0.0)
 
 
@@ -239,13 +250,17 @@ def test_matrix_prefill_gradients_preserve_compensating_scales(value_scale, grad
     route[:, 7] = False
     attention = torch.zeros(B, T, HQ, V, device="cuda")
     log = torch.full((B, T, HQ), -torch.inf, device="cuda")
-    source = (q, k, value, gate, attention, log)
+    cot = torch.zeros_like(attention, dtype=torch.bfloat16)
+    cot[:, -1] = (torch.randn(B, HQ, V, device="cuda") * grad_scale).bfloat16()
+    for dtype in (torch.float32, torch.bfloat16):
+        source = (q.to(dtype), k.to(dtype), value, gate, attention, log)
+        _check_compensating_scales(source, route, cot, precision_policy)
 
+
+def _check_compensating_scales(source, route, cot, precision_policy):
     def leaves(dtype=None):
         return tuple(x.detach().to(dtype or x.dtype).requires_grad_() for x in source)
 
-    cot = torch.zeros_like(attention, dtype=torch.bfloat16)
-    cot[:, -1] = (torch.randn(B, HQ, V, device="cuda") * grad_scale).bfloat16()
     xs = leaves()
     actual = Matrix.apply(*xs[:4], route, *xs[4:], 0.125)
     ag = torch.autograd.grad(actual, xs, cot)

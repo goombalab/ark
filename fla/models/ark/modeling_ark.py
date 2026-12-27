@@ -17,6 +17,7 @@ from transformers.utils import logging
 from fla.layers.ark import Ark
 from fla.models.ark.configuration_ark import ArkConfig
 from fla.ops.ark.attention import enable_eager_cuda_launchers
+from fla.ops.ark.training import ResidualPair, project_mlp, project_residual, supports_training_fusion
 from fla.models.ark.ark_cache import StaticArkCache
 from fla.models.ark.ark_aux_loss import AuxLossForward
 from fla.modules import FusedCrossEntropyLoss, FusedLinearCrossEntropyLoss
@@ -147,11 +148,20 @@ class ArkBlock(nn.Module):
         prefill_q_pos_start: Optional[torch.Tensor] = None,
         **kwargs: Unpack[Dict]
     ) -> ArkBlockOutput:
-        residual = hidden_states
-        hidden_states = (
-            self.attn_norm(hidden_states, workspace=norm_workspace)
-            if self.config.fuse_norm else self.attn_norm(hidden_states)
-        )
+        fused = kwargs.pop("fuse_projections", False)
+        defer_add = kwargs.pop("defer_residual", False)
+        if isinstance(hidden_states, ResidualPair):
+            residual, projections = project_residual(self.attn, self.attn_norm, hidden_states)
+            kwargs["prepared_projections"] = projections
+            hidden_states = residual
+        else:
+            residual = hidden_states
+            hidden_states = (
+                self.attn_norm(hidden_states, workspace=norm_workspace)
+                if self.config.fuse_norm else self.attn_norm(hidden_states)
+            )
+        if fused:
+            kwargs["fuse_output"] = True
         hidden_states, attentions, past_key_values, aux_losses = self.attn(
             hidden_states=hidden_states,
             attention_mask=attention_mask,
@@ -164,14 +174,16 @@ class ArkBlock(nn.Module):
             **kwargs
         )
         
-        if self.config.fuse_norm:
-            hidden_states, residual = self.mlp_norm(hidden_states, residual, True, workspace=norm_workspace)
+        if fused:
+            residual, hidden_states = project_mlp(self.mlp, self.mlp_norm, hidden_states, residual)
         else:
-            hidden_states = residual + hidden_states
-            residual = hidden_states
-            hidden_states = self.mlp_norm(hidden_states)
-        hidden_states = self.mlp(hidden_states, **kwargs)
-        hidden_states = residual + hidden_states
+            if self.config.fuse_norm:
+                hidden_states, residual = self.mlp_norm(hidden_states, residual, True, workspace=norm_workspace)
+            else:
+                residual = residual + hidden_states
+                hidden_states = self.mlp_norm(residual)
+            hidden_states = self.mlp(hidden_states, **kwargs)
+        hidden_states = ResidualPair(residual, hidden_states) if defer_add else residual + hidden_states
 
         return ArkBlockOutput(
             hidden_states=hidden_states,
@@ -329,7 +341,6 @@ class ArkModel(ArkPreTrainedModel):
             torch.zeros((), dtype=torch.bool),
             persistent=True,
         )
-        self._budget_deficit_ema_initialized_py = False
         # Transient dual-update state. Gradient accumulation can span several
         # forwards, so collect their deficits and let Flame identify the final
         # microbatch. This is intentionally absent from checkpoints, which are
@@ -349,11 +360,6 @@ class ArkModel(ArkPreTrainedModel):
 
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
         result = super().load_state_dict(state_dict, strict=strict, assign=assign)
-        # Keep the persistent checkpoint buffer, but avoid a per-step device->host
-        # sync from bool(tensor) in the hot training path.
-        self._budget_deficit_ema_initialized_py = bool(
-            self.budget_deficit_ema_initialized.detach().cpu().item()
-        )
         self._budget_deficit_accum_sum = None
         self._budget_deficit_accum_count = 0
         return result
@@ -399,12 +405,14 @@ class ArkModel(ArkPreTrainedModel):
         self._budget_deficit_accum_count = 0
 
         momentum = float(self.config.budget_deficit_ema_momentum)
-        if self._budget_deficit_ema_initialized_py:
-            new_ema = momentum * self.budget_deficit_ema + (1.0 - momentum) * signed_deficit
-        else:
-            new_ema = signed_deficit
-            self.budget_deficit_ema_initialized.fill_(True)
-            self._budget_deficit_ema_initialized_py = True
+        # CUDA graph replay must read the current initialization flag, including
+        # after restoring a checkpoint or undoing capture-time warmup.
+        new_ema = torch.where(
+            self.budget_deficit_ema_initialized,
+            momentum * self.budget_deficit_ema + (1.0 - momentum) * signed_deficit,
+            signed_deficit,
+        )
+        self.budget_deficit_ema_initialized.fill_(True)
         self.budget_deficit_ema.copy_(new_ema)
 
         updated = (
@@ -519,7 +527,15 @@ class ArkModel(ArkPreTrainedModel):
             output_attentions=output_attentions,
             gradient_checkpointing=self.gradient_checkpointing,
         ):
+            fuse_projections = (
+                not use_cache and not output_attentions and not output_hidden_states
+                and not self.gradient_checkpointing and attention_mask is None
+                and supports_training_fusion(self, hidden_states)
+            )
             for layer in self.layers:
+                if fuse_projections:
+                    kwargs["fuse_projections"] = True
+                    kwargs["defer_residual"] = layer is not self.layers[-1]
                 if output_hidden_states:
                     all_hidden_states += (hidden_states,)
 
@@ -749,7 +765,9 @@ class ArkForCausalLM(ArkPreTrainedModel, GenerationMixin):
             if fuse_linear_and_cross_entropy:
                 loss = criterion(hidden_states, labels, self.lm_head.weight, self.lm_head.bias)
             else:
-                loss = criterion(logits.view(labels.numel(), -1), labels.view(-1))
+                # Make the loss precision explicit across eager and compiled AMP.
+                scores = logits.float() if logits.dtype in (torch.float16, torch.bfloat16) else logits
+                loss = criterion(scores.view(labels.numel(), -1), labels.view(-1))
                 loss = l2_warp(loss, logits) if self.config.use_l2warp else loss
 
             # Get aggregated auxiliary loss from the decoder (separate from main loss).

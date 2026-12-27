@@ -467,7 +467,7 @@ def test_one_plus_elu_log_feature_stays_promoted():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA kernel test")
-def test_chunk_forward_carries_extreme_log_mass_through_empty_chunks():
+def test_chunk_forward_carries_extreme_log_mass_through_empty_chunks(precision_policy):
     """A live state remains present far below materialized FP32 mass."""
 
     B, T, H, D, V = 1, 512, 1, 4, 4
@@ -522,6 +522,8 @@ def test_chunk_forward_carries_extreme_log_mass_through_empty_chunks():
         final_state.mean[..., ~present, :],
         torch.zeros_like(final_state.mean[..., ~present, :]),
     )
+    precision_policy.assert_close(final_state.mean.double(), expected.final_state.mean, kind="state")
+    precision_policy.assert_close(final_state.log_mass.double(), expected.final_state.log_mass, kind="log")
     torch.testing.assert_close(
         final_state.mean.double(),
         expected.final_state.mean,
@@ -667,7 +669,7 @@ def test_chunk_forward_storage_contract_uses_fp32_decay_prefix():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA kernel test")
-def test_chunk_forward_exact_zero_decay_erases_without_presence_state():
+def test_chunk_forward_exact_zero_decay_erases_without_presence_state(precision_policy):
     q = torch.zeros((1, 64, 1, 4), device="cuda", dtype=torch.float32)
     k = torch.zeros_like(q)
     value = torch.arange(
@@ -711,6 +713,8 @@ def test_chunk_forward_exact_zero_decay_erases_without_presence_state():
         rtol=0.0,
         atol=0.0,
     )
+    precision_policy.assert_close(final_state.mean.double(), expected.final_state.mean, kind="state")
+    precision_policy.assert_close(final_state.log_mass.double(), expected.final_state.log_mass, kind="log")
     torch.testing.assert_close(
         final_state.mean.double(),
         expected.final_state.mean,
@@ -739,6 +743,7 @@ def test_two_branch_log_merges_retain_sub_ulp_tail(
     tail_token: int,
     log_gap: float,
     coordinate: str,
+    precision_policy,
 ):
     q = torch.zeros(
         (1, sequence_length, 1, 1),
@@ -787,6 +792,7 @@ def test_two_branch_log_merges_retain_sub_ulp_tail(
     else:
         actual = final_state.log_mass[0, 0, 0]
 
+    precision_policy.assert_close(actual.double(), expected, kind="log")
     assert actual.item() > 0.0
     torch.testing.assert_close(
         actual.double(),

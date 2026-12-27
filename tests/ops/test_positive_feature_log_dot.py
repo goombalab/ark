@@ -95,15 +95,16 @@ def _log_feature_fp64(value: torch.Tensor, feature_map: str) -> torch.Tensor:
     raise AssertionError(f"unknown feature map {feature_map!r}")
 
 
-def _fp64_oracle(
+def _feature_equations(
     q: torch.Tensor,
     k: torch.Tensor,
     upstream: torch.Tensor,
     scale: float,
     feature_map: str,
+    *, work_dtype=torch.float64,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    q64 = q.detach().double()
-    k64 = k.detach().double()
+    q64 = q.detach().to(work_dtype)
+    k64 = k.detach().to(work_dtype)
     q_log = _log_feature_fp64(q64, feature_map)
     k_log = _log_feature_fp64(k64, feature_map)
     pair = q_log[:, :, None] + k_log[:, None]
@@ -117,7 +118,7 @@ def _fp64_oracle(
         + math.log(float(scale))
     )
 
-    weighted_upstream = upstream.double()[..., None] * weight
+    weighted_upstream = upstream.to(work_dtype)[..., None] * weight
     if feature_map == "exp":
         q_jacobian = torch.ones_like(q64)
         k_jacobian = torch.ones_like(k64)
@@ -174,6 +175,7 @@ def _assert_fp32_output_within_ulp_envelope(
 
 
 def _assert_matches_fp64(
+    precision_policy,
     q: torch.Tensor,
     k: torch.Tensor,
     *,
@@ -206,13 +208,17 @@ def _assert_matches_fp64(
         (q, k),
         upstream,
     )
-    expected, expected_dq, expected_dk = _fp64_oracle(
+    expected, expected_dq, expected_dk = _feature_equations(
         q,
         k,
         upstream,
         scale,
         feature_map,
     )
+    low = _feature_equations(q, k, upstream, scale, feature_map, work_dtype=torch.float32)
+    precision_policy.assert_close(actual.double(), expected, baseline=low[0], kind="forward")
+    for got, ref, base in zip((dq, dk), (expected_dq, expected_dk), low[1:]):
+        precision_policy.assert_close(got.double(), ref, baseline=base.to(got.dtype), kind="backward")
     output_tol, gradient_tol = _tolerances(q.dtype)
     torch.testing.assert_close(
         actual.double(),
@@ -373,7 +379,7 @@ def _materialized_feature(
 
 @pytest.mark.parametrize("dtype", DTYPES, ids=lambda dtype: str(dtype).split(".")[-1])
 @pytest.mark.parametrize(("feature_map", "scenario"), SCENARIOS)
-def test_log_feature_aux_extremes_match_quantized_fp64(
+def test_log_feature_aux_extremes_match_quantized_fp64(precision_policy,
     feature_map: str,
     scenario: str,
     dtype: torch.dtype,
@@ -399,11 +405,11 @@ def test_log_feature_aux_extremes_match_quantized_fp64(
         assert torch.isinf(_materialized_feature(q, "exp")).any()
         assert torch.isinf(_materialized_feature(k, "exp")).any()
 
-    _assert_matches_fp64(q, k, feature_map=feature_map, execution=ark_execution)
+    _assert_matches_fp64(precision_policy, q, k, feature_map=feature_map, execution=ark_execution)
 
 
 @pytest.mark.parametrize("dtype", DTYPES, ids=lambda dtype: str(dtype).split(".")[-1])
-def test_one_plus_elu_log1p_near_zero_is_not_rounded_away(dtype: torch.dtype):
+def test_one_plus_elu_log1p_near_zero_is_not_rounded_away(precision_policy, dtype: torch.dtype):
     # All three values make FP32 (1 + x) round to exactly 1.  The kernel's
     # compensated log1p must nevertheless preserve the positive log-feature.
     tiny = {
@@ -423,7 +429,7 @@ def test_one_plus_elu_log1p_near_zero_is_not_rounded_away(dtype: torch.dtype):
         device="cuda",
         requires_grad=True,
     )
-    actual, _, _ = _assert_matches_fp64(
+    actual, _, _ = _assert_matches_fp64(precision_policy,
         q,
         k,
         feature_map="1+elu",
@@ -436,7 +442,7 @@ def test_one_plus_elu_log1p_near_zero_is_not_rounded_away(dtype: torch.dtype):
 @pytest.mark.parametrize("feature_map", FEATURE_MAPS)
 @pytest.mark.parametrize("dtype", DTYPES, ids=lambda dtype: str(dtype).split(".")[-1])
 @pytest.mark.parametrize("upstream_kind", ("zero", "signed"))
-def test_log_feature_aux_zero_and_signed_upstream(
+def test_log_feature_aux_zero_and_signed_upstream(precision_policy,
     feature_map: str,
     dtype: torch.dtype,
     upstream_kind: str,
@@ -448,7 +454,7 @@ def test_log_feature_aux_zero_and_signed_upstream(
     else:
         upstream = torch.ones(shape, dtype=torch.float32, device="cuda")
         upstream[:, :, 1::2] = -1.0
-    _, dq, dk = _assert_matches_fp64(
+    _, dq, dk = _assert_matches_fp64(precision_policy,
         q,
         k,
         feature_map=feature_map,
@@ -465,15 +471,15 @@ def test_log_feature_aux_zero_and_signed_upstream(
     (2.0**-120, 2.0**120),
     ids=("tiny-scale", "huge-scale"),
 )
-def test_log_feature_aux_extreme_scale_matches_fp64(
+def test_log_feature_aux_extreme_scale_matches_fp64(precision_policy,
     feature_map: str,
     scale: float,
 ):
     q, k = _scenario_inputs(feature_map, "ordinary", torch.float32)
-    _assert_matches_fp64(q, k, feature_map=feature_map, scale=scale)
+    _assert_matches_fp64(precision_policy, q, k, feature_map=feature_map, scale=scale)
 
 
-def test_exp_opposite_offset_preserves_value_and_vjp():
+def test_exp_opposite_offset_preserves_value_and_vjp(precision_policy):
     q, k = _scenario_inputs("exp", "ordinary", torch.float32)
     shape = (q.shape[0], q.shape[1], k.shape[1], q.shape[2], q.shape[3])
     upstream = torch.linspace(
@@ -484,10 +490,11 @@ def test_exp_opposite_offset_preserves_value_and_vjp():
         device="cuda",
     ).reshape(shape)
     scale = 8**-0.5
-    original = _direct_vjp(
+    original = _assert_matches_fp64(
+        precision_policy,
         q,
         k,
-        upstream,
+        upstream=upstream,
         feature_map="exp",
         scale=scale,
     )
@@ -498,10 +505,11 @@ def test_exp_opposite_offset_preserves_value_and_vjp():
     offset = 4096.0
     q_shifted = (q.detach() + offset).requires_grad_(True)
     k_shifted = (k.detach() - offset).requires_grad_(True)
-    shifted = _direct_vjp(
+    shifted = _assert_matches_fp64(
+        precision_policy,
         q_shifted,
         k_shifted,
-        upstream,
+        upstream=upstream,
         feature_map="exp",
         scale=scale,
     )
@@ -511,7 +519,7 @@ def test_exp_opposite_offset_preserves_value_and_vjp():
 
 
 @pytest.mark.parametrize("dtype", DTYPES, ids=lambda dtype: str(dtype).split(".")[-1])
-def test_exp_finite_dtype_limits_cancel_before_logsumexp(dtype: torch.dtype):
+def test_exp_finite_dtype_limits_cancel_before_logsumexp(precision_policy, dtype: torch.dtype):
     """Finite input limits remain valid when opposite EXP offsets cancel."""
 
     limit = torch.finfo(dtype).max
@@ -526,7 +534,7 @@ def test_exp_finite_dtype_limits_cancel_before_logsumexp(dtype: torch.dtype):
         dtype=dtype,
     ).reshape(1, 1, 1, 1, 2).requires_grad_(True)
 
-    output, dq, dk = _assert_matches_fp64(
+    output, dq, dk = _assert_matches_fp64(precision_policy,
         q,
         k,
         feature_map="exp",
@@ -578,7 +586,7 @@ def test_same_sign_finite_fp32_limits_keep_unit_vjp(
 
 
 @pytest.mark.parametrize("feature_map", FEATURE_MAPS)
-def test_log_feature_aux_simultaneous_feature_permutation_invariance(
+def test_log_feature_aux_simultaneous_feature_permutation_invariance(precision_policy,
     feature_map: str,
 ):
     q, k = _scenario_inputs(feature_map, "ordinary", torch.float32)
@@ -591,10 +599,11 @@ def test_log_feature_aux_simultaneous_feature_permutation_invariance(
         device="cuda",
     ).reshape(shape)
     scale = 8**-0.5
-    output, dq, dk = _direct_vjp(
+    output, dq, dk = _assert_matches_fp64(
+        precision_policy,
         q,
         k,
-        upstream,
+        upstream=upstream,
         feature_map=feature_map,
         scale=scale,
     )
@@ -605,10 +614,11 @@ def test_log_feature_aux_simultaneous_feature_permutation_invariance(
     )
     q_permuted = q.detach().index_select(-1, permutation).requires_grad_(True)
     k_permuted = k.detach().index_select(-1, permutation).requires_grad_(True)
-    output_permuted, dq_permuted, dk_permuted = _direct_vjp(
+    output_permuted, dq_permuted, dk_permuted = _assert_matches_fp64(
+        precision_policy,
         q_permuted,
         k_permuted,
-        upstream,
+        upstream=upstream,
         feature_map=feature_map,
         scale=scale,
     )
@@ -629,7 +639,7 @@ def test_log_feature_aux_simultaneous_feature_permutation_invariance(
 
 
 @pytest.mark.parametrize("dtype", DTYPES, ids=lambda dtype: str(dtype).split(".")[-1])
-def test_one_plus_elu_nearest_representable_values_around_zero(
+def test_one_plus_elu_nearest_representable_values_around_zero(precision_policy,
     dtype: torch.dtype,
 ):
     zero = torch.tensor(0.0, device="cuda", dtype=dtype)
@@ -657,11 +667,11 @@ def test_one_plus_elu_nearest_representable_values_around_zero(
         dtype=dtype,
         requires_grad=True,
     )
-    _assert_matches_fp64(q, k, feature_map="1+elu", scale=1.0)
+    _assert_matches_fp64(precision_policy, q, k, feature_map="1+elu", scale=1.0)
 
 
 @pytest.mark.parametrize("feature_map", FEATURE_MAPS)
-def test_log_feature_aux_large_finite_fp32_cotangent(feature_map: str):
+def test_log_feature_aux_large_finite_fp32_cotangent(precision_policy, feature_map: str):
     q, k = _scenario_inputs(feature_map, "ordinary", torch.float32)
     shape = (q.shape[0], q.shape[1], k.shape[1], q.shape[2], q.shape[3])
     upstream = torch.full(
@@ -671,7 +681,7 @@ def test_log_feature_aux_large_finite_fp32_cotangent(feature_map: str):
         device="cuda",
     )
     upstream[:, :, 1::2] *= -1.0
-    _, dq, dk = _assert_matches_fp64(
+    _, dq, dk = _assert_matches_fp64(precision_policy,
         q,
         k,
         feature_map=feature_map,
@@ -684,7 +694,7 @@ def test_log_feature_aux_large_finite_fp32_cotangent(feature_map: str):
 
 @pytest.mark.parametrize("feature_map", FEATURE_MAPS)
 @pytest.mark.parametrize("sign", (-1.0, 1.0), ids=("negative", "positive"))
-def test_max_finite_fp32_cotangent_remains_finite(
+def test_max_finite_fp32_cotangent_remains_finite(precision_policy,
     feature_map: str,
     sign: float,
 ):
@@ -704,7 +714,7 @@ def test_max_finite_fp32_cotangent_remains_finite(
         device="cuda",
         dtype=torch.float32,
     )
-    _, dq, dk = _assert_matches_fp64(
+    _, dq, dk = _assert_matches_fp64(precision_policy,
         q,
         k,
         feature_map=feature_map,
@@ -733,7 +743,7 @@ def test_max_finite_fp32_cotangent_remains_finite(
     ids=("direct-side", "switch", "log-side"),
 )
 @pytest.mark.parametrize("sign", (-1.0, 1.0), ids=("negative", "positive"))
-def test_max_finite_cotangent_straddles_product_switch(
+def test_max_finite_cotangent_straddles_product_switch(precision_policy,
     feature_map: str,
     tail_gap: float,
     sign: float,
@@ -752,7 +762,7 @@ def test_max_finite_cotangent_straddles_product_switch(
         device="cuda",
         dtype=torch.float32,
     )
-    _, dq, dk = _assert_matches_fp64(
+    _, dq, dk = _assert_matches_fp64(precision_policy,
         q,
         k,
         feature_map=feature_map,
@@ -1061,7 +1071,7 @@ def test_nested_exponent_cancellation_preserves_unit_residual(
     (torch.float32, torch.bfloat16),
     ids=lambda dtype: str(dtype).split(".")[-1],
 )
-def test_large_cotangent_rescues_softmax_tail_without_premature_underflow(
+def test_large_cotangent_rescues_softmax_tail_without_premature_underflow(precision_policy,
     feature_map: str,
     dtype: torch.dtype,
 ):
@@ -1086,14 +1096,15 @@ def test_large_cotangent_rescues_softmax_tail_without_premature_underflow(
         device="cuda",
     )
 
-    _, dq, dk = _direct_vjp(
+    _, dq, dk = _assert_matches_fp64(
+        precision_policy,
         q,
         k,
-        upstream,
+        upstream=upstream,
         feature_map=feature_map,
         scale=1.0,
     )
-    _, expected_dq, expected_dk = _fp64_oracle(
+    _, expected_dq, expected_dk = _feature_equations(
         q,
         k,
         upstream,
@@ -1121,7 +1132,7 @@ def test_large_cotangent_rescues_softmax_tail_without_premature_underflow(
     (torch.float32, torch.bfloat16),
     ids=lambda dtype: str(dtype).split(".")[-1],
 )
-def test_one_plus_elu_large_cotangent_rescues_subnormal_jacobian(
+def test_one_plus_elu_large_cotangent_rescues_subnormal_jacobian(precision_policy,
     dtype: torch.dtype,
 ):
     # d log(1+x)/dx is subnormal at finfo.max.  Its product with a 1e38
@@ -1146,14 +1157,15 @@ def test_one_plus_elu_large_cotangent_rescues_subnormal_jacobian(
         device="cuda",
     )
 
-    _, dq, _ = _direct_vjp(
+    _, dq, _ = _assert_matches_fp64(
+        precision_policy,
         q,
         k,
-        upstream,
+        upstream=upstream,
         feature_map="1+elu",
         scale=1.0,
     )
-    _, expected_dq, _ = _fp64_oracle(
+    _, expected_dq, _ = _feature_equations(
         q,
         k,
         upstream,
@@ -1173,7 +1185,7 @@ def test_one_plus_elu_large_cotangent_rescues_subnormal_jacobian(
 
 
 @pytest.mark.parametrize("feature_map", FEATURE_MAPS)
-def test_log_feature_aux_q10_direct_vjp(feature_map: str):
+def test_log_feature_aux_q10_direct_vjp(precision_policy, feature_map: str):
     B, Q, T, H, G, D = 1, 10, 17, 2, 4, 33
     generator = torch.Generator().manual_seed(59403)
     q = (
@@ -1192,7 +1204,7 @@ def test_log_feature_aux_q10_direct_vjp(feature_map: str):
             dtype=torch.float32,
         )
     ).to(device="cuda", dtype=torch.bfloat16).requires_grad_(True)
-    _assert_matches_fp64(
+    _assert_matches_fp64(precision_policy,
         q,
         k,
         feature_map=feature_map,
@@ -1201,7 +1213,7 @@ def test_log_feature_aux_q10_direct_vjp(feature_map: str):
 
 
 @pytest.mark.parametrize("feature_map", FEATURE_MAPS)
-def test_log_feature_aux_t8192_signed_noncontiguous_vjp_is_analytic(
+def test_log_feature_aux_t8192_signed_noncontiguous_vjp_is_analytic(precision_policy,
     feature_map: str,
 ):
     B, Q, T, H, G, D = 1, 10, 8192, 1, 1, 128
@@ -1232,10 +1244,11 @@ def test_log_feature_aux_t8192_signed_noncontiguous_vjp_is_analytic(
     assert upstream.shape == (B, Q, T, H, G)
     assert not upstream.is_contiguous()
 
-    output, dq, dk = _direct_vjp(
+    output, dq, dk = _assert_matches_fp64(
+        precision_policy,
         q,
         k,
-        upstream,
+        upstream=upstream,
         feature_map=feature_map,
         scale=scale,
     )
@@ -1289,14 +1302,14 @@ def _boundary_inputs(
 
 @pytest.mark.parametrize("feature_map", FEATURE_MAPS)
 @pytest.mark.parametrize("D", D_BOUNDARIES)
-def test_log_feature_aux_feature_tile_boundaries(
+def test_log_feature_aux_feature_tile_boundaries(precision_policy,
     feature_map: str,
     D: int,
 ):
     # T=1 keeps the exhaustive D sweep cheap while exercising forward and both
     # backward kernels at every power-of-two lane-mask transition.
     q, k = _boundary_inputs(D=D, T=1, feature_map=feature_map)
-    _assert_matches_fp64(q, k, feature_map=feature_map, scale=D**-0.5)
+    _assert_matches_fp64(precision_policy, q, k, feature_map=feature_map, scale=D**-0.5)
 
 
 @pytest.mark.parametrize("feature_map", FEATURE_MAPS)
@@ -1305,13 +1318,13 @@ def test_log_feature_aux_feature_tile_boundaries(
     T_TILE_BOUNDARIES,
     ids=lambda value: str(value),
 )
-def test_log_feature_aux_token_tile_tail_padding(
+def test_log_feature_aux_token_tile_tail_padding(precision_policy,
     feature_map: str,
     D: int,
     T: int,
 ):
     q, k = _boundary_inputs(D=D, T=T, Q=2, feature_map=feature_map)
-    actual, _, _ = _assert_matches_fp64(
+    actual, _, _ = _assert_matches_fp64(precision_policy,
         q,
         k,
         feature_map=feature_map,
@@ -1321,7 +1334,7 @@ def test_log_feature_aux_token_tile_tail_padding(
 
 
 @pytest.mark.parametrize("feature_map", FEATURE_MAPS)
-def test_log_feature_aux_noncontiguous_and_zero_stride_group(
+def test_log_feature_aux_noncontiguous_and_zero_stride_group(precision_policy,
     feature_map: str,
 ):
     B, Q, T, H, G, D = 1, 2, 17, 2, 4, 33
@@ -1341,11 +1354,11 @@ def test_log_feature_aux_noncontiguous_and_zero_stride_group(
     assert q.stride(-1) == 2
     assert k.stride(-2) == 0
 
-    _assert_matches_fp64(q, k, feature_map=feature_map, scale=D**-0.5)
+    _assert_matches_fp64(precision_policy, q, k, feature_map=feature_map, scale=D**-0.5)
 
 
 @pytest.mark.parametrize("feature_map", FEATURE_MAPS)
-def test_log_feature_aux_all_outer_strides_and_noncontiguous_cotangent(
+def test_log_feature_aux_all_outer_strides_and_noncontiguous_cotangent(precision_policy,
     feature_map: str,
 ):
     B, Q, T, H, G, D = 2, 2, 5, 2, 2, 33
@@ -1376,7 +1389,7 @@ def test_log_feature_aux_all_outer_strides_and_noncontiguous_cotangent(
     assert not k.is_contiguous()
     assert not upstream.is_contiguous()
 
-    _assert_matches_fp64(
+    _assert_matches_fp64(precision_policy,
         q,
         k,
         feature_map=feature_map,
@@ -1386,7 +1399,7 @@ def test_log_feature_aux_all_outer_strides_and_noncontiguous_cotangent(
 
 
 @pytest.mark.parametrize("feature_map", FEATURE_MAPS)
-def test_log_feature_aux_torch_compile_fullgraph(feature_map: str):
+def test_log_feature_aux_torch_compile_fullgraph(precision_policy, feature_map: str):
     q, k = _boundary_inputs(
         D=33,
         T=17,
@@ -1413,13 +1426,17 @@ def test_log_feature_aux_torch_compile_fullgraph(feature_map: str):
         device="cuda",
     ).reshape_as(actual)
     dq, dk = torch.autograd.grad(actual, (q, k), upstream)
-    expected, expected_dq, expected_dk = _fp64_oracle(
+    expected, expected_dq, expected_dk = _feature_equations(
         q,
         k,
         upstream,
         33**-0.5,
         feature_map,
     )
+    low = _feature_equations(q, k, upstream, 33**-0.5, feature_map, work_dtype=torch.float32)
+    precision_policy.assert_close(actual.double(), expected, baseline=low[0], kind="forward")
+    for got, ref, base in zip((dq, dk), (expected_dq, expected_dk), low[1:]):
+        precision_policy.assert_close(got.double(), ref, baseline=base.to(got.dtype), kind="backward")
     output_tol, gradient_tol = _tolerances(q.dtype)
     torch.testing.assert_close(
         actual.double(),

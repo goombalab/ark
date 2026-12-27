@@ -70,19 +70,19 @@ def _raw_weights(
     k_lin_q = _expand_heads(k_lin, h_q)
     route = _expand_heads(case["is_softmax"], h_q).permute(0, 2, 1)
     route = route[:, :, None, :].bool()
-    decay = case["logf_cumsum"].permute(0, 2, 1).float()
+    decay = case["logf_cumsum"].permute(0, 2, 1)
 
     mask = torch.ones(length, length, dtype=torch.bool, device=q.device).tril()
     mask = mask.view(1, 1, length, length)
 
     linear = torch.einsum(
-        "bqhd,bkhd->bhqk", q_lin.float(), k_lin_q.float()
+        "bqhd,bkhd->bhqk", q_lin, k_lin_q
     ) * float(case["scale"])
     linear *= torch.exp(decay[:, :, :, None] - decay[:, :, None, :])
     linear = torch.where(mask & ~route, linear, 0.0)
 
     soft_logits = torch.einsum(
-        "bqhd,bkhd->bhqk", q.float(), k_q.float()
+        "bqhd,bkhd->bhqk", q, k_q
     ) * float(case["scale"])
     if not use_nope:
         soft_logits += decay[:, :, :, None] - decay[:, :, None, :]
@@ -139,6 +139,12 @@ def _materialize(
     )
 
 
+def _wide(case):
+    return {k: v.detach().double().requires_grad_(v.requires_grad)
+            if isinstance(v, torch.Tensor) and v.is_floating_point() else v
+            for k, v in case.items()}
+
+
 def _evaluate(case, *, use_nope: bool = False):
     expected, log_norm_soft = _reference(case, use_nope=use_nope)
     got = _materialize(
@@ -150,13 +156,20 @@ def _evaluate(case, *, use_nope: bool = False):
 
 
 @pytest.mark.parametrize("nope", [False, True], ids=["forgetting", "nope"])
-def test_mixed_gqa_matches_oracle_and_reconstructs_values(nope: bool):
+def test_mixed_gqa_matches_oracle_and_reconstructs_values(precision_policy, nope: bool):
     case = _case()
     got, expected = _evaluate(case, use_nope=nope)
+    wide = _wide(case)
+    oracle, _ = _reference(wide, use_nope=nope)
+    precision_policy.assert_close(got.double(), oracle, baseline=expected, kind="forward")
     torch.testing.assert_close(got, expected, atol=2e-6, rtol=2e-6)
 
     torch.manual_seed(99)
     value = _expand_heads(torch.randn(1, 5, 2, 7), target_heads=4).float()
+    precision_policy.assert_close(
+        (got @ value.transpose(1, 2)).double(), oracle @ value.transpose(1, 2).double(),
+        baseline=expected @ value.transpose(1, 2), kind="forward",
+    )
     torch.testing.assert_close(
         torch.einsum("bhqk,bkhd->bhqd", got, value),
         torch.einsum("bhqk,bkhd->bhqd", expected, value),
@@ -174,10 +187,13 @@ def test_mixed_gqa_matches_oracle_and_reconstructs_values(nope: bool):
 
 
 @pytest.mark.parametrize("route", [False, True], ids=["linear", "soft"])
-def test_single_branch_matches_oracle(route: bool):
+def test_single_branch_matches_oracle(precision_policy, route: bool):
     case = _case()
     case["is_softmax"] = torch.full_like(case["is_softmax"], route)
     got, expected = _evaluate(case)
+    wide = _wide(case)
+    oracle, _ = _reference(wide)
+    precision_policy.assert_close(got.double(), oracle, baseline=expected, kind="forward")
     torch.testing.assert_close(got, expected, atol=2e-6, rtol=2e-6)
     torch.testing.assert_close(got.sum(dim=-1), torch.ones_like(got[..., 0]))
 
@@ -196,9 +212,12 @@ def _degenerate_linear_case(q_value: float, k_values) -> dict:
     return case
 
 
-def test_tiny_positive_linear_mass_is_fully_normalized():
+def test_tiny_positive_linear_mass_is_fully_normalized(precision_policy):
     case = _degenerate_linear_case(1e-4, [1e-4, 1e-4, 1e-4])
     got, expected = _evaluate(case)
+    wide = _wide(case)
+    oracle, _ = _reference(wide)
+    precision_policy.assert_close(got.double(), oracle, baseline=expected, kind="forward")
     torch.testing.assert_close(got, expected, atol=1e-12, rtol=1e-6)
     assert torch.isfinite(got).all()
     torch.testing.assert_close(got.sum(dim=-1), torch.ones_like(got[..., 0]))
@@ -224,11 +243,14 @@ def test_zero_mass_rows_are_zero_extended():
 
 
 @pytest.mark.parametrize("routing", ["mixed", "no_soft"])
-def test_gradients_match_dense_oracle(routing: str):
+def test_gradients_match_dense_oracle(precision_policy, routing: str):
     case = _case(requires_grad=True)
     if routing == "no_soft":
         case["is_softmax"] = torch.zeros_like(case["is_softmax"])
     got, expected = _evaluate(case)
+    wide = _wide(case)
+    oracle, _ = _reference(wide)
+    precision_policy.assert_close(got.double(), oracle, baseline=expected, kind="forward")
     torch.testing.assert_close(got, expected, atol=2e-6, rtol=2e-6)
 
     probe = torch.linspace(-0.7, 1.1, got.numel()).reshape_as(got)
@@ -240,7 +262,9 @@ def test_gradients_match_dense_oracle(routing: str):
         retain_graph=True,
     )
     expected_grads = torch.autograd.grad((expected * probe).sum(), inputs)
-    for got_grad, expected_grad in zip(got_grads, expected_grads):
+    wide_grads = torch.autograd.grad(oracle, tuple(wide[name] for name in names), probe.double())
+    for got_grad, expected_grad, target in zip(got_grads, expected_grads, wide_grads):
+        precision_policy.assert_close(got_grad.double(), target, baseline=expected_grad, kind="backward")
         assert torch.isfinite(got_grad).all()
         torch.testing.assert_close(
             got_grad,
@@ -252,7 +276,7 @@ def test_gradients_match_dense_oracle(routing: str):
     assert torch.count_nonzero(got_grads[3]) > 0
 
 @pytest.mark.usefixtures("ark_cuda_defaults")
-def test_layer_forward_materializes_requested_attention(monkeypatch):
+def test_layer_forward_materializes_requested_attention(monkeypatch, precision_policy):
     layer = ArkModel(_tiny_config()).layers[0].attn.eval()
     with torch.no_grad():
         layer.input_proj.router_proj.weight.zero_()
@@ -306,6 +330,7 @@ def test_layer_forward_materializes_requested_attention(monkeypatch):
 
     materialize.assert_called_once()
     assert attention.shape == (1, layer.num_heads, 3, 3)
+    precision_policy.assert_close(attention.sum(-1), torch.ones_like(attention[..., 0]), kind="state")
     torch.testing.assert_close(
         attention.sum(dim=-1),
         torch.ones_like(attention[..., 0]),
@@ -374,7 +399,7 @@ def test_model_output_attentions_rejects_an_existing_cache():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_model_materializes_attention_end_to_end_cuda():
+def test_model_materializes_attention_end_to_end_cuda(precision_policy):
     config = ArkConfig(
         hidden_size=32,
         hidden_ratio=2,
@@ -414,6 +439,7 @@ def test_model_materializes_attention_end_to_end_cuda():
     assert attention.shape == (1, config.num_heads, 8, 8)
     assert torch.isfinite(attention).all()
     assert torch.count_nonzero(attention.triu(diagonal=1)) == 0
+    precision_policy.assert_close(attention.sum(-1), torch.ones_like(attention[..., 0]), kind="state")
     torch.testing.assert_close(
         attention.sum(dim=-1),
         torch.ones_like(attention[..., 0]),
@@ -430,7 +456,7 @@ def test_model_materializes_attention_end_to_end_cuda():
 
 @pytest.mark.parametrize("groups", [1, 4, 5])
 @pytest.mark.parametrize("use_nope", [False, True])
-def test_reporting_shared_kv_decay_matches_expanded_decay(groups, use_nope):
+def test_reporting_shared_kv_decay_matches_expanded_decay(groups, use_nope, precision_policy):
     torch.manual_seed(853)
     batch, length, kv_heads, dim = 2, 17, 2, 16
     q = torch.randn(batch, length, kv_heads * groups, dim, requires_grad=True)
@@ -450,5 +476,19 @@ def test_reporting_shared_kv_decay_matches_expanded_decay(groups, use_nope):
     inputs = (q, k, qf, kf, decay, norm)
     expected_grads = torch.autograd.grad(expanded, inputs, upstream, retain_graph=True)
     actual_grads = torch.autograd.grad(shared, inputs, upstream)
-    for actual, expected in zip(actual_grads, expected_grads):
+    wide = tuple(x.detach().double().requires_grad_() for x in inputs)
+    wq, wk, wqf, wkf, wg, wn = wide
+    linear, soft = _raw_weights(
+        q=wq, k=wk, q_lin=wqf, k_lin=wkf, logf_cumsum=wg.repeat_interleave(groups, -1),
+        is_softmax=route, scale=.25, use_nope=use_nope,
+    )
+    # This test supplies its own branch log mass independently of QK.
+    soft_mass = soft.sum(-1, keepdim=True)
+    probabilities = soft / torch.where(soft_mass > 0, soft_mass, 1.)
+    retained = wn.transpose(1, 2).unsqueeze(-1).exp()
+    oracle = (linear + probabilities * retained) / (linear.sum(-1, keepdim=True) + retained)
+    precision_policy.assert_close(shared, oracle, baseline=expanded, kind="forward")
+    targets = torch.autograd.grad(oracle, wide, upstream.double())
+    for actual, expected, target in zip(actual_grads, expected_grads, targets):
+        precision_policy.assert_close(actual, target, baseline=expected, kind="backward")
         torch.testing.assert_close(actual, expected, rtol=2e-4, atol=2e-5)

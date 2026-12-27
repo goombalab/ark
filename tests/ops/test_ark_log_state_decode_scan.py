@@ -159,7 +159,8 @@ def test_long_schedule_underflow(value,precision_policy,monkeypatch, state_dtype
 @pytest.mark.parametrize('batch,capacity', [(511,512), (512,512), (513,512), (512,511), (512,513)])
 @torch.inference_mode()
 def test_short_scan_schedule_boundaries(batch, capacity, dtype, precision_policy, monkeypatch, state_dtype):
-    check_scan(scan_inputs(monkeypatch, batch, 20, 33, 65, capacity, 81, dtype, state_dtype=state_dtype), precision_policy)
+    inputs = scan_inputs(monkeypatch, batch, 20, 33, 65, capacity, 81, dtype, state_dtype=state_dtype)
+    check_scan(inputs, precision_policy, uniform_history=81)
 
 
 @pytest.mark.parametrize('batch,capacity', [(63, 520), (64, 520), (65, 520),
@@ -167,7 +168,7 @@ def test_short_scan_schedule_boundaries(batch, capacity, dtype, precision_policy
 @pytest.mark.parametrize('dtype', [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize('strided', [False, True])
 @torch.inference_mode()
-def test_padded_scan_schedule_against_fp64(batch, capacity, dtype, strided, monkeypatch, state_dtype):
+def test_padded_scan_schedule_against_fp64(batch, capacity, dtype, strided, monkeypatch, state_dtype, precision_policy):
     mod = importlib.import_module('fla.ops.ark.log_state_recurrence.decode')
     captured = {}
 
@@ -191,6 +192,8 @@ def test_padded_scan_schedule_against_fp64(batch, capacity, dtype, strided, monk
         a['q_attn'][:, 0], a['k_buf'], a['v_buf'], a['key_idx'], a['q_pos_start'],
         a['logf_cumsum'], a['logk_buf'], a['n_valid'], a['attention_scale'])
 
+    eager = reuse.eager_decode(a)
+
     def expand(x):
         x = x.expand(batch, *x.shape[1:]).contiguous()
         if strided:
@@ -209,10 +212,14 @@ def test_padded_scan_schedule_against_fp64(batch, capacity, dtype, strided, monk
     for x in a['final_state_buffers']:
         x.fill_(float('nan'))
     output, state = mod.fused_decode_step_logstate(**a)
+    precision_policy.assert_close(output[:, 0].double(), expected.expand(batch, -1, -1),
+                                  baseline=eager.expand(batch, -1, -1), kind="forward")
     tolerance = {torch.bfloat16: 2e-2, torch.float16: 3e-3, torch.float32: 2e-5}[dtype]
     torch.testing.assert_close(output[:, 0].double(), expected.expand(batch, -1, -1),
                                rtol=tolerance, atol=tolerance)
-    for actual, reference in zip(state, expected_state):
+    for actual, reference, kind in zip(state, expected_state, ("state", "log")):
+        target = reference.expand_as(actual)
+        precision_policy.assert_close(state_comparison_value(actual, target), target, kind=kind)
         torch.testing.assert_close(state_comparison_value(actual, reference.expand_as(actual)), reference.expand_as(actual), rtol=2e-5, atol=2e-5)
     # Repeated calls overwrite all required outputs and do not mutate old state.
     output2, state2 = mod.fused_decode_step_logstate(**a)

@@ -54,6 +54,10 @@ def project_ark(layer, hidden_states, *, is_decode=False) -> ArkProjectionOutput
         detach_input="router_proj" if layer.training and layer.detach_inputs_for_aux_loss else None,
         **options,
     )
+    return prepare_projection_outputs(layer, projected)
+
+
+def prepare_projection_outputs(layer, projected):
     q, k, v, q_feature, k_feature = _prepare_qkv_features(layer, projected)
     return ArkProjectionOutputs(q, k, v, q_feature, k_feature,
                                 projected["f_proj"], projected["router_proj"], projected.get("g_proj"))

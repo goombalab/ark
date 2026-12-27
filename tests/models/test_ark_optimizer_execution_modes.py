@@ -185,8 +185,7 @@ def run_updates(config, batch, tokens, mode, monkeypatch, policy):
         assert all(int(optimizers[0].state[p]["step"]) == step + 1 for p in model.parameters())
         for (name, value), (_, base) in zip(model.named_buffers(), reference.named_buffers()):
             if value.is_floating_point():
-                policy.assert_close(value, base, baseline=base, kind="state",
-                                    msg=f"step {step}: buffer {name}")
+                policy.assert_close(value, base, kind='state', msg=f'step {step}: buffer {name}')
             else:
                 assert torch.equal(value, base), (step, name)
 

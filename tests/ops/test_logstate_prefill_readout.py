@@ -2,7 +2,7 @@
 
 import pytest
 import torch
-from fla.ops.ark.log_state_recurrence.chunk_o import chunk_log_state_fwd_o
+from fla.ops.ark.log_state_recurrence.chunk_o import _diagonal_scores, _lower_scores, chunk_log_state_fwd_o
 from tests.ops.logstate_blend_reference import blend_log_fwd
 from fla.ops.ark.log_state_recurrence.chunk import chunk_log_state_fwd_blend
 from fla.ops.ark.log_state_recurrence.chunk_fwd import chunk_log_state_gla_fwd
@@ -109,9 +109,7 @@ def test_readout_preserves_value_dtype(dtype, source, precision_policy):
     )
     expected = values.double().expand_as(output)
     # An eager single-source weighted mean has zero error in this construction.
-    precision_policy.assert_close(
-        output.double(), expected, kind="forward", baseline=expected,
-    )
+    torch.testing.assert_close(output.double(), expected, rtol=0, atol=0)
     precision_policy.assert_close(
         log_mass.double(), torch.zeros_like(log_mass).double(), kind="log",
     )
@@ -158,6 +156,36 @@ def test_diagonal_pairs_against_independent_equation(
     _check_readout(q, k, route, p, e, chunk_size, precision_policy, atol=5e-4, rtol=2e-6)
 
 
+def _check_score_write_ownership(q, k, route, gates, epoch, chunk_size):
+    # Run each producer alone so the other cannot overwrite evidence of a stray store.
+    b, t, hq, width = q.shape
+    scores = q.new_empty((b, t, hq, chunk_size), dtype=torch.float32)
+    tiles = chunk_size // 16
+    tile = torch.arange(chunk_size, device=q.device) // 16
+    diagonal = tile[:, None] == tile[None, :]
+    grid = (t // chunk_size, b * hq)
+    args = (scores, t, hq, k.shape[2], width, chunk_size)
+    for _ in range(2):
+        scores.fill_(torch.nan)
+        _lower_scores[(tiles * (tiles - 1) // 2, *grid)](
+            q, k, route, gates, epoch, *args, num_warps=max(1, width // 64),
+        )
+        # The lower producer also writes -inf into the mirrored upper tiles.
+        untouched = scores.isnan().view(b, -1, chunk_size, hq, chunk_size)
+        assert (untouched == diagonal[:, None, :]).all()
+
+    scores.fill_(torch.nan)
+    for iteration in range(2):
+        _diagonal_scores[(4 * tiles, *grid)](
+            q, k, route, *args, 8, num_warps=min(8, max(1, width // 32)),
+        )
+        untouched = scores.isnan().view(b, -1, chunk_size, hq, chunk_size)
+        assert (untouched == ~diagonal[:, None, :]).all()
+        if iteration == 0:
+            before = scores.clone()
+    torch.testing.assert_close(scores, before, atol=0, rtol=0, equal_nan=True)
+
+
 def _check_readout(q, k, route, prefix, epoch, chunk_size, policy, *, atol, rtol):
     # Identity values expose the complete normalized pair matrix, including
     # the causal diagonal and the inter-tile region, through the real launcher.
@@ -168,6 +196,7 @@ def _check_readout(q, k, route, prefix, epoch, chunk_size, policy, *, atol, rtol
     q, k = (torch.nn.functional.pad(x, (0, width - d), value=-torch.inf) for x in (q, k))
     gates = prefix.diff(dim=1, prepend=torch.zeros_like(prefix[:, :1]))
     gates[:, 1:].masked_fill_(epoch[:, 1:] != epoch[:, :-1], -torch.inf)
+    _check_score_write_ownership(q, k, route, gates, epoch, chunk_size)
     values = torch.eye(chunk_size, device=q.device).repeat(b, n, 1)
     values = values.unsqueeze(2).expand(-1, -1, hs, -1).contiguous()
     state = q.new_zeros((b, n, hs, width, chunk_size), dtype=torch.float32)
@@ -204,7 +233,13 @@ def _check_readout(q, k, route, prefix, epoch, chunk_size, policy, *, atol, rtol
         expected_mass = torch.logsumexp(scores, -1)
         policy.assert_close(actual_mass[..., rows], expected_mass, kind="log")
         expected = torch.exp(scores - expected_mass.masked_fill(expected_mass.isneginf(), 0.)[..., None])
+        # Eager normalization works on the shared coordinates in FP32.
+        low = terms.float().logsumexp(-1) + (p[..., rows, None].float() - p[..., None, :].float())
+        low.masked_fill_(~valid, -torch.inf)
+        low_mass = low.logsumexp(-1, keepdim=True)
+        low_weights = (low - low_mass.masked_fill(low_mass.isneginf(), 0.)).exp()
         weights = actual[..., rows, :]
+        policy.assert_close(weights.double(), expected, baseline=low_weights, kind="forward")
         assert (weights[scores.isneginf()] == 0).all()
         torch.testing.assert_close(weights.double(), expected, atol=atol, rtol=rtol)
 
@@ -284,7 +319,7 @@ def test_matrix_output_blend_preserves_resets_and_extreme_branch_masses(features
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("batch,length", [(64, 16384), (256, 4096)])
-def test_production_output_launcher_at_failed_table_shapes(batch, length):
+def test_production_output_launcher_at_failed_table_shapes(batch, length, precision_policy):
     """Exercise the real launcher with cheap feature/value dimensions.
 
     Four state heads retain the failing table's 65,536 chunk programs.
@@ -302,6 +337,7 @@ def test_production_output_launcher_at_failed_table_shapes(batch, length):
     log_mass = result.linear_log
     torch.testing.assert_close(mean, torch.full_like(mean, 3.), rtol=0, atol=0)
     expected_log = torch.arange(1, length + 1, device="cuda", dtype=torch.float32).log()
+    precision_policy.assert_close(log_mass, expected_log[None, :, None].expand_as(log_mass), kind="log")
     torch.testing.assert_close(
         log_mass, expected_log[None, :, None].expand_as(log_mass),
         rtol=1e-5, atol=1e-6,

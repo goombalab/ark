@@ -67,12 +67,30 @@ def add_ark_metric_args(parser) -> None:
         )
 
 
+def use_ark_ddp(model, dims, config):
+    return (
+        getattr(getattr(model, "config", None), "model_type", None) == "ark"
+        and dims.dp_replicate_enabled and not dims.dp_shard_enabled
+        and not dims.tp_enabled and not dims.cp_enabled and not dims.pp_enabled
+        and config.activation_checkpoint.mode == "none" and not config.training.compile
+        and config.training.gradient_accumulation_steps > 1
+    )
+
+
+def parallelize(model, world_mesh, parallel_dims, job_config):
+    if use_ark_ddp(model, parallel_dims, job_config):
+        from torch.distributed._composable.replicate import replicate
+        replicate(model, device_mesh=world_mesh, bucket_cap_mb=64, gradient_as_bucket_view=True)
+    else:
+        parallelize_fla(model, world_mesh, parallel_dims, job_config)
+
+
 register_train_spec(
     TrainSpec(
         name="fla",
         cls=AutoModelForCausalLM,
         config=AutoConfig,
-        parallelize_fn=parallelize_fla,
+        parallelize_fn=parallelize,
         pipelining_fn=pipeline_fla,
         build_optimizers_fn=build_optimizers,
         build_lr_schedulers_fn=build_lr_schedulers,
@@ -308,6 +326,7 @@ def main(job_config: JobConfig):
 
         model_parts = [model]
 
+    sync_last = use_ark_ddp(model_parts[0], parallel_dims, job_config)
     configure_ark_metrics(model_parts, job_config.metrics)
 
     device_mem_stats = device_memory_monitor.get_peak_stats()
@@ -443,6 +462,11 @@ def main(job_config: JobConfig):
             aux_losses = []
             # do gradient accumulation if enabled
             for microbatch_idx in range(job_config.training.gradient_accumulation_steps):
+                if sync_last:
+                    # The last backward averages the accumulated gradients across replicas.
+                    model.set_requires_gradient_sync(
+                        microbatch_idx + 1 == job_config.training.gradient_accumulation_steps
+                    )
                 # get batch
                 data_load_start = time.perf_counter()
                 batch = next(data_iterator)

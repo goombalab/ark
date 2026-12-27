@@ -71,8 +71,8 @@ def test_inference_omits_backward_workspaces(mode, length, final_state, grad_ena
 @pytest.mark.parametrize("value_dim", [17, 32])
 @pytest.mark.parametrize("length", [1, 17, 64, 65])
 @pytest.mark.parametrize("frozen", ["none", "sparse", "linear", "matrix_only"])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_combined_attention_repeated_vjp(length, frozen, dtype, value_dim, monkeypatch, precision_policy):
+@pytest.mark.parametrize("dtype, table", [(torch.bfloat16, False), (torch.float32, False), (torch.bfloat16, True)])
+def test_combined_attention_repeated_vjp(length, frozen, dtype, table, value_dim, monkeypatch, precision_policy):
     torch.manual_seed(93)
     B,H,HK,D = 2,2,1,32
     def leaf(shape, dtype, enabled=True):
@@ -80,14 +80,14 @@ def test_combined_attention_repeated_vjp(length, frozen, dtype, value_dim, monke
     q=leaf((B,length,H,D),dtype,frozen not in ("sparse", "matrix_only"))
     k=leaf((B,length,HK,D),dtype,frozen not in ("sparse", "matrix_only"))
     v=leaf((B,length,HK,value_dim),dtype,frozen!="matrix_only")
-    ql=leaf((B,length,H,D),torch.float32,frozen!="linear")
-    kl=leaf((B,length,HK,D),torch.float32,frozen!="linear")
+    ql=leaf((B,length,H,D),dtype if table else torch.float32,frozen!="linear")
+    kl=leaf((B,length,HK,D),dtype if table else torch.float32,frozen!="linear")
     gate=(-torch.rand(B,length,HK,device="cuda")*.01).requires_grad_(frozen!="linear")
     mask=torch.rand(B,length,HK,device="cuda")>.7
     mask[0]=False  # empty sparse rows alongside ordinary routing
     route=~mask
     pos=torch.zeros(B,device="cuda",dtype=torch.int64)
-    upstream=torch.randn(B,length,H,value_dim,device="cuda")
+    upstream=torch.randn(B,length,H,value_dim,device="cuda",dtype=dtype if table else torch.float32)
     leaves=tuple(x for x in (q,k,v,ql,kl,gate) if x.requires_grad)
     def forward(joint):
         kp,vp,idx,nv,counts=compress_kv(k,v,mask,shrink=False,return_causal_counts=True)
@@ -99,11 +99,11 @@ def test_combined_attention_repeated_vjp(length, frozen, dtype, value_dim, monke
                 causal_counts=counts, packed_log_cum=None)
             return _prefill_attention(features, packed, pos, lc,
                 scale=.25, layer_idx=0,
-                use_nope=lc is None, output_fp32=True)[0]
+                use_nope=lc is None, output_fp32=not table)[0]
         mean,log=pc.packed_causal_attention(Q=q,K=kp,V=vp,key_idx=idx,q_pos_start=pos,
                 logf_cumsum=lc,n_valid=nv,causal_counts=counts,scaling=.25)
         return normalized_ark_log_feature_prefill(ql,kl,v,gate,route,mean,log,
-                scale=.25,layer_idx=0,output_fp32=True)
+                scale=.25,layer_idx=0,output_fp32=not table)
     baseline=forward(False)
     bg=torch.autograd.grad(baseline,leaves,upstream,allow_unused=True)
     # The integrated path must not launch standalone preparation.
@@ -120,7 +120,16 @@ def test_combined_attention_repeated_vjp(length, frozen, dtype, value_dim, monke
         ref=forward(True)
         rg=torch.autograd.grad(ref,leaves,upstream,allow_unused=True)
     assert torch.equal(out,baseline)
+    with monkeypatch.context() as patch:
+        install_attention_vjps(patch, eager=True)
+        low = forward(True)
+        low_grads = torch.autograd.grad(low, leaves, upstream, allow_unused=True)
     for gradients in actual:
+        for value, oracle, base in zip(gradients, rg, low_grads, strict=True):
+            assert (value is None) == (oracle is None) == (base is None)
+            if value is not None:
+                precision_policy.assert_close(value, oracle, baseline=base, kind="backward")
+        # Retain the comparison with separate production launches as well.
         for value,oracle,base in zip(gradients,rg,bg):
             assert (value is None)==(oracle is None)==(base is None)
             if value is not None:
@@ -172,8 +181,8 @@ def test_one_forward_owner_and_conditional_saves(monkeypatch, grad_enabled, requ
 
 
 @pytest.mark.parametrize("use_nope", [False, True])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_combined_output_and_attention_gradients(dtype, use_nope, precision_policy):
+@pytest.mark.parametrize("dtype, table", [(torch.bfloat16, False), (torch.float32, False), (torch.bfloat16, True)])
+def test_combined_output_and_attention_gradients(dtype, table, use_nope, precision_policy):
     import math
     from fla.ops.ark.materialize import materialize_mixture_attention
     torch.manual_seed(95)
@@ -181,7 +190,8 @@ def test_combined_output_and_attention_gradients(dtype, use_nope, precision_poli
         return (torch.randn(shape, device="cuda", dtype=dtype) * .1).requires_grad_()
     q = leaf((1, 17, 2, 32), dtype)
     k, v = leaf((1, 17, 1, 32), dtype), leaf((1, 17, 1, 32), dtype)
-    ql, kl = leaf(q.shape, torch.float32), leaf(k.shape, torch.float32)
+    log_dtype = dtype if table else torch.float32
+    ql, kl = leaf(q.shape, log_dtype), leaf(k.shape, log_dtype)
     gate = torch.full((1, 17, 1), -.01, device="cuda", requires_grad=True)
     leaves = (q, k, v, ql, kl, gate)
     mask = torch.arange(17, device="cuda").remainder(3).eq(0).view(1, 17, 1)
@@ -195,7 +205,7 @@ def test_combined_output_and_attention_gradients(dtype, use_nope, precision_poli
     position = torch.zeros(1, device="cuda", dtype=torch.int32)
     actual = _prefill_attention(features, packed, position, lc,
         scale=.25, layer_idx=0,
-        use_nope=use_nope, output_fp32=True, output_attentions=True, feature_map_fn=torch.exp)
+        use_nope=use_nope, output_fp32=not table, output_attentions=True, feature_map_fn=torch.exp)
     # Preserve the preceding orchestration order as the policy comparator.
     mean, log_mass = pc.packed_causal_attention(Q=q, K=kp, V=vp,
         key_idx=idx, q_pos_start=position, n_valid=nv, causal_counts=counts,
@@ -203,7 +213,7 @@ def test_combined_output_and_attention_gradients(dtype, use_nope, precision_poli
     base_attention = materialize_mixture_attention(q, k, ql.exp(), kl.exp(), lc,
         mask, log_mass, scale=.25, use_nope=use_nope)
     base_output = normalized_ark_log_feature_prefill(ql, kl, v, gate, ~mask,
-        mean, log_mass, scale=.25, layer_idx=0, output_fp32=True)
+        mean, log_mass, scale=.25, layer_idx=0, output_fp32=not table)
     baseline = (base_output, base_attention)
     xs = tuple(x.detach().double().requires_grad_() for x in leaves)
     rq, rk, rv, rql, rkl, rg = xs

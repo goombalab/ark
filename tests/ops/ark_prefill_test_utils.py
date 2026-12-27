@@ -253,9 +253,6 @@ def _check_prefill_against_independent_oracle(
 
     Each implementation retains its own output, state and backward checks.
     """
-    from tests.ops.ark_log_feature_reference import normalized_log_feature_gla_reference
-    from tests.ark_low_precision_baseline import eager_log_feature_prefill
-
     generator = torch.Generator(device="cuda").manual_seed(73421)
 
     def normal(shape, dtype):
@@ -285,9 +282,24 @@ def _check_prefill_against_independent_oracle(
         route.zero_()
     elif mode == "strong-decay":
         gate.mul_(1000)
-    source = (q, k, value, gate, attention_mean, attention_log)
     upstream = normal((B, sequence, HQ, V), value_dtype)
     scale = D**-0.5
+    # Exercise both the original feature transformation and the public
+    # BF16 log-coordinate boundary, including extreme-log cases.
+    q_log, k_log = (q.float().log(), k.float().log()) if coordinates == "ordinary" else (q, k)
+    for query, key, transform in ((q, k, coordinates == "ordinary"),
+                                  (q_log.bfloat16(), k_log.bfloat16(), False)):
+        source = (query, key, value, gate, attention_mean, attention_log)
+        _check_prefill_values((prefill, *additional_prefills), precision_policy, source, route,
+                              upstream, scale, transform, execution, check_backward)
+
+
+def _check_prefill_values(implementations, precision_policy, source, route, upstream,
+                          scale, transform, execution, check_backward):
+    from tests.ops.ark_log_feature_reference import normalized_log_feature_gla_reference
+    from tests.ark_low_precision_baseline import eager_log_feature_prefill
+
+    value = source[2]
 
     def leaves(dtype=None):
         return tuple(
@@ -296,14 +308,14 @@ def _check_prefill_against_independent_oracle(
 
     def logs(items):
         q, k = items[:2]
-        if coordinates == "ordinary":
+        if transform:
             # Preserve BF16 feature storage, compute the feature transform in FP32.
             work = torch.float64 if q.dtype == torch.float64 else torch.float32
             return q.to(work).log(), k.to(work).log()
         return q, k
 
     results = []
-    for implementation in (prefill, *additional_prefills):
+    for implementation in implementations:
         actual_leaves = leaves()
 
         def operation(*values):
@@ -370,7 +382,8 @@ def _check_prefill_against_independent_oracle(
                     baseline=None if baseline_grads is None else baseline_grads[index],
                     msg=lambda message, index=index: f"gradient {index}: {message}",
                 )
-            assert output.dtype == value.dtype
+            assert output.dtype == upstream.dtype == value.dtype
+            assert all(g.dtype == x.dtype for g, x in zip(actual_grads, source))
             assert torch.count_nonzero(actual_grads[1][~route]) == 0
             assert torch.count_nonzero(actual_grads[2][~route]) == 0
         precision_policy.assert_close(

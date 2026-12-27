@@ -2,6 +2,7 @@
 
 import pytest
 import torch
+from tests.ops.packed_attention_reference import bounded_attention_reference
 from fla.ops.ark.packed_forgetting_attention import packed_causal_attention
 from fla.utils import device
 
@@ -9,7 +10,7 @@ from fla.utils import device
 @pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize('width', [4, 16])
 @pytest.mark.parametrize('supplied_counts', [False, True])
-def test_decode_keeps_packed_decay_metadata(dtype, width, supplied_counts):
+def test_decode_keeps_packed_decay_metadata(dtype, width, supplied_counts, precision_policy):
     q=torch.zeros(1,1,2,width,device='cuda',dtype=dtype)
     k=torch.zeros(1,2,1,width,device='cuda',dtype=dtype)
     v=torch.arange(6,device='cuda',dtype=dtype).reshape(1,2,1,3)
@@ -24,10 +25,11 @@ def test_decode_keeps_packed_decay_metadata(dtype, width, supplied_counts):
             causal_counts=counts[:,None] if supplied_counts else None)
     expected = v.float().mean(1, keepdim=True).to(dtype).expand(1, 1, 2, 3)
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    precision_policy.assert_close(mass, torch.full_like(mass, -1000. + torch.log(torch.tensor(2.)).item()), kind="log")
     torch.testing.assert_close(mass,torch.full_like(mass,-1000.+torch.log(torch.tensor(2.)).item()))
 
 
-def test_small_decode_attention_backward():
+def test_small_decode_attention_backward(precision_policy):
     torch.manual_seed(39)
     q=torch.randn(1,1,2,4,device='cuda',requires_grad=True)
     k=torch.randn(1,2,1,4,device='cuda',requires_grad=True)
@@ -41,13 +43,19 @@ def test_small_decode_attention_backward():
     reference=torch.einsum('bhqt,bthv->bqhv',scores.softmax(-1),vr.expand(-1,-1,2,-1))
     log_mass=scores.logsumexp(-1).transpose(1,2)
     grads=torch.autograd.grad(reference.sum()+log_mass.sum(),(qr,kr,vr))
-    for actual,expected in zip((output,mass,dq,dk,dv),(reference,log_mass,*grads)):
+    low = bounded_attention_reference(q, k, v, indices, torch.ones((1, 2), device=q.device, dtype=torch.long), None)
+    low_grads = torch.autograd.grad(low[0].sum() + low[1].sum(), (q, k, v))
+    for actual, expected, baseline, kind in zip(
+        (output, mass, dq, dk, dv), (reference, log_mass, *grads),
+        (*low, *low_grads), ("forward", "log", "backward", "backward", "backward"),
+    ):
+        precision_policy.assert_close(actual.double(), expected, baseline=baseline, kind=kind)
         torch.testing.assert_close(actual,expected.float())
 
 
 @pytest.mark.parametrize("shared_positions", [False, True])
 @pytest.mark.parametrize("t,hq,hk,packed", [(64, 4, 2, False), (65, 5, 1, True), (17, 4, 2, True)])
-def test_kv_head_decay_matches_query_head_decay(t, hq, hk, packed, shared_positions):
+def test_kv_head_decay_matches_query_head_decay(t, hq, hk, packed, shared_positions, precision_policy):
     torch.manual_seed(117)
     device = "cuda"
     b, d = 1, 32
@@ -76,6 +84,19 @@ def test_kv_head_decay_matches_query_head_decay(t, hq, hk, packed, shared_positi
 
     wide = run(False)
     grouped = run(True)
+    # Differentiate the same stored cotangents through all three implementations.
+    y, mass = (x.detach().requires_grad_() for x in grouped[:2])
+    upstream = torch.autograd.grad(y.square().mean() + mass.square().mean() * 0.01, (y, mass))
+
+    def reference(dtype):
+        inputs = tuple(x.detach().to(dtype or x.dtype).requires_grad_() for x in (base_q, base_k, base_v, decay))
+        log = inputs[3].repeat_interleave(hq // hk, -1)
+        result = bounded_attention_reference(*inputs[:3], indices, starts.expand(-1, hq), log)
+        return (*result, *torch.autograd.grad(result, inputs, upstream))
+
+    for actual, ref, low, kind in zip(grouped, reference(torch.float64), reference(None),
+                                      ("forward", "log", *("backward",) * 4)):
+        precision_policy.assert_close(actual.double(), ref, baseline=low, kind=kind)
     for a, b in zip(wide[:5], grouped[:5]):
         torch.testing.assert_close(a, b, rtol=1e-4, atol=1e-4)
     torch.testing.assert_close(

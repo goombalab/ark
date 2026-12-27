@@ -2,7 +2,7 @@
 
 
 import importlib
-import inspect
+from functools import partial
 import math
 import sys
 
@@ -36,11 +36,12 @@ def _update_state_oracle(
     value: torch.Tensor,
     gate: torch.Tensor,
     route: torch.Tensor,
+    *, work_dtype=torch.float64,
 ) -> LogArkState:
-    mean, log_mass = (tensor.double() for tensor in state)
-    k_log = k_log.double()
-    value = value.double()
-    gate = gate.double()
+    mean, log_mass = (tensor.to(work_dtype) for tensor in state)
+    k_log = k_log.to(work_dtype)
+    value = value.to(work_dtype)
+    gate = gate.to(work_dtype)
     route = route.to(torch.bool)
     decayed = torch.where(
         torch.isfinite(log_mass),
@@ -89,6 +90,7 @@ def _decode_oracle(
     attention_scale: float,
     *,
     fp32_probabilities: bool = False,
+    work_dtype=torch.float64,
 ) -> torch.Tensor:
     # Default: mathematical FP64 attention. The opt-in mode isolates the
     # contraction after rounding max-shifted, unnormalized probabilities to
@@ -99,22 +101,22 @@ def _decode_oracle(
     G = HQ // H
     GKV = HQ // HK
     outputs = torch.empty(
-        (B, HQ, state.mean.shape[-1]), device=q_log.device, dtype=torch.float64
+        (B, HQ, state.mean.shape[-1]), device=q_log.device, dtype=work_dtype
     )
     for b in range(B):
         for hq in range(HQ):
             h = hq // G
             hk = hq // GKV
             leaves = (
-                q_log[b, hq].double()
-                + state.log_mass[b, h].double()
+                q_log[b, hq].to(work_dtype)
+                + state.log_mass[b, h].to(work_dtype)
                 + math.log(linear_scale)
             )
             linear_log = torch.logsumexp(leaves, dim=0)
             if torch.isfinite(linear_log):
                 linear_weight = torch.exp(leaves - linear_log)
                 linear_mean = torch.sum(
-                    linear_weight[:, None] * state.mean[b, h].double(), dim=0
+                    linear_weight[:, None] * state.mean[b, h].to(work_dtype), dim=0
                 )
             else:
                 linear_mean = torch.zeros_like(outputs[b, hq])
@@ -128,17 +130,17 @@ def _decode_oracle(
                 attention_logits = (
                     torch.einsum(
                         "d,td->t",
-                        q_attn[b, hq].double(),
-                        k_cache[b, valid_slots, hk].double(),
+                        q_attn[b, hq].to(work_dtype),
+                        k_cache[b, valid_slots, hk].to(work_dtype),
                     )
                     * attention_scale
-                    + log_cum[b, q_pos[b, hq], hq].double()
-                    - logk[b, valid_slots, hk].double()
+                    + log_cum[b, q_pos[b, hq], hq].to(work_dtype)
+                    - logk[b, valid_slots, hk].to(work_dtype)
                 )
                 attention_log = torch.logsumexp(attention_logits, dim=0)
                 if fp32_probabilities:
                     maximum = attention_logits.max()
-                    probability = torch.exp(attention_logits - maximum).float().double()
+                    probability = torch.exp(attention_logits - maximum).float().to(work_dtype)
                     mass = probability.sum()
                     attention_weight = probability / mass
                     attention_log = maximum + mass.log()
@@ -146,12 +148,12 @@ def _decode_oracle(
                     attention_weight = torch.softmax(attention_logits, dim=0)
                 attention_mean = torch.sum(
                     attention_weight[:, None]
-                    * v_cache[b, valid_slots, hk].double(),
+                    * v_cache[b, valid_slots, hk].to(work_dtype),
                     dim=0,
                 )
             else:
                 attention_log = torch.tensor(
-                    -torch.inf, device=q_log.device, dtype=torch.float64
+                    -torch.inf, device=q_log.device, dtype=work_dtype
                 )
                 attention_mean = torch.zeros_like(outputs[b, hq])
 
@@ -173,7 +175,7 @@ def _decode_oracle(
 
 def _check_reuse_oracle(
     batch, heads, key_dim, value_dim, strided, feature_map, dtype, history=5, scan_only=False,
-    state_dtype=torch.float32,
+    state_dtype=torch.float32, *, precision_policy=None,
 ):
     B, HQ, H, HK, K, V, TK = batch, heads, 4, 4, key_dim, value_dim, history
     generator = torch.Generator(device="cuda").manual_seed(9201)
@@ -295,6 +297,18 @@ def _check_reuse_oracle(
     torch.testing.assert_close(
         state_comparison_value(state_actual.mean, state_expected.mean), state_expected.mean, rtol=1e-12, atol=1e-10
     )
+    # Input-capture callers exit inside invoke(), before the accuracy checks.
+    assert precision_policy is not None
+    baseline = eager_decode(dict(
+        initial_state=state0, q_feature_log=q_log, k_feature_log=k_log,
+        v_linear=v_new, linear_route=route, logf_linear=gate, q_attn=q_attn,
+        k_buf=k_cache, v_buf=v_cache, key_idx=key_idx, q_pos_start=q_pos,
+        logf_cumsum=log_cum, logk_buf=logk, n_valid=n_valid,
+        attention_scale=K**-0.5, linear_scale=K**-0.5,
+    ))
+    precision_policy.assert_close(actual[:, 0].double(), expected, kind="forward", baseline=baseline)
+    for field, ref, kind in zip(state_actual, state_expected, ("state", "log")):
+        precision_policy.assert_close(state_comparison_value(field, ref), ref, kind=kind)
     output_tolerance = {
         torch.float32: 2e-5,
         torch.bfloat16: 2e-2,
@@ -309,12 +323,46 @@ def _check_reuse_oracle(
     assert torch.isfinite(actual).all()
 
 
-def fp32_clone(fn):
- ns=fn.__globals__.copy();s=inspect.getsource(fn).replace('.double()','.float()').replace('torch.float64','torch.float32');exec(s,ns);return ns[fn.__name__]
+update32 = partial(_update_state_oracle, work_dtype=torch.float32)
+decode32 = partial(_decode_oracle, work_dtype=torch.float32)
 
 
-update32 = fp32_clone(_update_state_oracle)
-decode32 = fp32_clone(_decode_oracle)
+def eager_decode(a):
+    """One-token eager baseline. Round QK, probabilities and PV at storage
+    precision. Keep state update, normalization and branch mixing in FP32.
+    Group heads without expanding the cache over queries.
+    """
+    q = a["q_attn"][:, 0]
+    k, v = a["k_buf"].transpose(1, 2), a["v_buf"].transpose(1, 2)
+    batch, heads, _ = q.shape
+    _, kv_heads, length, _ = k.shape
+    state = update32(a["initial_state"], a["k_feature_log"][:, 0], a["v_linear"][:, 0],
+                     a["logf_linear"][:, 0], a["linear_route"][:, 0, :, 0])
+    def normalize(scores):
+        mass = scores.logsumexp(-1, keepdim=True)
+        weights = torch.where(torch.isfinite(mass), (scores - mass).exp(), 0.)
+        return mass.flatten(1), weights.to(q.dtype)
+
+    feature = a["q_feature_log"][:, 0].float().unflatten(1, (state.mean.size(1), -1))
+    linear_log, weights = normalize(feature + state.log_mass.unsqueeze(2) + math.log(a["linear_scale"]))
+    linear = (weights @ state.mean.to(q.dtype)).flatten(1, 2).float()
+    pos = a["q_pos_start"].reshape(batch, -1).long()
+    pos = pos.repeat_interleave(heads // pos.size(1), 1)
+    history = a["logf_cumsum"]
+    history = history.repeat_interleave(heads // history.size(-1), -1)
+    decay = history.gather(1, pos[:, None]).squeeze(1)
+    scores = (q.unflatten(1, (kv_heads, -1)) @ k.transpose(-2, -1)).float()
+    scores = scores * a["attention_scale"] + decay.reshape(batch, kv_heads, -1, 1)
+    scores = scores - a["logk_buf"].transpose(1, 2).unsqueeze(2)
+    valid = torch.arange(length, device=q.device) < a["n_valid"][..., None]
+    visible = a["key_idx"].transpose(1, 2).unsqueeze(2) <= pos.reshape(batch, kv_heads, -1, 1)
+    attn_log, probs = normalize(scores.masked_fill(~(visible & valid.unsqueeze(2)), -torch.inf))
+    attention = (probs @ v).flatten(1, 2).float()
+    logs = torch.stack((linear_log, attn_log), -1)
+    mix = torch.where(torch.isfinite(logs).any(-1, keepdim=True), logs.softmax(-1), 0.)
+    return (mix[..., :1] * linear + mix[..., 1:] * attention).to(q.dtype)
+
+
 CACHE = {}
 
 
@@ -341,6 +389,11 @@ def check_actual_policy(name,shape,dtype,precision_policy,monkeypatch, state_dty
  args,state64,ref,base=CACHE[key]
  kwargs=dict(args);kwargs['final_state_buffers']=LogArkState(*(torch.full_like(t,float('nan')) for t in args['initial_state']))
  actual,state=__import__('fla.ops.ark.log_state_recurrence.decode',fromlist=['_fused_decode_step_logstate'])._fused_decode_step_logstate(**kwargs)
+ if dtype == torch.bfloat16:
+  rounded = dict(kwargs, q_feature_log=kwargs["q_feature_log"].bfloat16(),
+                 k_feature_log=kwargs["k_feature_log"].bfloat16(),
+                 final_state_buffers=LogArkState(*(torch.empty_like(x) for x in state)))
+  _check_scan(rounded, precision_policy)
  precision_policy.assert_close(actual[:,0].double(),ref,kind='forward',baseline=base.double())
  precision_policy.assert_close(state_comparison_value(state.mean, state64.mean),state64.mean,kind='state')
  precision_policy.assert_close(state_comparison_value(state.log_mass, state64.log_mass),state64.log_mass,kind='log')
@@ -387,16 +440,69 @@ def scan_inputs(monkeypatch,b,hq,k,v,capacity,n,dtype,seed=7283, state_dtype=tor
     return a
 
 
-def check_scan(a,policy):
+def _uniform_history_oracle(a, state, count):
+    """Batch independent query heads for the dense-prefix schedule test."""
+    dtype = state.mean.dtype
+    q = a["q_attn"][:, 0].to(dtype)
+    batch, heads, _ = q.shape
+    assert (a["n_valid"] == count).all()
+    positions = a["q_pos_start"].long()
+    indices = a["key_idx"][:, :count].repeat_interleave(heads // a["key_idx"].size(2), 2)
+    assert (indices <= positions[:, None]).all()
+
+    def expand(x):
+        return x.repeat_interleave(heads // x.size(1), 1).to(dtype)
+
+    leaves = a["q_feature_log"][:, 0].to(dtype) + expand(state.log_mass) + math.log(a["linear_scale"])
+    def log_mass(rows):
+        # FP32 reduction order changes when CUDA batches the rows. Keep the
+        # same reductions as the scalar oracle before rounding its output.
+        if rows.dtype == torch.float32:
+            return torch.stack([r.logsumexp(0) for r in rows.flatten(0, 1)]).view(batch, heads)
+        return rows.logsumexp(-1)
+
+    linear_log = log_mass(leaves)
+    weights = (leaves - linear_log[..., None]).exp()
+    linear = (weights[..., None] * expand(state.mean)).sum(-2)
+
+    def cache(name):
+        return expand(a[name][:, :count].transpose(1, 2))
+
+    decay = a["logf_cumsum"].gather(1, positions[:, None]).squeeze(1).to(dtype)
+    logits = torch.einsum("bhd,bhtd->bht", q, cache("k_buf")) * a["attention_scale"]
+    logits = logits + decay[..., None] - cache("logk_buf")
+    soft = (logits.softmax(-1)[..., None] * cache("v_buf")).sum(-2)
+    mix = torch.stack((linear_log, log_mass(logits)), -1).softmax(-1)
+    return mix[..., :1] * linear + mix[..., 1:] * soft
+
+
+def check_scan(a,policy, *, uniform_history=None):
+    if a["q_attn"].dtype == torch.bfloat16 and a["q_feature_log"].dtype == torch.float32:
+        _check_scan(dict(a, q_feature_log=a["q_feature_log"].bfloat16(),
+                         k_feature_log=a["k_feature_log"].bfloat16()), policy, uniform_history)
+    return _check_scan(a, policy, uniform_history)
+
+
+def _check_scan(a,policy,uniform_history=None):
     state_dtype = a["initial_state"].mean.dtype
     state64=_update_state_oracle(a['initial_state'],a['k_feature_log'][:,0],a['v_linear'][:,0],a['logf_linear'][:,0],a['linear_route'][:,0,:,0])
     state32=update32(a['initial_state'],a['k_feature_log'][:,0],a['v_linear'][:,0],a['logf_linear'][:,0],a['linear_route'][:,0,:,0])
     def ref(fn,state):
+        if uniform_history is not None:
+            batched = _uniform_history_oracle(a, state, uniform_history)
+            # Cross-check the first batch element with the scalar head loop.
+            sample = fn(a['q_feature_log'][:1, 0], LogArkState(*(v[:1] for v in state)),
+                        a['linear_scale'], a['q_attn'][:1, 0], a['k_buf'][:1], a['v_buf'][:1],
+                        a['key_idx'][:1], a['q_pos_start'][:1], a['logf_cumsum'][:1],
+                        a['logk_buf'][:1], a['n_valid'][:1], a['attention_scale'])
+            torch.testing.assert_close(batched[:1], sample, rtol=2e-12, atol=2e-12)
+            return batched
         return fn(a['q_feature_log'][:,0],state,a['linear_scale'],a['q_attn'][:,0],a['k_buf'],a['v_buf'],a['key_idx'],a['q_pos_start'],a['logf_cumsum'],a['logk_buf'],a['n_valid'],a['attention_scale'])
     expected=ref(_decode_oracle,state64)
     baseline=ref(decode32,state32).to(a['q_attn'].dtype)
     for x in a['final_state_buffers']:x.fill_(float('nan'))
     actual,state=importlib.import_module('fla.ops.ark.log_state_recurrence.decode')._fused_decode_step_logstate(**a)
+    policy.assert_close(actual[:, 0].double(), expected, kind="forward", baseline=eager_decode(a))
     policy.assert_close(actual[:,0].double(),expected,kind='forward',baseline=baseline.double())
     policy.assert_close(state_comparison_value(state.mean, state64.mean),state64.mean,kind='state')
     policy.assert_close(state_comparison_value(state.log_mass, state64.log_mass),state64.log_mass,kind='log')
@@ -451,27 +557,6 @@ def check_branch_mass_underflow(precision_policy, monkeypatch, log_mass, state_d
     out, _ = importlib.import_module(
         'fla.ops.ark.log_state_recurrence.decode'
     )._fused_decode_step_logstate(**args)
-    # This endpoint can have an eager error smaller than one FP32 output ULP.
-    # Keep its baseline-relative budget, with a one-ULP floor local to this
-    # test; all other policies and the shared precision policy are unchanged.
-    from tests.precision_policy import RelativeErrorBudget
-    if isinstance(precision_policy.forward, RelativeErrorBudget):
-        actual = out[:, 0].double()
-        assert actual.shape == expected.shape == baseline.shape
-        assert all(torch.isfinite(x).all() for x in (actual, expected, baseline))
-        rounded = expected.float()
-        spacing = torch.maximum(
-            (torch.nextafter(rounded, torch.full_like(rounded, torch.inf)).double() - rounded.double()).abs(),
-            (rounded.double() - torch.nextafter(rounded, torch.full_like(rounded, -torch.inf)).double()).abs(),
-        )
-        relative_budget = precision_policy.forward.multiplier * (baseline.double() - expected).abs().max()
-        limit = torch.maximum(spacing, relative_budget)
-        error = (actual - expected).abs()
-        assert torch.all(error <= limit), (
-            f"underflow output error {error.max().item():.9e} exceeds "
-            f"baseline budget / one-FP32-ULP floor {limit.max().item():.9e}"
-        )
-    else:
-        precision_policy.assert_close(
-            out[:, 0].double(), expected, kind='forward', baseline=baseline.double(),
-        )
+    precision_policy.assert_close(
+        out[:, 0].double(), expected, kind="forward", baseline=baseline.double(),
+    )

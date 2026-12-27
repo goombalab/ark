@@ -113,7 +113,7 @@ def mix_logits_vs_quadratic_KL(
         float("-inf"),
     )
 
-    logits32 = router_logits.float()
+    logits32 = router_logits.to(torch.promote_types(router_logits.dtype, torch.float32))
     log_softmax_weight = F.logsigmoid(logits32).unsqueeze(1).unsqueeze(-1)
     log_linear_weight = F.logsigmoid(-logits32).unsqueeze(1).unsqueeze(-1)
     mix_logp = torch.logaddexp(
@@ -130,7 +130,7 @@ def _log_feature_and_log_jacobian(
     preactivation: torch.Tensor,
     feature_code: int,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    value = preactivation.float()
+    value = preactivation.to(torch.promote_types(preactivation.dtype, torch.float32))
     finite = torch.isfinite(value)
     invalid = torch.full_like(value, torch.nan)
     if feature_code == _LOG_FEATURE_CODES["exp"]:
@@ -165,28 +165,15 @@ def _signed_exp_product(
 ) -> torch.Tensor:
     """Return ``value * exp(log_factor)`` without premature underflow."""
 
-    # Re-exponentiating log(finfo.max) can round to infinity.  When the
-    # nonpositive factor is representable as a normal FP32 value, ordinary
-    # multiplication is both safe (factor <= 1) and exact at that boundary.
-    # Reserve the signed-log path for the subnormal tail it is needed to
-    # rescue.
-    direct = value * torch.exp(log_factor)
-    log_product = torch.sign(value) * torch.exp(
-        torch.log(value.abs()) + log_factor
-    )
-    result = torch.where(
-        # Keep a conservative margin above log(FP32 tiny) (~-87.34); CUDA's
-        # approximate exp may flush values at that exact boundary.
-        log_factor >= -80.0,
-        direct,
-        log_product,
-    )
-    return torch.where(value == 0.0, torch.zeros_like(result), result)
-
+    # Both factors are at most one. Split the exponent so a small weight
+    # cannot vanish before multiplication by a large finite cotangent.
+    limit = math.log(torch.finfo(value.dtype).tiny) + 1.0
+    high = log_factor.clamp_min(limit)
+    return (value * high.exp()) * (log_factor - high).exp()
 
 
 def _fp32_sum(value: torch.Tensor, dim: int) -> torch.Tensor:
-    return value.sum(dim=dim, dtype=torch.float32)
+    return value.sum(dim=dim, dtype=torch.promote_types(value.dtype, torch.float32))
 
 
 class _LogFeatureLinearEager(torch.autograd.Function):
@@ -240,7 +227,7 @@ class _LogFeatureLinearEager(torch.autograd.Function):
             k_log,
             ctx.feature_code,
         )
-        grad32 = grad_output.float()
+        grad32 = grad_output.to(q32.dtype)
         dq = torch.zeros_like(q32)
         dk_contributions = []
         k_high_range = (
@@ -442,7 +429,7 @@ def compute_alignment_eager(
     decay = (
         logf_cumsum[bidx, idx].reshape(B, Qn, Hkv, decay_groups).unsqueeze(2)
         - logf_cumsum.reshape(B, T, Hkv, decay_groups).unsqueeze(1)
-    ).float()
+    ).to(torch.promote_types(logf_cumsum.dtype, torch.float32))
 
     q_selected = q[bidx, idx].reshape(B, Qn, Hkv, G, D)
     logits_att = (

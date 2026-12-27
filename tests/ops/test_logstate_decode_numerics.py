@@ -125,9 +125,7 @@ def test_equal_large_branch_means_remain_finite(value, precision_policy, monkeyp
     out, _ = importlib.import_module(
         'fla.ops.ark.log_state_recurrence.decode'
     )._fused_decode_step_logstate(**args)
-    precision_policy.assert_close(
-        out[:, 0].double(), expected, kind='forward', baseline=expected,
-    )
+    torch.testing.assert_close(out[:, 0].double(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize('log_mass', [-80.0, -90.0, -100.0, -104.0, -106.0, -110.0])
@@ -207,7 +205,7 @@ def test_opposite_extreme_means(branch, value, sign, precision_policy, monkeypat
         a['k_feature_log'][..., 0] = 0; a['v_linear'].fill_(-sign * value)
     out, state = importlib.import_module('fla.ops.ark.log_state_recurrence.decode')._fused_decode_step_logstate(**a)
     expected = torch.zeros_like(out, dtype=torch.float64)
-    precision_policy.assert_close(out.double(), expected, kind='forward', baseline=expected)
+    torch.testing.assert_close(out.double(), expected, rtol=0, atol=0)
     if branch == 'update':
         precision_policy.assert_close(state.mean.double(), torch.zeros_like(state.mean, dtype=torch.float64), kind='state')
 

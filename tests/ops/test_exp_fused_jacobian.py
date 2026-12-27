@@ -481,7 +481,7 @@ def _diagnostic_grad(value):
     return value.requires_grad_()
 
 
-def test_diagnostic_moderate_parity():
+def test_diagnostic_moderate_parity(precision_policy):
     generator = torch.Generator(device="cuda").manual_seed(71101)
     q_log = _diagnostic_grad(
         0.5
@@ -589,6 +589,12 @@ def test_diagnostic_moderate_parity():
         attention_log_ref.grad,
     )
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=5e-3)
+    inputs = (q_log, k_log, value, raw_gate, route, attention_mean, attention_log, upstream)
+    oracle, gradients = _fp64_log_feature_blend_reference(*inputs, scale=0.25)
+    baseline, low_grads = low_precision_feature_reference("exp", *inputs, scale=0.25)
+    precision_policy.assert_close(actual, oracle, baseline=baseline, kind="forward")
+    for got, ref, low in zip(actual_gradients, gradients, low_grads):
+        precision_policy.assert_close(got, ref, baseline=low, kind="backward")
     for got, want in zip(actual_gradients, expected_gradients):
         assert torch.isfinite(got).all()
         torch.testing.assert_close(got, want, rtol=3e-2, atol=5e-3)

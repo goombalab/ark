@@ -245,7 +245,7 @@ def test_custom_op_fake_schemas_match_new_arity():
     ],
 )
 def test_fp16_fp32_v2_against_float64_reference(
-    dtype, output_tol, grad_tol, logf_grad_tol
+    dtype, output_tol, grad_tol, logf_grad_tol, precision_policy
 ):
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
@@ -309,6 +309,14 @@ def test_fp16_fp32_v2_against_float64_reference(
         (grad_out.double(), grad_log_norm.double()),
     )
 
+    from tests.ops.packed_attention_reference import packed_attention_reference
+    low = packed_attention_reference(q, k, v, q_pos_start, logf_cumsum, scale, key_idx,
+                                     n_valid=n_valid, compute_dtype=dtype)
+    low_grads = torch.autograd.grad(low, (q, k, v, logf_cumsum), (grad_out, grad_log_norm))
+    precision_policy.assert_close(out.double(), out_ref, baseline=low[0], kind="forward")
+    precision_policy.assert_close(log_norm.double(), log_norm_ref, kind="log")
+    for actual, ref, base in zip(grads, ref_grads, low_grads):
+        precision_policy.assert_close(actual.double(), ref, baseline=base, kind="backward")
     torch.testing.assert_close(
         out.float(), out_ref.float(), atol=output_tol, rtol=output_tol
     )

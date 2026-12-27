@@ -145,7 +145,7 @@ def _safe_blend_reference(
 
 @pytest.mark.parametrize("offset", [100.0, 1000.0])
 def test_blend_common_positive_logmass_shift_preserves_forward_and_vjp(
-    offset: float,
+    offset: float, precision_policy,
 ):
     """Exercise comparable, mixed-extrema, single, and empty branch merges."""
 
@@ -196,6 +196,7 @@ def test_blend_common_positive_logmass_shift_preserves_forward_and_vjp(
         shifted_attention,
         grad_output,
     )
+    precision_policy.assert_close(shifted.double(), reference, kind="state")
     torch.testing.assert_close(
         shifted.double(), reference, rtol=2e-6, atol=2e-6
     )
@@ -220,6 +221,7 @@ def test_blend_common_positive_logmass_shift_preserves_forward_and_vjp(
         torch.testing.assert_close(
             actual, unshifted, rtol=0.0, atol=0.0
         )
+        precision_policy.assert_close(actual.double(), expected, kind="state")
         torch.testing.assert_close(
             actual.double(), expected, rtol=3e-6, atol=3e-6
         )
@@ -713,7 +715,7 @@ def _packed_attention_sentinel_inputs(
     "case", ["plus-100", "plus-1000", "mixed-extrema"]
 )
 def test_packed_attention_positive_logits_match_max_shifted_fp64_vjp(
-    case: str,
+    case: str, precision_policy,
 ):
     device_name = torch.cuda.get_device_name().upper()
     if "H100" not in device_name and "B300" not in device_name:
@@ -778,15 +780,20 @@ def test_packed_attention_positive_logits_match_max_shifted_fp64_vjp(
         reference_leaves,
         (grad_output.double(), grad_log.double()),
     )
+    from tests.ops.packed_attention_reference import packed_attention_reference
+    low = packed_attention_reference(q, k, value, q_pos_start, logf_cumsum, scale, key_idx,
+                                     n_valid=n_valid, compute_dtype=q.dtype)
+    precision_policy.assert_close(output.double(), reference_output, baseline=low[0], kind="forward")
+    precision_policy.assert_close(log_norm.double(), reference_log, kind="log")
     torch.testing.assert_close(
         output.double(), reference_output, rtol=4e-4, atol=4e-4
     )
     torch.testing.assert_close(
         log_norm.double(), reference_log, rtol=4e-5, atol=3e-3
     )
-    for actual, expected in zip(
-        actual_gradients, reference_gradients
-    ):
+    low_grads = torch.autograd.grad(low, (q, k, value, logf_cumsum), (grad_output, grad_log))
+    for actual, expected, base in zip(actual_gradients, reference_gradients, low_grads):
+        precision_policy.assert_close(actual.double(), expected, baseline=base, kind="backward")
         torch.testing.assert_close(
             actual.double(), expected, rtol=4e-3, atol=4e-3
         )
@@ -796,7 +803,7 @@ def test_packed_attention_positive_logits_match_max_shifted_fp64_vjp(
     "case", ["plus-100", "plus-1000", "mixed-extrema"]
 )
 def test_packed_attention_decode_positive_logits_match_max_shifted_fp64_oracle(
-    case: str,
+    case: str, precision_policy,
 ):
     device_name = torch.cuda.get_device_name().upper()
     if "H100" not in device_name and "B300" not in device_name:
@@ -834,6 +841,11 @@ def test_packed_attention_decode_positive_logits_match_max_shifted_fp64_oracle(
     )
     assert float(raw_logits.max().item()) >= 99.0
     assert torch.isinf(torch.exp(raw_logits.float())).any()
+    from tests.ops.packed_attention_reference import packed_attention_reference
+    low = packed_attention_reference(q, k, value, q_pos_start, logf_cumsum, scale, key_idx,
+                                     n_valid=n_valid, compute_dtype=q.dtype)
+    precision_policy.assert_close(output.double(), reference_output, baseline=low[0], kind="forward")
+    precision_policy.assert_close(log_norm.double(), reference_log, kind="log")
     torch.testing.assert_close(
         output.double(), reference_output, rtol=4e-4, atol=4e-4
     )

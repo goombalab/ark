@@ -384,6 +384,26 @@ def _make_case(feature_map: str, scenario: str) -> dict[str, object]:
     }
 
 
+def _activated_baseline(feature_map, q, k, v, gate, route, mean, log, upstream, scale):
+    """Apply the same activation storage boundary before eager recurrent math."""
+    from tests.ark_low_precision_baseline import eager_log_feature_prefill
+
+    leaves = tuple(x.detach().clone().requires_grad_() for x in (q, k, v, gate, mean, log))
+    q_low, k_low = (_activation_with_storage_policy(feature_map, x) for x in leaves[:2])
+    output = eager_log_feature_prefill(
+        relu_log_feature(q_low), relu_log_feature(k_low), *leaves[2:4],
+        route, *leaves[4:], scale=scale,
+    )
+    grads = torch.autograd.grad(output, (*leaves, q_low, k_low), upstream)
+    return output, grads[:6], grads[6:]
+
+
+def _check_policy(policy, output, gradients, reference, expected, low, low_grads):
+    policy.assert_close(output, reference, baseline=low, kind="forward")
+    for got, ref, base in zip(gradients, expected, low_grads, strict=True):
+        policy.assert_close(got, ref, baseline=base, kind="backward")
+
+
 def _fp64_reference(
     feature_map: str,
     q_pre: torch.Tensor,
@@ -513,6 +533,7 @@ def _fp64_reference(
 def test_stable_feature_map_extreme_forward_backward_matches_fp64(
     feature_map: str,
     scenario: str,
+    precision_policy,
 ):
     case = _make_case(feature_map, scenario)
     q_pre = case["q_pre"].cuda().requires_grad_(True)
@@ -572,6 +593,10 @@ def test_stable_feature_map_extreme_forward_backward_matches_fp64(
     torch.testing.assert_close(
         output.double(), reference, rtol=2e-2, atol=5e-3
     )
+    low, low_grads, _ = _activated_baseline(
+        feature_map, q_pre, k_pre, value, raw_gate, route, attention_mean, attention_log, upstream, scale,
+    )
+    _check_policy(precision_policy, output, actual_gradients, reference, expected_gradients, low, low_grads)
     names = ("dq_pre", "dk_pre", "dv", "dgate", "dattention_mean", "dattention_log")
     tolerances = (
         (3e-2, 8e-3),
@@ -666,6 +691,7 @@ def _assert_strict_log_feature_all_linear_case(
     k_values: tuple[float, float],
     expected_dk_lane_factors: tuple[float, float] = (0.5, 0.5),
     prefill,
+    precision_policy,
 ) -> None:
     """Compare a numerically erased positive dot with its exact FP64 VJP."""
 
@@ -782,6 +808,11 @@ def _assert_strict_log_feature_all_linear_case(
     expected_output = (
         torch.arange(T, device="cuda", dtype=torch.float64) / 2.0
     ).reshape(B, T, H, V)
+    low, low_grads = low_precision_feature_reference(
+        feature_map, q_preactivation, k_preactivation, value, raw_gate, route,
+        attention_mean, attention_log, upstream, scale=1.0,
+    )
+    _check_policy(precision_policy, output, actual_gradients, reference, expected_gradients, low, low_grads)
     torch.testing.assert_close(reference, expected_output, rtol=0.0, atol=1e-12)
     torch.testing.assert_close(
         reference[:, -1],
@@ -858,10 +889,11 @@ def _assert_strict_log_feature_all_linear_case(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='stable feature-map kernels require CUDA')
-def test_exp_disjoint_extrema_keep_strictly_positive_linear_mass_and_vjp():
+def test_exp_disjoint_extrema_keep_strictly_positive_linear_mass_and_vjp(precision_policy):
     """Independent q/k maxima must not erase their finite EXP overlap."""
 
     _assert_strict_log_feature_all_linear_case(
+        precision_policy=precision_policy,
         feature_map="exp",
         q_values=(100.0, -100.0),
         k_values=(-100.0, 100.0),
@@ -870,10 +902,11 @@ def test_exp_disjoint_extrema_keep_strictly_positive_linear_mass_and_vjp():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='stable feature-map kernels require CUDA')
-def test_one_plus_elu_all_underflow_keeps_strictly_positive_linear_mass_and_vjp():
+def test_one_plus_elu_all_underflow_keeps_strictly_positive_linear_mass_and_vjp(precision_policy):
     """Finite negative 1+ELU tails remain live in log-feature coordinates."""
 
     _assert_strict_log_feature_all_linear_case(
+        precision_policy=precision_policy,
         feature_map="1+elu",
         q_values=(-120.0, -120.0),
         k_values=(-120.0, -120.0),
@@ -882,10 +915,11 @@ def test_one_plus_elu_all_underflow_keeps_strictly_positive_linear_mass_and_vjp(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='stable feature-map kernels require CUDA')
-def test_one_plus_elu_mixed_branches_keep_disjoint_positive_mass_and_vjp():
+def test_one_plus_elu_mixed_branches_keep_disjoint_positive_mass_and_vjp(precision_policy):
     """Negative EXP tails and positive log1p lanes share one stable dot."""
 
     _assert_strict_log_feature_all_linear_case(
+        precision_policy=precision_policy,
         feature_map="1+elu",
         q_values=(-120.0, 3.0),
         k_values=(2.0, -120.0),
@@ -1666,6 +1700,7 @@ def test_feature_map_bf16_storage_forward_and_gradients_match_fp64(
     feature_map: str,
     storage_dtype: torch.dtype,
     sequence_length: int,
+    precision_policy,
 ):
     B, T, HS, HQ, K, V = 1, sequence_length, 2, 4, 8, 8
     values = _reduced_storage_values(feature_map)
@@ -1792,6 +1827,15 @@ def test_feature_map_bf16_storage_forward_and_gradients_match_fp64(
         feature_expected[4].to(attention_mean.dtype),
         feature_expected[5].to(attention_log.dtype),
     )
+    low, low_grads, feature_grads = _activated_baseline(
+        feature_map, q_pre, k_pre, value, raw_gate, route, attention_mean, attention_log, upstream, 0.125,
+    )
+    _check_policy(precision_policy, output, actual, reference,
+                  (q_pre_expected, k_pre_expected, *feature_expected[2:]), low, low_grads)
+    for grad, ref, base, mask in zip((q.grad, k.grad), feature_expected[:2], feature_grads,
+                                     (q_feature_mask, k_feature_mask)):
+        if mask.any():
+            precision_policy.assert_close(grad[mask], ref[mask], baseline=base[mask], kind="backward")
     for got, want in zip(actual, expected):
         assert got is not None and torch.isfinite(got).all()
         torch.testing.assert_close(

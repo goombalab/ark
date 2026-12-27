@@ -12,7 +12,14 @@ from fla.ops.utils.decay import scaled_log_sigmoid
 from fla.ops.utils.decay import log_decay
 from fla.ops.ark.routing import logit_threshold, routing_masks_from_logits
 
-from tests.modules.decode_test_utils import policy_check
+def _check_decay(actual, x, divisor, precision_policy):
+    expected = F.logsigmoid(x.double()) / divisor
+    baseline = F.logsigmoid(x.float()) / divisor
+    finite = torch.isfinite(expected)
+    assert torch.equal(torch.isfinite(actual), finite)
+    if finite.any():
+        precision_policy.assert_close(actual[finite].double(), expected[finite],
+                                      baseline=baseline[finite], kind="forward")
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -121,17 +128,22 @@ def test_bf16_model_prefill_and_cached_decode_do_not_materialize_scores(feature_
 
 @pytest.mark.parametrize('shape',[(1,),(33,),(8,1,4),(65,1,4),(0,)])
 @pytest.mark.parametrize('div',[1.,4.,16.])
-def test_scaled_log_sigmoid_matches_native_reference(shape,div):
+def test_scaled_log_sigmoid_matches_native_reference(shape,div,precision_policy):
     x=(torch.randn(shape,device='cuda')*30).bfloat16()
     with torch.no_grad():a=scaled_log_sigmoid(x,div,is_decode=True)
     ref=F.logsigmoid(x.double())/div
-    if x.numel():policy_check(a,ref,F.logsigmoid(x.float())/div)
+    _check_decay(a, x, div, precision_policy)
+    if x.numel():
+        # Preserve the earlier joint limits in addition to the CLI budget.
+        from tests.modules.decode_test_utils import policy_check
+        policy_check(a, ref, F.logsigmoid(x.float()) / div)
     assert a.shape==x.shape and a.dtype==torch.float32
 
 
-def test_scaled_log_sigmoid_preserves_nonfinite_behavior():
+def test_scaled_log_sigmoid_preserves_nonfinite_behavior(precision_policy):
     x=torch.tensor([float('-inf'),float('inf'),float('nan'),-100,0,100],device='cuda',dtype=torch.bfloat16)
     a=scaled_log_sigmoid(x,4,is_decode=True);b=F.logsigmoid(x.float())/4
+    _check_decay(a, x, 4, precision_policy)
     torch.testing.assert_close(a,b,rtol=1e-6,atol=1e-7,equal_nan=True)
 
 
@@ -149,6 +161,7 @@ def test_decode_decay_and_routing_match_references(batch,hs,hk,threshold,precisi
     torch.testing.assert_close(sm,mask,rtol=0,atol=0)
     torch.testing.assert_close(linear,(~mask).repeat_interleave(hs//hk,-1).unsqueeze(-1),rtol=0,atol=0)
     torch.testing.assert_close(gate,torch.nn.functional.logsigmoid(raw.float())/4,rtol=1e-6,atol=1e-7)
+    _check_decay(gate, raw, 4, precision_policy)
     if raw.numel():
         ref=torch.nn.functional.logsigmoid(raw.double())/4
         counterpart=torch.nn.functional.logsigmoid(raw.float())/4
@@ -156,10 +169,11 @@ def test_decode_decay_and_routing_match_references(batch,hs,hk,threshold,precisi
 
 
 @torch.inference_mode()
-def test_decode_decay_and_routing_preserve_nonfinite_and_threshold_rounding():
+def test_decode_decay_and_routing_preserve_nonfinite_and_threshold_rounding(precision_policy):
     x=torch.tensor([-float('inf'),float('inf'),float('nan'),0.],device='cuda',dtype=torch.bfloat16).view(1,1,4)
     gate = log_decay(x, 4., is_decode=True)
     _, sm, linear = routing_masks_from_logits(x, .7, 4, return_scores=False)
+    _check_decay(gate, x, 4, precision_policy)
     torch.testing.assert_close(gate,torch.nn.functional.logsigmoid(x.float())/4,rtol=1e-6,atol=1e-7,equal_nan=True)
     torch.testing.assert_close(sm,torch.sigmoid(x)>.7,rtol=0,atol=0)
     torch.testing.assert_close(linear,(~sm).unsqueeze(-1),rtol=0,atol=0)
@@ -206,11 +220,13 @@ def test_decay_empty_and_reuse(dtype):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
-def test_decay_double_backward():
+def test_decay_double_backward(precision_policy):
     x=torch.randn(33,device='cuda',requires_grad=True)
     first,=torch.autograd.grad(scaled_log_sigmoid(x,4).sum(),x,create_graph=True)
     second,=torch.autograd.grad(first.sum(),x)
     s=torch.sigmoid(-x)
+    ref = (-x.double()).sigmoid()
+    precision_policy.assert_close(second.double(), -ref * (1 - ref) / 4, baseline=-s*(1-s)/4, kind="backward")
     torch.testing.assert_close(second,-s*(1-s)/4)
 
 
@@ -262,7 +278,7 @@ def test_decay_and_routing_projection_forward_and_gradients_match_oracle_across_
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-def test_decay_and_routing_projection_preserves_extremes_and_strides(dtype):
+def test_decay_and_routing_projection_preserves_extremes_and_strides(dtype, precision_policy):
     raw = torch.tensor(
         [
             -float("inf"),
@@ -281,6 +297,10 @@ def test_decay_and_routing_projection_preserves_extremes_and_strides(dtype):
     )
     x = raw.repeat(4, 1).t().unsqueeze(0)  # noncontiguous
     scores, mask, linear = routing_masks_from_logits(x, 1.0, 4)
+    finite = torch.isfinite(x)
+    precision_policy.assert_close(scores[finite].double(), x[finite].double().sigmoid(),
+                                  baseline=x[finite].float().sigmoid(), kind="forward")
+    _check_decay(scaled_log_sigmoid(x, 4), x, 4, precision_policy)
     torch.testing.assert_close(scores, x.float().sigmoid(), equal_nan=True)
     assert torch.equal(mask, x.sigmoid() > 1.0)
     assert torch.equal(linear, (~mask).unsqueeze(-1))
@@ -341,7 +361,7 @@ def test_decay_decode_preserves_updates_across_execution_modes(storage_rounding,
 
 
 @pytest.mark.parametrize('storage_rounding', [False, True])
-def test_decay_preserves_clamp_boundary_and_second_derivative(storage_rounding):
+def test_decay_preserves_clamp_boundary_and_second_derivative(storage_rounding, precision_policy):
     x = torch.tensor([-2., 0., 2.], device='cuda', requires_grad=True)
     boundary = (F.logsigmoid(x.detach()) / 4.)[1].item()
     y = scaled_log_sigmoid(x, 4., is_decode=True, storage_rounding=storage_rounding, clamp_min=boundary)
@@ -350,6 +370,11 @@ def test_decay_preserves_clamp_boundary_and_second_derivative(storage_rounding):
     expected_dx, = torch.autograd.grad(baseline.sum(), x, create_graph=True)
     ddx, = torch.autograd.grad(dx.sum(), x)
     expected_ddx, = torch.autograd.grad(expected_dx.sum(), x)
+    slope = (-x.double()).sigmoid()
+    active = x >= 0
+    precision_policy.assert_close(dx.double(), torch.where(active, slope / 4, 0.), baseline=expected_dx, kind="backward")
+    precision_policy.assert_close(ddx.double(), torch.where(active, -slope * (1-slope) / 4, 0.),
+                                  baseline=expected_ddx, kind="backward")
     torch.testing.assert_close(dx, expected_dx)
     torch.testing.assert_close(ddx, expected_ddx)
 
@@ -425,13 +450,13 @@ def test_mamba2_decay_forward_and_gradients_match_oracle_across_execution_modes(
 @pytest.mark.parametrize("shape", [(0, 1, 4), (1, 1, 4), (2, 17, 4)])
 @pytest.mark.parametrize("requires", [(True, True, True), (True, False, False),
                                     (False, True, False), (False, False, True)])
-def test_mamba2_partial_and_second_gradients(shape, requires):
+def test_mamba2_partial_and_second_gradients(shape, requires, precision_policy):
     torch.manual_seed(1804)
     raw = torch.randn(*shape, 2, device="cuda")[..., 0]
     values = (raw, torch.randn(4, device="cuda"), torch.randn(4, device="cuda"))
 
-    def derivatives(custom):
-        operands = tuple(value.detach().requires_grad_(needed) for value, needed in zip(values, requires))
+    def derivatives(custom, dtype=torch.float32):
+        operands = tuple(value.detach().to(dtype).requires_grad_(needed) for value, needed in zip(values, requires))
         x, rate, bias = operands
         result = (log_decay(x, 4., decay_type="Mamba2", a_log=rate, dt_bias=bias) if custom
                   else rate.exp() * (-F.softplus(x + bias)) / 4.)
@@ -441,8 +466,10 @@ def test_mamba2_partial_and_second_gradients(shape, requires):
         return first, second
 
     actual, reference = derivatives(True), derivatives(False)
-    for produced, expected in zip(actual, reference):
-        for value, target in zip(produced, expected):
+    for produced, expected, oracle in zip(actual, reference, derivatives(False, torch.float64)):
+        for value, target, ref in zip(produced, expected, oracle):
+            if value is not None and value.numel():
+                precision_policy.assert_close(value.double(), ref, baseline=target, kind="backward")
             assert (value is None) == (target is None)
             if value is not None:
                 torch.testing.assert_close(value, target)

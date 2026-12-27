@@ -255,8 +255,8 @@ def test_projection_prepares_algorithm_feature_representation(
         layer.num_state_heads,
     )
     transform = layer.log_feature_fn
-    torch.testing.assert_close(features.recurrent_features[0], transform(features.q_feature_preactivation))
-    torch.testing.assert_close(features.recurrent_features[1], transform(features.k_feature_preactivation))
+    torch.testing.assert_close(features.recurrent_features[0], transform(features.q_feature_preactivation), rtol=0, atol=0)
+    torch.testing.assert_close(features.recurrent_features[1], transform(features.k_feature_preactivation), rtol=0, atol=0)
 
 
 def test_qk_norms_are_separate_across_attention_paths():
@@ -268,7 +268,7 @@ def test_qk_norms_are_separate_across_attention_paths():
 
 @pytest.mark.parametrize("training, retain", [(True, False), (False, True), (False, False)])
 @pytest.mark.usefixtures("ark_cuda_defaults")
-def test_log_feature_preparation_retains_required_preactivations(training, retain):
+def test_log_feature_preparation_retains_required_preactivations(training, retain, precision_policy):
     layer = _tiny_layer(qk_norm=True, feature_map="1+elu")
     layer.train(training)
     x = torch.randn(1, 64, layer.hidden_size)
@@ -286,9 +286,13 @@ def test_log_feature_preparation_retains_required_preactivations(training, retai
         )
         expected_q = layer.q_norm_lin(layer.input_proj.q_proj(x).unflatten(-1, (4, 4)))
         expected_k = layer.k_norm_lin(layer.input_proj.k_proj(x).unflatten(-1, (2, 4)))
+        for got, expected in zip(features.recurrent_features, (expected_q, expected_k)):
+            precision_policy.assert_close(got, layer.log_feature_fn(expected), kind="log")
         torch.testing.assert_close(features.recurrent_features[0], layer.log_feature_fn(expected_q))
         torch.testing.assert_close(features.recurrent_features[1], layer.log_feature_fn(expected_k))
         if training or retain:
+            precision_policy.assert_close(features.q_feature_preactivation, expected_q, kind="state")
+            precision_policy.assert_close(features.k_feature_preactivation, expected_k, kind="state")
             torch.testing.assert_close(features.q_feature_preactivation, expected_q)
             torch.testing.assert_close(features.k_feature_preactivation, expected_k)
         else:
@@ -390,8 +394,7 @@ def test_amp_projection_graph_updates_inputs_and_weights(output_fp32, precision_
             graph.replay()
             eager = step()
             for got, want in zip(captured, eager):
-                precision_policy.assert_close(got.double(), want.double(),
-                                              baseline=want.double(), kind="backward")
+                torch.testing.assert_close(got.double(), want.double(), rtol=0, atol=0)
                 assert torch.equal(got, want)
     torch.cuda.current_stream().wait_stream(stream)
 
@@ -534,5 +537,5 @@ def test_qkv_graph_replay_updates_inputs_and_weights(precision_policy):
         graph.replay()
         eager_outputs, eager_grads = step()
         for got, want in zip((*captured_outputs, *captured_grads), (*eager_outputs, *eager_grads)):
-            precision_policy.assert_close(got.double(), want.double(), baseline=want.double(), kind="backward")
+            torch.testing.assert_close(got.double(), want.double(), rtol=0, atol=0)
             assert torch.equal(got, want)

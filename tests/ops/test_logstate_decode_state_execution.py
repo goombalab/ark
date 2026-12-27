@@ -20,16 +20,16 @@ from tests.ops.ark_decode_test_helpers import check_actual_policy
 @pytest.mark.parametrize('dtype',[torch.float32,torch.bfloat16])
 @pytest.mark.parametrize('strided',[False,True])
 @pytest.mark.parametrize('scan_only',[False,True])
-def test_decode_reuse_boundary(shape,dtype,strided,scan_only, state_dtype):
-    _check_reuse_oracle(*shape,strided,'1+elu',dtype,129,scan_only, state_dtype=state_dtype)
+def test_decode_reuse_boundary(shape,dtype,strided,scan_only, state_dtype, precision_policy):
+    _check_reuse_oracle(*shape,strided,'1+elu',dtype,129,scan_only, state_dtype=state_dtype, precision_policy=precision_policy)
 
 
 @pytest.mark.parametrize('batch', [31, 32, 33])
 @pytest.mark.parametrize('heads,width', [(20, 128), (16, 64)])
 @pytest.mark.parametrize('strided', [False, True])
-def test_decode_shared_update_half_boundary(batch, heads, width, strided, state_dtype):
+def test_decode_shared_update_half_boundary(batch, heads, width, strided, state_dtype, precision_policy):
     _check_reuse_oracle(
-        batch, heads, width, width, strided, '1+elu', torch.float16, 5, False, state_dtype=state_dtype,
+        batch, heads, width, width, strided, '1+elu', torch.float16, 5, False, state_dtype=state_dtype, precision_policy=precision_policy,
     )
 
 
@@ -85,8 +85,8 @@ def test_logstate_decode_state_updates_match_oracle_across_schedules(shape, dtyp
 @pytest.mark.parametrize('dtype', [torch.float32,torch.bfloat16])
 def test_state_staging_boundary_oracle(
     batch, heads, key_dim, value_dim, strided, feature_map, dtype,
-    state_dtype):
+    state_dtype, precision_policy):
     _check_reuse_oracle(
         batch, heads, key_dim, value_dim, strided, feature_map, dtype,
-        history=5, scan_only=False, state_dtype=state_dtype,
+        history=5, scan_only=False, state_dtype=state_dtype, precision_policy=precision_policy,
     )

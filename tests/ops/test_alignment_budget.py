@@ -90,11 +90,16 @@ def record(case, name, ok, detail):
         FAILURES.append(f"{case}/{name}: {detail}")
 
 
-def check_env(case, name, fused, eager, oracle):
+def check_env(case, name, fused, eager, oracle, precision_policy):
     """fused-vs-fp64 error bounded by the bf16-eager-vs-fp64 envelope."""
     f = fused.detach().double()
     e = eager.detach().double()
     o = oracle.detach().double()
+    if o.numel():
+        precision_policy.assert_close(
+            f, o, baseline=e, kind="backward" if name.startswith("d_") else "forward",
+            msg=lambda detail: f"{case}/{name}: {detail}",
+        )
     err = (f - o).abs().max().item() if o.numel() else 0.0
     env = (e - o).abs().max().item() if o.numel() else 0.0
     scale = o.abs().max().item() if o.numel() else 0.0
@@ -261,6 +266,7 @@ def make_leaves(base, *, double=False):
 
 def run_case(
     *,
+    precision_policy,
     name,
     Qn,
     klin_layout,
@@ -322,10 +328,10 @@ def run_case(
         if execution.compiled:
             execution.assert_operator("ark.fused_aux_v2_fwd")
 
-    check_env(name, "alignment", f_align, e_align, o_align)
+    check_env(name, "alignment", f_align, e_align, o_align, precision_policy)
     check_count(name, f_lsum, o_lsum)
     for nm in ("q", "k", "q_lin", "k_lin", "logf", "rz"):
-        check_env(name, f"d_{nm}", f_g[nm], e_g[nm], o_g[nm])
+        check_env(name, f"d_{nm}", f_g[nm], e_g[nm], o_g[nm], precision_policy)
     if mode != "budget":
         # the scattered full-shape grads must be untouched off the sampled rows
         check_offidx_zero(name, "d_q offidx", f_g["q"], idx)
@@ -410,8 +416,8 @@ KERNEL_CASES = _make_kernel_cases()
     KERNEL_CASES,
     ids=lambda case: case["name"],
 )
-def test_kernel_case(case, ark_execution):
-    run_case(**case, execution=ark_execution)
+def test_kernel_case(case, ark_execution, precision_policy):
+    run_case(**case, execution=ark_execution, precision_policy=precision_policy)
 
 
 def test_all_linear_all_relu_features_zero_extends_fused_alignment_and_vjp():
@@ -491,7 +497,7 @@ def test_all_linear_all_relu_features_zero_extends_fused_alignment_and_vjp():
         assert torch.count_nonzero(value.grad) == 0
 
 
-def test_production_tile_geometry_fits_device_resources_forward_and_backward():
+def test_production_tile_geometry_fits_device_resources_forward_and_backward(precision_policy):
     """Compile the production Qn/G/D/DL specialization without its large T/B."""
 
     from fla.ops.ark.auxiliary.alignment_budget import materialized_feature_alignment_and_budget
@@ -631,6 +637,7 @@ def test_production_tile_geometry_fits_device_resources_forward_and_backward():
         alignment,
         eager_alignment,
         oracle_alignment,
+        precision_policy,
     )
     check_count(case_name, linear_sum, oracle_linear_sum)
     for name, got, eager, oracle in zip(
@@ -639,7 +646,7 @@ def test_production_tile_geometry_fits_device_resources_forward_and_backward():
         eager_gradients,
         oracle_gradients,
     ):
-        check_env(case_name, f"d_{name}", got, eager, oracle)
+        check_env(case_name, f"d_{name}", got, eager, oracle, precision_policy)
 
 
 @pytest.mark.parametrize(
@@ -820,7 +827,7 @@ def test_fused_logit_router_vjp_survives_opposed_branch_extremes():
     assert torch.count_nonzero(gradients[-1]) > 0
 
 
-def test_auxloss_logit_router_fused_matches_eager():
+def test_auxloss_logit_router_fused_matches_eager(precision_policy):
     """The public fused logit path matches its independent eager oracle."""
 
     from fla.models.ark.ark_aux_loss import AuxLoss
@@ -850,9 +857,9 @@ def test_auxloss_logit_router_fused_matches_eager():
         feature_map="exp",
     ).cuda()
 
-    def run(fused):
+    def run(fused, *, dtype=torch.float32):
         leaves = {
-            name: value.detach().clone().requires_grad_(True)
+            name: value.detach().to(dtype).clone().requires_grad_(True)
             for name, value in base.items()
         }
         scores = torch.sigmoid(leaves["router_logits"])
@@ -874,7 +881,7 @@ def test_auxloss_logit_router_fused_matches_eager():
         else:
             alignment = compute_alignment_eager(aux,idx=idx, **common)
             hard = (scores <= 0.5).to(scores.dtype)
-            soft_linear = torch.sigmoid(-leaves["router_logits"].float())
+            soft_linear = torch.sigmoid(-leaves["router_logits"])
             linear = soft_linear + (hard - soft_linear).detach()
             linear_sum = linear.reshape(B, -1).sum(dim=1)
         total = alignment + 0.17 * linear_sum.sum()
@@ -883,6 +890,10 @@ def test_auxloss_logit_router_fused_matches_eager():
 
     fused_alignment, fused_sum, fused_gradients = run(True)
     eager_alignment, eager_sum, eager_gradients = run(False)
+    oracle, _, oracle_gradients = run(False, dtype=torch.float64)
+    precision_policy.assert_close(fused_alignment.double(), oracle, kind="forward", baseline=eager_alignment)
+    for actual, expected, baseline in zip(fused_gradients, oracle_gradients, eager_gradients):
+        precision_policy.assert_close(actual.double(), expected, kind="backward", baseline=baseline)
     torch.testing.assert_close(
         fused_alignment, eager_alignment, rtol=3e-4, atol=1e-6
     )
@@ -911,7 +922,7 @@ def test_auxloss_logit_router_fused_matches_eager():
         ("integration-hkv", "hkv", 32, 124),
     ),
 )
-def test_integration(*, name, klin_layout, seed_inputs, seed_fwd):
+def test_integration(precision_policy, *, name, klin_layout, seed_inputs, seed_fwd):
     from fla.models.ark.ark_aux_loss import AuxLoss
 
     B, T, Hq, Hkv, Qn, D, Dl = 2, 512, 8, 2, 6, 64, 32
@@ -976,6 +987,17 @@ def test_integration(*, name, klin_layout, seed_inputs, seed_fwd):
     with auxiliary_dispatch_spy() as dispatch:
         align_f, frac_f, total_f, g_f = run(True)
         c1 = auxiliary_dispatch_count(dispatch)
+
+    inputs = tuple(x.detach().double().requires_grad_() for x in leaves.values())
+    alignment, count = reference_alignment_and_budget(*inputs, idx, 0.37, 0.5)
+    fraction = count.sum() / rz.numel()
+    total = alignment + fraction
+    oracle_grads = torch.autograd.grad(total, inputs)
+    for actual, expected, baseline in zip((align_f, frac_f, total_f),
+                                          (alignment, fraction, total), (align_e, frac_e, total_e)):
+        precision_policy.assert_close(actual.double(), expected, baseline=baseline, kind="forward")
+    for key, expected in zip(leaves, oracle_grads):
+        precision_policy.assert_close(g_f[key].double(), expected, baseline=g_e[key], kind="backward")
 
     # The spy proves the fused custom operator ran.
     check_dispatch(name, c1)

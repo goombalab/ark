@@ -259,8 +259,9 @@ def _assert_log_close(actual: torch.Tensor, expected: torch.Tensor, *, atol: flo
     )
 
 
-def _assert_state_close(actual, expected, *, mean_atol=4e-5, log_atol=2e-5):
+def _assert_state_close(actual, expected, precision_policy, *, mean_atol=4e-5, log_atol=2e-5):
     for index in (0, 2, 4):
+        precision_policy.assert_close(actual[index].double(), expected[index].double(), kind="state")
         torch.testing.assert_close(
             actual[index],
             expected[index],
@@ -269,12 +270,13 @@ def _assert_state_close(actual, expected, *, mean_atol=4e-5, log_atol=2e-5):
             check_dtype=False,
         )
     for index in (1, 3, 5):
+        precision_policy.assert_close(actual[index].double(), expected[index].double(), kind="log")
         _assert_log_close(actual[index], expected[index], atol=log_atol)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA is required')
 @pytest.mark.parametrize("storage_dtype", [torch.bfloat16, torch.float16])
-def test_fused_schedule_matches_fp64_ordinary(storage_dtype):
+def test_fused_schedule_matches_fp64_ordinary(storage_dtype, precision_policy):
     torch.manual_seed(20260720)
     B, T, H, D, V = 1, 128, 2, 32, 32
     k = (0.05 + torch.rand(B, T, H, D, device="cuda")).to(storage_dtype)
@@ -285,11 +287,11 @@ def test_fused_schedule_matches_fp64_ordinary(storage_dtype):
 
     actual, _ = _run_state_schedule(k_log, value, raw_gate, route)
     oracle = _fp64_oracle(k_log, value, raw_gate, route)
-    _assert_state_close(actual, oracle, mean_atol=8e-5, log_atol=3e-5)
+    _assert_state_close(actual, oracle, precision_policy, mean_atol=8e-5, log_atol=3e-5)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA is required')
-def test_fused_schedule_preserves_subnormal_mass_through_empty_chunks():
+def test_fused_schedule_preserves_subnormal_mass_through_empty_chunks(precision_policy):
     B, T, H, D, V = 1, 512, 1, 16, 16
     subnormal = torch.tensor(2.0**-140, device="cuda", dtype=torch.float32)
     assert 0.0 < subnormal < torch.finfo(torch.float32).tiny
@@ -303,7 +305,7 @@ def test_fused_schedule_preserves_subnormal_mass_through_empty_chunks():
 
     actual, _ = _run_state_schedule(k_log, value, raw_gate, route)
     oracle = _fp64_oracle(k_log, value, raw_gate, route)
-    _assert_state_close(actual, oracle)
+    _assert_state_close(actual, oracle, precision_policy)
     assert torch.isfinite(actual[5][..., :8]).all()
     assert (actual[5][..., :8] < -2000.0).all()
     assert torch.isneginf(actual[5][..., 8:]).all()
@@ -344,7 +346,7 @@ def test_boundary_scan_can_omit_final_state(chunks, value_dim):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("shape", [(1,64,1),(3,192,5),(8,256,4),(8,4096,4),(128,4096,4)])
-def test_decay_prefixes_match_fp32_dyadic_scan(shape):
+def test_decay_prefixes_match_fp32_dyadic_scan(shape, precision_policy):
     torch.manual_seed(72)
     # Use an FP64 reference for the FP32 scan over a wide range of magnitudes.
     exponents = torch.randint(-20, 21, (*shape, 2), device="cuda")
@@ -355,9 +357,11 @@ def test_decay_prefixes_match_fp32_dyadic_scan(shape):
     resets = torch.isneginf(gate).reshape(B, T // 64, 64, H)
     finite = gate.double().reshape(B, T // 64, 64, H).masked_fill(resets, 0.)
     expected = finite.cumsum(2)
+    precision_policy.assert_close(prefix, expected.reshape(shape).float(), kind="log")
     torch.testing.assert_close(prefix, expected.reshape(shape).float(), atol=0, rtol=1e-6)
     torch.testing.assert_close(epoch, resets.long().cumsum(2).reshape(shape), atol=0, rtol=0)
     expected_decay = expected[:, :, -1].float().masked_fill(resets.any(2), -torch.inf)
+    precision_policy.assert_close(decay, expected_decay, kind="log")
     torch.testing.assert_close(decay, expected_decay, atol=0, rtol=1e-6)
     assert prefix.dtype == torch.float32
 
@@ -478,4 +482,5 @@ def test_parallel_decay_matches_reference_and_reset_epochs(dtype, precision_poli
         actual_epoch.cpu(), resets.long().cumsum(2).reshape_as(gate), atol=0, rtol=0
     )
     expected_decay = expected[:, :, -1].float().masked_fill(resets.any(2), -torch.inf)
+    precision_policy.assert_close(actual_decay.cpu(), expected_decay, kind="log")
     torch.testing.assert_close(actual_decay.cpu(), expected_decay, atol=0, rtol=1e-6)

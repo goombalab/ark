@@ -15,7 +15,9 @@ import triton
 import triton as tr
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
-from .chunk_o import _causal_factors, _exp_terms, readout_weights_tile
+from triton.experimental import gluon
+from triton.experimental.gluon import language as gl
+from .chunk_o import _MASS_SCALE, _causal_factors, _causal_keys, _causal_queries, _exp_terms, _query_offset, readout_weights_tile
 from fla.ops.utils.dot import dot_with_precision
 from fla.ops.utils.op import compensated_add
 from fla.utils import host_cdiv, host_next_power_of_2
@@ -799,7 +801,7 @@ def chunk_log_state_bwd_kernel_dv_boundary(
 ):
     # Raw BF16 cotangents are scaled after both contractions. Other
     # cotangents include normalization before the products.
-    precision: tl.constexpr = "bf16" if RAW_U else "tf32x3"
+    precision: tl.constexpr = "tf32x3"
     if RAW_U:
         tile,c,bh=tl.program_id(0),tl.program_id(1),tl.program_id(2)
     else:
@@ -859,7 +861,7 @@ def chunk_log_state_bwd_kernel_dv_boundary(
 
 @triton.jit
 def _feature_sum(x, D: tl.constexpr):
-    # Use the same reduction tree for diagonal pairs and factored keys,
+    # Use the same reduction tree for the query basis and factored keys,
     # independent of the number of warps assigned to each tile.
     if D == 1:
         return tl.sum(x, 0)
@@ -869,83 +871,165 @@ def _feature_sum(x, D: tl.constexpr):
         return _feature_sum(a + b, D // 2)
 
 
-@triton.jit(do_not_specialize=["T"])
-def _diagonal_dqk(Q, K, Scores, S, DQ, DK, T, HQ: tl.constexpr, HS: tl.constexpr,
-                  D: tl.constexpr, BD: tl.constexpr):
-    tile, chunk, bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
-    base = (bh // HQ).to(tl.int64) * T + chunk * 64
-    h = bh % HQ
+@triton.jit
+def _query_basis(Q, K, base, t, h, HQ: tl.constexpr, HS: tl.constexpr, D: tl.constexpr, BD: tl.constexpr):
+    # Center all pair derivatives on the same causal feature distribution.
     d = tl.arange(0, BD)
-    # Match the forward's three causal 8x8 subtiles. Adjacent subtiles
-    # share one row or column, so accumulate it before the single store.
-    valid = d[None, :] < D
-    for idx in tl.static_range(3):
-        j = tile * 16 + (idx // 2) * 8 + tl.arange(0, 8)
-        t = tile * 16 + ((idx + 1) // 2) * 8 + tl.arange(0, 8)
-        key = (base + j) * HS + h // (HQ // HS)
-        k = tl.load(K + key[:, None] * D + d[None, :], valid, -float("inf")).to(tl.float32)
-        out = ((base + t[:, None]) * HQ + h) * D + d[None, :]
-        q = tl.load(Q + out, valid, -float("inf")).to(tl.float32)
-        score = tl.load(Scores + ((base + t[:, None]) * HQ + h) * 64 + j[None, :])
-        pair = ((base // 64 * HQ + h) * 64 + t[:, None]) * 64 + j[None, :]
-        grad = tl.load(S + pair)
-        # The rounded log score cannot retain log(sum) at large offsets.
-        terms = tl.trans(q)[:, :, None] + tl.trans(k)[:, None, :]
-        peak = tl.max(terms, 0)
-        shift = tl.where(score == -float("inf"), float("inf"), peak)
-        mass = tl.exp(terms - shift[None, :, :])
-        den = _feature_sum(mass, BD)
-        prob = mass / tl.where(den > 0., den, 1.)[None, :, :]
-        partial = tl.permute(grad[None, :, :] * prob, (1, 2, 0))
+    q = tl.load(Q + ((base + t[:, None]) * HQ + h) * D + d[None, :], d[None, :] < D, -float("inf"))
+    key = tl.load(K + (base * HS + h // (HQ // HS)) * D + d, d < D, -float("inf"))
+    q = q.to(tl.float32)
+    log = q - _query_offset(q)[:, None] + key[None, :].to(tl.float32)
+    peak = tl.max(log, 1)
+    # Match the forward exponential. Round both basis and anchor before
+    # subtraction so identical keys give exactly zero query gradient.
+    weight = libdevice.exp(log - tl.where(peak == -float("inf"), 0., peak)[:, None])
+    total = tl.reshape(_feature_sum(tl.trans(weight)[:, :, None], BD), (t.shape[0],))
+    inv_total = tl.div_rn(tl.full(total.shape, 1., tl.float32), tl.where(total > 0., total, 1.))
+    return _mul_rn(weight, inv_total[:, None])
+
+
+@gluon.jit(do_not_specialize=["T"])
+def _diagonal_dqk(Q, K, Scores, S, DQ, DK, T, HQ: gl.constexpr, HS: gl.constexpr,
+                  D: gl.constexpr, BD: gl.constexpr, Target, Negate: gl.constexpr):
+    # Distribute query rows across warps. Keep each feature reduction
+    # within a warp, including the basis used to center query gradients.
+    layout: gl.constexpr = gl.BlockedLayout([1, 1, 4 if D % 4 == 0 else 1], [1, 4, 8] if gl.num_warps() == 8 else [2, 2, 8], [gl.num_warps(), 1, 1], [2, 1, 0])
+    query_layout: gl.constexpr = gl.SliceLayout(1, layout)
+    key_layout: gl.constexpr = gl.SliceLayout(0, layout)
+    pair_layout: gl.constexpr = gl.SliceLayout(2, layout)
+    tile, chunk, bh = gl.program_id(0), gl.program_id(1), gl.program_id(2)
+    base = (bh // HQ).to(gl.int64) * T + chunk * 64
+    h = bh % HQ
+    sh = h // (HQ // HS)
+    d = gl.arange(0, BD, layout=gl.SliceLayout(0, query_layout))
+    kd = gl.arange(0, BD, layout=gl.SliceLayout(0, key_layout))
+    first_key = gl.load(K + (base * HS + sh) * D + d, d < D, -float("inf")).to(gl.float32)
+
+    # Match the forward's three causal 8x8 subtiles. Accumulate each
+    # shared row or column before its single store.
+    for idx in gl.static_range(3):
+        qt = tile * 16 + ((idx + 1) // 2) * 8
+        kt = tile * 16 + (idx // 2) * 8
+        t = qt + gl.arange(0, 8, layout=gl.SliceLayout(1, query_layout))
+        j = kt + gl.arange(0, 8, layout=gl.SliceLayout(1, key_layout))
+        row = (base + t) * HQ + h
+        out = row[:, None] * D + d[None, :]
+        key = ((base + j[:, None]) * HS + sh) * D + kd[None, :]
+        q = gl.load(Q + out, d[None, :] < D, -float("inf")).to(gl.float32)
+        k = gl.load(K + key, kd[None, :] < D, -float("inf")).to(gl.float32)
+        tq = qt + gl.arange(0, 8, layout=gl.SliceLayout(1, pair_layout))
+        jk = kt + gl.arange(0, 8, layout=gl.SliceLayout(0, pair_layout))
+        score = gl.load(Scores + ((base + tq[:, None]) * HQ + h) * 64 + jk[None, :])
+        grad = gl.load(S + ((base // 64 * HQ + h) * 64 + tq[:, None]) * 64 + jk[None, :])
+
+        # Match _query_offset. A rounded log score cannot retain log(sum)
+        # at large offsets, so normalize the pair about its own maximum.
+        offset = gl.max(q, 1)
+        offset -= gl.clamp(offset, -1., 1.)
+        q -= gl.where(offset == -float("inf"), 0., offset)[:, None]
+        terms = q[:, None, :] + k[None, :, :]
+        shift = gl.where(score == -float("inf"), float("inf"), gl.max(terms, 2))
+        mass = gl.exp(terms - shift[:, :, None])
+        den = gl.sum(mass, 2)
+        prob = mass * gl.div_rn(gl.full_like(den, 1.), gl.where(den > 0., den, 1.))[:, :, None]
         if DQ is not None:
-            dq = tl.sum(partial, 1)
+            log = q + first_key[None, :]
+            peak = gl.max(log, 1)
+            weight = gl.exp(log - gl.where(peak == -float("inf"), 0., peak)[:, None])
+            total = gl.sum(weight, 1)
+            basis = weight * gl.div_rn(gl.full_like(total, 1.), gl.where(total > 0., total, 1.))[:, None]
+            dq = gl.sum(grad[:, :, None] * (prob - basis[:, None, :]), 1)
             if idx == 1:
                 dq_first = dq
             else:
                 if idx == 2:
                     dq = dq_first + dq
-                tl.store(DQ + out, tl.load(DQ + out, valid, 0.) + dq, valid)
+                boundary = gl.load(DQ + out, d[None, :] < D, 0.)
+                target = gl.full_like(total, 0.)
+                if Target is not None:
+                    target = gl.load(Target + row)
+                    if Negate:
+                        target = -target
+                dq += basis * (target - gl.sum(boundary, 1))[:, None]
+                gl.store(DQ + out, boundary + dq, d[None, :] < D)
         if DK is not None:
-            dk = tl.sum(partial, 0)
+            dk = gl.sum(prob * grad[:, :, None], 0)
             if idx == 0:
                 dk_first = dk
             else:
                 if idx == 1:
                     dk = dk_first + dk
-                key_out = ((base + j[:, None]) * HQ + h) * D + d[None, :]
-                tl.store(DK + key_out, dk, valid)
+                key_out = ((base + j[:, None]) * HQ + h) * D + kd[None, :]
+                gl.store(DK + key_out, dk, kd[None, :] < D)
 
 
 @triton.jit(do_not_specialize=["T"])
-def _lower_dqk(Q, K, Route, Gate, E, S, Out, T, HQ: tl.constexpr, HS: tl.constexpr,
+def _query_key_factors_kernel(K, Route, Gate, E, Factors, T, HS: tl.constexpr, D: tl.constexpr):
+    # Only the first three key tiles participate in strictly lower products.
+    # Store the three per-feature vectors beside their 16-row key tile.
+    pid = tl.program_id(0).to(tl.int64)
+    base = pid // (3 * HS) * 64
+    sh = (pid // 3) % HS
+    k, km, adjustment, active, _ = _causal_keys(K, Route, Gate, E, base, sh, pid % 3, HS, D)
+    BD: tl.constexpr = max(16, triton.next_power_of_2(D))
+    # Factor the shared nonnegative part out of every active key.
+    # Identical keys then cancel before the tensor-core product.
+    # The per-key scalar cancels from the feature softmax.
+    # Remove it before factoring so decay cannot perturb the basis.
+    row_max = tl.max(k, 1)
+    k = tl.div_rn(k, tl.broadcast_to(tl.where(row_max > 0., row_max, 1.)[:, None], 16, BD))
+    floor = tl.min(tl.where(active[:, None], k, float("inf")), 0)
+    floor = tl.where(floor == float("inf"), 0., floor)
+    delta = tl.where(active[:, None], k - floor[None, :], 0.)
+    ptr = Factors + pid * 19 * D
+    d = tl.arange(0, BD)
+    tl.store(ptr + d, km, d < D)
+    tl.store(ptr + D + d, adjustment, d < D)
+    tl.store(ptr + 2 * D + d, floor, d < D)
+    tl.store(ptr + (3 + tl.arange(0, 16)[:, None]) * D + d[None, :], delta, d[None, :] < D)
+
+
+@triton.jit(do_not_specialize=["T"])
+def _lower_dqk(Q, K, Route, Gate, E, Factors, S, Out, T, HQ: tl.constexpr, HS: tl.constexpr,
                D: tl.constexpr, IS_QUERY: tl.constexpr):
-    tile, chunk, bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    chunk, bh, tile = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     base = (bh // HQ).to(tl.int64) * T + chunk * 64
     h = bh % HQ
     i = tl.arange(0, 16)
     BD: tl.constexpr = max(16, triton.next_power_of_2(D))
     acc = tl.full((16, BD), 0., tl.float32)
     precision: tl.constexpr = "ieee" if Q.dtype.element_ty == tl.float32 else "tf32"
+    if IS_QUERY:
+        basis = _query_basis(Q, K, base, (tile + 1) * 16 + i, h, HQ, HS, D, BD)
     for block in range(0 if IS_QUERY else tile + 1, tile + 1 if IS_QUERY else 4):
         qi = tile + 1 if IS_QUERY else block
         kj = block if IS_QUERY else tile
-        q, k, _, active = _causal_factors(Q, K, Route, Gate, E, base, h, qi, kj, HQ, HS, D)
+        if IS_QUERY:
+            ptr = Factors + ((base // 64 * HS + h // (HQ // HS)) * 3 + kj) * 19 * D
+            d = tl.arange(0, BD)
+            km = tl.load(ptr + d, d < D, -float("inf"))
+            adjustment = tl.load(ptr + D + d, d < D, 0.)
+            floor = tl.load(ptr + 2 * D + d, d < D, 0.)
+            delta = tl.load(ptr + (3 + i[:, None]) * D + d[None, :], d[None, :] < D, 0.)
+            q, _ = _causal_queries(Q, base, h, qi, km, adjustment, HQ, D)
+        else:
+            q, k, _, _, _ = _causal_factors(Q, K, Route, Gate, E, base, h, qi, kj, HQ, HS, D)
         pair = ((base // 64 * HQ + h) * 64 + qi * 16 + i[:, None]) * 64 + kj * 16 + i[None, :]
         grad = tl.load(S + pair)
         if IS_QUERY:
-            # Factor the shared nonnegative part out of every active key.
-            # Identical keys then cancel before the tensor-core product.
-            floor = tl.min(tl.where(active[:, None], k, float("inf")), 0)
-            floor = tl.where(floor == float("inf"), 0., floor)
-            delta = tl.where(active[:, None], k - floor[None, :], 0.)
             common = q * floor[None, :]
             total = tl.reshape(_feature_sum(tl.trans(common)[:, :, None], BD), (16,))
             mass = tl.dot(q, tl.trans(delta), input_precision=precision) + total[:, None]
             safe = tl.where(mass > 0, mass, 1.)
             coeff = tl.div_rn(grad, safe)
-            weight = tl.sum(grad * tl.div_rn(tl.broadcast_to(total[:, None], 16, 16), safe), 1)
-            anchor = common / tl.where(total > 0., total, 1.)[:, None]
-            acc += q * tl.dot(coeff, delta, input_precision=precision) + anchor * weight[:, None]
+            share = tl.div_rn(tl.broadcast_to(total[:, None], 16, 16), safe)
+            weight = tl.sum(grad * share, 1)
+            # Both factors are bounded by one. Scale before taking the reciprocal
+            # so even the smallest nonzero FP32 mass has a finite inverse.
+            inv_total = tl.div_rn(tl.full((16,), 1., tl.float32), tl.where(total > 0., total * _MASS_SCALE, 1.))
+            anchor = _mul_rn(common * _MASS_SCALE, inv_total[:, None])
+            centered = q * tl.dot(coeff, delta, input_precision=precision)
+            acc += centered - basis * tl.sum(grad * (1. - share), 1)[:, None] + (anchor - basis) * weight[:, None]
         else:
             mass = tl.dot(q, tl.trans(k), input_precision=precision)
             coeff = tl.div_rn(grad, tl.where(mass > 0, mass, 1.))

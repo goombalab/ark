@@ -63,7 +63,7 @@ def test_budget_outputs_are_per_sample():
     assert out["linear_sum"].dtype == torch.float32
     assert out["token_count"].dtype == torch.float32
     # each sample pools T * HKV routing units
-    assert torch.allclose(out["token_count"], torch.full((B,), float(T * HKV)))
+    assert torch.equal(out["token_count"], torch.full((B,), float(T * HKV)))
 
 
 def test_bf16_router_preserves_close_per_sample_fractions():
@@ -84,7 +84,7 @@ def test_bf16_router_preserves_close_per_sample_fractions():
     assert linear_frac[0] != linear_frac[1]
     torch.testing.assert_close(
         linear_frac,
-        torch.tensor([0.5, 0.5 + 1.0 / tokens]),
+        torch.tensor([0.5, 0.5 + 1.0 / tokens]), rtol=0, atol=0,
     )
 
 
@@ -92,20 +92,20 @@ def test_per_sample_linear_sum_is_hard_count():
     rs0 = _router_scores()
     hard = (rs0 <= TAU).float().reshape(B, -1).sum(dim=1)
     out, _ = _run_aux()
-    assert torch.allclose(out["linear_sum"].detach(), hard, atol=1e-4)
+    assert torch.equal(out["linear_sum"].detach(), hard)
 
 
 def test_per_sample_sums_to_global_count():
     rs0 = _router_scores()
     global_hard = (rs0 <= TAU).float().sum()
     out, _ = _run_aux()
-    assert float(out["linear_sum"].sum()) == pytest.approx(float(global_hard), abs=1e-4)
+    assert float(out["linear_sum"].sum()) == float(global_hard)
 
 
 def test_budget_ste_gradient_is_minus_one():
     out, rs = _run_aux()
     grad = torch.autograd.grad(out["linear_sum"].sum(), rs)[0]
-    assert torch.allclose(grad, -torch.ones_like(grad), atol=1e-5)
+    assert torch.equal(grad, -torch.ones_like(grad))
 
 
 # --------------------------------------------------------------------------
@@ -138,21 +138,29 @@ def _per_sample_frac():
     return sum(_LAYER_COUNTS) / (2 * T * HKV)  # [B]
 
 
-def test_budget_term_matches_mean_of_squared_deficits():
+def _check_budget(model, frac, precision_policy):
+    oracle = (TARGET - frac.double()).clamp_min(0).square().mean()
+    baseline = (TARGET - frac).clamp_min(0).square().mean()
+    precision_policy.assert_close(model._last_budget_term.double(), oracle, baseline=baseline, kind="forward")
+
+
+def test_budget_term_matches_mean_of_squared_deficits(precision_policy):
     model = _build_model()
     aux = aggregate_aux_losses(model, _layer_outputs())
     frac = _per_sample_frac()
+    _check_budget(model, frac, precision_policy)
     expected = (TARGET - frac).clamp_min(0.0).pow(2).mean()
     assert float(model._last_budget_term) == pytest.approx(float(expected), abs=1e-6)
     assert aux.dim() == 0 and torch.isfinite(aux)
 
 
-def test_per_sample_penalizes_worst_sequence_more_than_global_pooling():
+def test_per_sample_penalizes_worst_sequence_more_than_global_pooling(precision_policy):
     """The old batch-global pooling would let an over-compressed sequence hide
     an under-compressed one; per-sample must penalize strictly more here."""
     model = _build_model()
     aggregate_aux_losses(model, _layer_outputs())
     frac = _per_sample_frac()
+    _check_budget(model, frac, precision_policy)
     per_sample = float((TARGET - frac).clamp_min(0.0).pow(2).mean())
     global_frac = float(frac.mean())  # what batch-global pooling would see
     global_pooled = max(TARGET - global_frac, 0.0) ** 2
@@ -160,9 +168,12 @@ def test_per_sample_penalizes_worst_sequence_more_than_global_pooling():
     assert per_sample > global_pooled
 
 
-def test_logged_linear_frac_is_scalar():
+def test_logged_linear_frac_is_scalar(precision_policy):
     model = _build_model()
     aggregate_aux_losses(model, _layer_outputs())
+    frac = _per_sample_frac()
+    precision_policy.assert_close(model._last_global_linear_frac.double(), frac.double().mean(),
+                                  baseline=frac.mean(), kind="forward")
     assert model._last_global_linear_frac.dim() == 0
     assert float(model._last_global_linear_frac) == pytest.approx(float(_per_sample_frac().mean()), abs=1e-6)
 
@@ -177,7 +188,7 @@ def test_lambda_dual_ascent_runs_with_per_sample_deficit():
     assert model.budget_deficit_ema.dim() == 0  # stays a scalar buffer
 
 
-def test_lambda_updates_once_from_all_accumulation_microbatches():
+def test_lambda_updates_once_from_all_accumulation_microbatches(precision_policy):
     model = _build_model()
     initial_lambda = float(model.budget_lambda)
     microbatch_fracs = [
@@ -203,11 +214,12 @@ def test_lambda_updates_once_from_all_accumulation_microbatches():
             model, layer_outputs_for_frac(frac),
             flush_and_update_lambda=False,
         )
+        _check_budget(model, frac, precision_policy)
         expected_budget = (TARGET - frac).clamp_min(0.0).pow(2).mean()
         expected_aux = 0.1 * 0.5 + initial_lambda * float(expected_budget)
         assert float(aux) == pytest.approx(expected_aux, abs=1e-6)
         assert float(model.budget_lambda) == pytest.approx(initial_lambda)
-        assert not model._budget_deficit_ema_initialized_py
+        assert not model.budget_deficit_ema_initialized.item()
 
     # The final microbatch flushes one update over the effective batch.
     final_frac = microbatch_fracs[-1]
@@ -215,6 +227,7 @@ def test_lambda_updates_once_from_all_accumulation_microbatches():
         model, layer_outputs_for_frac(final_frac),
         flush_and_update_lambda=True,
     )
+    _check_budget(model, final_frac, precision_policy)
     expected_budget = (TARGET - final_frac).clamp_min(0.0).pow(2).mean()
     expected_aux = 0.1 * 0.5 + initial_lambda * float(expected_budget)
     expected_deficit = TARGET - float(torch.cat(microbatch_fracs).mean())
@@ -255,7 +268,7 @@ if __name__ == "__main__":
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_fused_gpu_budget_matches_eager_per_sample():
+def test_fused_gpu_budget_matches_eager_per_sample(precision_policy):
     old_precision = torch.get_float32_matmul_precision()
     old_tf32 = torch.backends.cuda.matmul.allow_tf32
     try:
@@ -341,6 +354,8 @@ def test_fused_gpu_budget_matches_eager_per_sample():
         record("token_count fused==eager [B]",
                torch.equal(out_f["token_count"], out_e["token_count"]))
         expected = -logits.sigmoid() * (-logits).sigmoid()
+        oracle = -logits.double().sigmoid() * (-logits.double()).sigmoid()
+        precision_policy.assert_close(gb_f.double(), oracle, baseline=gb_e, kind="backward")
         record("per-sample logit STE grad (eager align)",
                torch.allclose(gb_e, expected, atol=1e-5))
         record("per-sample logit STE grad (fused align)",

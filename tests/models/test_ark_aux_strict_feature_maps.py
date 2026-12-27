@@ -429,6 +429,7 @@ def _reference_alignment(
     feature_map: str,
     loss_type: str,
     idx: torch.Tensor,
+    operand_dtype=None,
 ) -> torch.Tensor:
     q = tensors["q"]
     k = tensors["k"]
@@ -464,9 +465,9 @@ def _reference_alignment(
     neg_inf = torch.finfo(q.dtype).min
     logits_att = torch.einsum(
         "bqhgd,bthd->bqthg",
-        q_selected,
-        k,
-    ) / math.sqrt(ATTENTION_DIM)
+        q_selected.to(operand_dtype or q.dtype),
+        k.to(operand_dtype or k.dtype),
+    ).to(q.dtype) / math.sqrt(ATTENTION_DIM)
     logits_att = torch.where(causal, logits_att + decay, neg_inf)
 
     if feature_map == "relu":
@@ -497,9 +498,9 @@ def _reference_alignment(
             )
         linear_dot = torch.einsum(
             "bqhgd,bthgd->bqthg",
-            q_feature_selected,
-            k_feature_grouped,
-        ) * LINEAR_SCALE
+            q_feature_selected.to(operand_dtype or q.dtype),
+            k_feature_grouped.to(operand_dtype or k.dtype),
+        ).to(q.dtype) * LINEAR_SCALE
         if loss_type == "mix_vs_quadratic_KL":
             positive_mass = linear_dot > 0.0
             logits_lin = torch.where(
@@ -687,14 +688,16 @@ def _run_reference(
     *,
     feature_map: str,
     loss_type: str,
+    work_dtype=torch.float64,
+    operand_dtype=None,
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor | None]]:
     leaves = _make_leaves(
         base,
-        dtype=torch.float64,
+        dtype=work_dtype,
         device="cpu",
     )
     alignment = _reference_alignment(
-        leaves,
+        leaves, operand_dtype=operand_dtype,
         feature_map=feature_map,
         loss_type=loss_type,
         idx=base["idx"],
@@ -705,6 +708,15 @@ def _run_reference(
         allow_unused=True,
     )
     return alignment, dict(zip(leaves, gradients_tuple))
+
+
+def _reference_pair(base, *, feature_map, loss_type, storage_dtype):
+    expected, gradients = _run_reference(base, feature_map=feature_map, loss_type=loss_type)
+    baseline = _run_reference(
+        base, feature_map=feature_map, loss_type=loss_type, work_dtype=torch.float32,
+        operand_dtype=torch.float32 if storage_dtype == torch.float64 else storage_dtype,
+    )
+    return expected, gradients, baseline
 
 
 def _snapshot_for_reference(
@@ -733,6 +745,7 @@ def _assert_all_finite(
 
 
 def _assert_value_and_gradients_close(
+    precision_policy, baseline,
     *,
     actual_value: torch.Tensor,
     actual_gradients: Mapping[str, torch.Tensor | None],
@@ -741,6 +754,11 @@ def _assert_value_and_gradients_close(
     rtol: float,
     atol: float,
 ) -> None:
+    base_value, base_gradients = baseline
+    precision_policy.assert_close(
+        actual_value.detach().cpu().double(), expected_value.detach().double(),
+        baseline=base_value.detach().double(), kind="forward",
+    )
     torch.testing.assert_close(
         actual_value.detach().cpu().double(),
         expected_value.detach().cpu().double(),
@@ -757,6 +775,12 @@ def _assert_value_and_gradients_close(
             got = torch.zeros_like(want)
         if want is None:
             want = torch.zeros_like(got)
+        low = base_gradients[name]
+        precision_policy.assert_close(
+            got.detach().cpu().double(), want.detach().cpu().double(),
+            baseline=torch.zeros_like(want).cpu() if low is None else low.to(got.dtype),
+            kind="backward", msg=lambda detail: f"{name}: {detail}",
+        )
         torch.testing.assert_close(
             got.detach().cpu().double(),
             want.detach().cpu().double(),
@@ -773,7 +797,7 @@ def _assert_value_and_gradients_close(
 @pytest.mark.parametrize("decay_case", DECAY_CASES)
 @pytest.mark.parametrize("router_case", ROUTER_CASES)
 @pytest.mark.parametrize("index_case", INDEX_CASES)
-def test_aux_forward_fp64_causal_router_decay_matrix_matches_oracle(
+def test_aux_forward_fp64_causal_router_decay_matrix_matches_oracle(precision_policy,
     monkeypatch: pytest.MonkeyPatch,
     feature_map: str,
     key_layout: str,
@@ -798,14 +822,16 @@ def test_aux_forward_fp64_causal_router_decay_matrix_matches_oracle(
         dtype=torch.float64,
         device="cpu",
     )
-    expected, expected_gradients = _run_reference(
+    expected, expected_gradients, baseline = _reference_pair(
         base,
         feature_map=feature_map,
         loss_type="mix_vs_quadratic_KL",
+        storage_dtype=gradients["q"].dtype,
     )
 
     _assert_all_finite(output, gradients)
-    _assert_value_and_gradients_close(
+
+    _assert_value_and_gradients_close(precision_policy, baseline,
         actual_value=output["alignment"],
         actual_gradients=gradients,
         expected_value=expected,
@@ -848,7 +874,7 @@ def test_aux_forward_fp64_causal_router_decay_matrix_matches_oracle(
     FEATURE_CASES[1:],
 )
 @pytest.mark.parametrize("decay_case", DECAY_CASES)
-def test_aux_forward_fp64_feature_extremes_match_oracle(
+def test_aux_forward_fp64_feature_extremes_match_oracle(precision_policy,
     monkeypatch: pytest.MonkeyPatch,
     feature_map: str,
     key_layout: str,
@@ -872,13 +898,15 @@ def test_aux_forward_fp64_feature_extremes_match_oracle(
         dtype=torch.float64,
         device="cpu",
     )
-    expected, expected_gradients = _run_reference(
+    expected, expected_gradients, baseline = _reference_pair(
         base,
         feature_map=feature_map,
         loss_type="mix_vs_quadratic_KL",
+        storage_dtype=gradients["q"].dtype,
     )
     _assert_all_finite(output, gradients)
-    _assert_value_and_gradients_close(
+
+    _assert_value_and_gradients_close(precision_policy, baseline,
         actual_value=output["alignment"],
         actual_gradients=gradients,
         expected_value=expected,
@@ -892,7 +920,7 @@ def test_aux_forward_fp64_feature_extremes_match_oracle(
 @pytest.mark.parametrize("key_layout", KEY_LAYOUTS)
 @pytest.mark.parametrize("feature_case", ("ordinary", "disjoint_maxima"))
 @pytest.mark.parametrize("loss_type", ALIGNMENT_LOSS_TYPES)
-def test_aux_forward_all_alignment_losses_ordinary_and_tail(
+def test_aux_forward_all_alignment_losses_ordinary_and_tail(precision_policy,
     monkeypatch: pytest.MonkeyPatch,
     feature_map: str,
     key_layout: str,
@@ -916,13 +944,15 @@ def test_aux_forward_all_alignment_losses_ordinary_and_tail(
         dtype=torch.float64,
         device="cpu",
     )
-    expected, expected_gradients = _run_reference(
+    expected, expected_gradients, baseline = _reference_pair(
         base,
         feature_map=feature_map,
         loss_type=loss_type,
+        storage_dtype=gradients["q"].dtype,
     )
     _assert_all_finite(output, gradients)
-    _assert_value_and_gradients_close(
+
+    _assert_value_and_gradients_close(precision_policy, baseline,
         actual_value=output["alignment"],
         actual_gradients=gradients,
         expected_value=expected,
@@ -938,7 +968,7 @@ def test_aux_forward_all_alignment_losses_ordinary_and_tail(
     ("disjoint_maxima", "all_negative_tail"),
 )
 @pytest.mark.parametrize("loss_type", ALIGNMENT_LOSS_TYPES)
-def test_aux_forward_endpoint_routing_extreme_hkv_all_vjps_match_fp64(
+def test_aux_forward_endpoint_routing_extreme_hkv_all_vjps_match_fp64(precision_policy,
     monkeypatch: pytest.MonkeyPatch,
     feature_map: str,
     feature_case: str,
@@ -963,14 +993,16 @@ def test_aux_forward_endpoint_routing_extreme_hkv_all_vjps_match_fp64(
         dtype=torch.float64,
         device="cpu",
     )
-    expected, expected_gradients = _run_reference(
+    expected, expected_gradients, baseline = _reference_pair(
         base,
         feature_map=feature_map,
         loss_type=loss_type,
+        storage_dtype=gradients["q"].dtype,
     )
 
     _assert_all_finite(output, gradients)
-    _assert_value_and_gradients_close(
+
+    _assert_value_and_gradients_close(precision_policy, baseline,
         actual_value=output["alignment"],
         actual_gradients=gradients,
         expected_value=expected,
@@ -987,7 +1019,7 @@ def test_aux_forward_endpoint_routing_extreme_hkv_all_vjps_match_fp64(
 @pytest.mark.parametrize("key_layout", KEY_LAYOUTS)
 @pytest.mark.parametrize("feature_case", FEATURE_CASES)
 @pytest.mark.parametrize("loss_type", ALIGNMENT_LOSS_TYPES)
-def test_relu_aux_all_alignment_losses_extreme_fp64_vjp(
+def test_relu_aux_all_alignment_losses_extreme_fp64_vjp(precision_policy,
     monkeypatch: pytest.MonkeyPatch,
     key_layout: str,
     feature_case: str,
@@ -1010,13 +1042,15 @@ def test_relu_aux_all_alignment_losses_extreme_fp64_vjp(
         dtype=torch.float64,
         device="cpu",
     )
-    expected, expected_gradients = _run_reference(
+    expected, expected_gradients, baseline = _reference_pair(
         base,
         feature_map="relu",
         loss_type=loss_type,
+        storage_dtype=gradients["q"].dtype,
     )
     _assert_all_finite(output, gradients)
-    _assert_value_and_gradients_close(
+
+    _assert_value_and_gradients_close(precision_policy, baseline,
         actual_value=output["alignment"],
         actual_gradients=gradients,
         expected_value=expected,
@@ -1038,7 +1072,7 @@ def test_relu_aux_all_alignment_losses_extreme_fp64_vjp(
 
 
 @pytest.mark.parametrize("loss_type", ALIGNMENT_LOSS_TYPES)
-def test_relu_aux_all_linear_all_zero_features_matches_fp64_value_and_vjp(
+def test_relu_aux_all_linear_all_zero_features_matches_fp64_value_and_vjp(precision_policy,
     monkeypatch: pytest.MonkeyPatch,
     loss_type: str,
 ) -> None:
@@ -1072,14 +1106,16 @@ def test_relu_aux_all_linear_all_zero_features_matches_fp64_value_and_vjp(
         dtype=torch.float64,
         device="cpu",
     )
-    expected, expected_gradients = _run_reference(
+    expected, expected_gradients, baseline = _reference_pair(
         base,
         feature_map="relu",
         loss_type=loss_type,
+        storage_dtype=gradients["q"].dtype,
     )
 
     _assert_all_finite(output, gradients)
-    _assert_value_and_gradients_close(
+
+    _assert_value_and_gradients_close(precision_policy, baseline,
         actual_value=output["alignment"],
         actual_gradients=gradients,
         expected_value=expected,
@@ -1156,7 +1192,7 @@ CUDA_AVAILABLE = torch.cuda.is_available()
 @pytest.mark.parametrize("feature_map", FEATURE_MAPS)
 @pytest.mark.parametrize("key_layout", KEY_LAYOUTS)
 @pytest.mark.parametrize("feature_case", FEATURE_CASES)
-def test_aux_forward_cuda_bf16_triton_matches_fp64_oracle(
+def test_aux_forward_cuda_bf16_triton_matches_fp64_oracle(precision_policy,
     monkeypatch: pytest.MonkeyPatch,
     feature_map: str,
     key_layout: str,
@@ -1184,13 +1220,15 @@ def test_aux_forward_cuda_bf16_triton_matches_fp64_oracle(
         leaves,
         base["idx"],
     )
-    expected, expected_gradients = _run_reference(
+    expected, expected_gradients, baseline = _reference_pair(
         reference_base,
         feature_map=feature_map,
         loss_type="mix_vs_quadratic_KL",
+        storage_dtype=gradients["q"].dtype,
     )
     _assert_all_finite(output, gradients)
-    _assert_value_and_gradients_close(
+
+    _assert_value_and_gradients_close(precision_policy, baseline,
         actual_value=output["alignment"],
         actual_gradients=gradients,
         expected_value=expected,
@@ -1202,7 +1240,7 @@ def test_aux_forward_cuda_bf16_triton_matches_fp64_oracle(
 
 @pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA is required for Triton")
 @pytest.mark.parametrize("feature_map", FEATURE_MAPS)
-def test_aux_forward_cuda_triton_storage_dtype_smoke(
+def test_aux_forward_cuda_triton_storage_dtype_smoke(precision_policy,
     monkeypatch: pytest.MonkeyPatch,
     feature_map: str,
 ) -> None:
@@ -1228,13 +1266,15 @@ def test_aux_forward_cuda_triton_storage_dtype_smoke(
         leaves,
         base["idx"],
     )
-    expected, expected_gradients = _run_reference(
+    expected, expected_gradients, baseline = _reference_pair(
         reference_base,
         feature_map=feature_map,
         loss_type="mix_vs_quadratic_KL",
+        storage_dtype=gradients["q"].dtype,
     )
     _assert_all_finite(output, gradients)
-    _assert_value_and_gradients_close(
+
+    _assert_value_and_gradients_close(precision_policy, baseline,
         actual_value=output["alignment"],
         actual_gradients=gradients,
         expected_value=expected,
@@ -1244,7 +1284,7 @@ def test_aux_forward_cuda_triton_storage_dtype_smoke(
     )
 
 
-def test_exp_log_feature_vjp_large_common_offset_is_normalized_and_scale_free():
+def test_exp_log_feature_vjp_large_common_offset_is_normalized_and_scale_free(precision_policy):
     """The VJP must not reuse a rounded FP32 forward log-normalizer."""
 
     gradients = []
@@ -1282,6 +1322,8 @@ def test_exp_log_feature_vjp_large_common_offset_is_normalized_and_scale_free():
             rtol=0.0,
             atol=1.0e-7,
         )
+        for grad in (dq, dk):
+            torch.testing.assert_close(grad, torch.full_like(grad, 0.5), rtol=0, atol=0)
         gradients.append((dq, dk))
 
     for dq, dk in gradients[1:]:
@@ -1366,6 +1408,7 @@ def test_cpu_same_sign_finite_fp32_limits_keep_unit_vjp(
 @pytest.mark.parametrize("tail_gap", (79.5, 80.0, 80.5))
 @pytest.mark.parametrize("sign", (-1.0, 1.0))
 def test_cpu_max_finite_cotangent_straddles_product_switch(
+    precision_policy,
     feature_map: str,
     tail_gap: float,
     sign: float,
@@ -1391,7 +1434,11 @@ def test_cpu_max_finite_cotangent_straddles_product_switch(
         torch.tensor([0.0, -tail_gap], dtype=torch.float64),
         dim=0,
     )
-    expected = (weights * float(upstream.item())).float().reshape_as(dq)
+    oracle = (weights * float(upstream.item())).reshape_as(dq)
+    expected = oracle.float()
+    baseline = (weights.float() * upstream.item()).reshape_as(dq)
+    for gradient in (dq, dk):
+        precision_policy.assert_close(gradient.double(), oracle, baseline=baseline, kind="backward")
     for gradient in (dq, dk):
         assert torch.isfinite(gradient).all()
         assert torch.count_nonzero(gradient[..., 1]) == gradient[..., 1].numel()
@@ -1589,6 +1636,7 @@ def test_broadcast_key_group_preserves_mixed_scale_residual(
 
 @pytest.mark.parametrize("feature_map", FEATURE_MAPS)
 def test_cpu_log_feature_vjp_large_cotangent_rescues_softmax_tail(
+    precision_policy,
     feature_map: str,
 ):
     q = torch.tensor(
@@ -1621,6 +1669,9 @@ def test_cpu_log_feature_vjp_large_cotangent_rescues_softmax_tail(
         (q64, k64),
         upstream.double(),
     )
+    weights = torch.softmax(_log_feature(q.detach(), feature_map) + _log_feature(k.detach(), feature_map), -1)
+    for gradient, target in ((dq, expected_dq), (dk, expected_dk)):
+        precision_policy.assert_close(gradient.double(), target, baseline=weights * upstream, kind="backward")
     for got, want in (
         (dq[..., 1], expected_dq.float()[..., 1]),
         (dk[..., 1], expected_dk.float()[..., 1]),
@@ -2050,7 +2101,7 @@ def test_ark_relu_all_linear_zero_mass_end_to_end_zero_extends_vjp(
 @pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA is required for Triton")
 @pytest.mark.parametrize("feature_map", ALL_FEATURE_MAPS)
 @pytest.mark.parametrize("loss_type", ALIGNMENT_LOSS_TYPES)
-def test_aux_forward_cuda_alignment_matches_fp64(
+def test_aux_forward_cuda_alignment_matches_fp64(precision_policy,
     monkeypatch: pytest.MonkeyPatch,
     feature_map: str,
     loss_type: str,
@@ -2072,13 +2123,15 @@ def test_aux_forward_cuda_alignment_matches_fp64(
         device="cuda",
         fused=True,
     )
-    expected, expected_gradients = _run_reference(
+    expected, expected_gradients, baseline = _reference_pair(
         _snapshot_for_reference(leaves, base["idx"]),
         feature_map=feature_map,
         loss_type=loss_type,
+        storage_dtype=gradients["q"].dtype,
     )
     _assert_all_finite(output, gradients)
-    _assert_value_and_gradients_close(
+
+    _assert_value_and_gradients_close(precision_policy, baseline,
         actual_value=output["alignment"],
         actual_gradients=gradients,
         expected_value=expected,
@@ -2439,7 +2492,7 @@ def test_aux_forward_relu_fused_production_shape(precision_policy) -> None:
 @pytest.mark.skipif(not CUDA_AVAILABLE, reason="CUDA is required for Triton")
 @pytest.mark.parametrize("feature_map", FEATURE_MAPS)
 @pytest.mark.parametrize("key_layout", KEY_LAYOUTS)
-def test_aux_forward_cuda_strict_maps_dispatch_stable_fusion(
+def test_aux_forward_cuda_strict_maps_dispatch_stable_fusion(precision_policy,
     feature_map: str,
     key_layout: str,
 ) -> None:
@@ -2473,13 +2526,15 @@ def test_aux_forward_cuda_strict_maps_dispatch_stable_fusion(
     )
 
     reference_base = _snapshot_for_reference(leaves, base["idx"])
-    expected, expected_gradients = _run_reference(
+    expected, expected_gradients, baseline = _reference_pair(
         reference_base,
         feature_map=feature_map,
         loss_type="mix_vs_quadratic_KL",
+        storage_dtype=gradients["q"].dtype,
     )
     _assert_all_finite(output, gradients)
-    _assert_value_and_gradients_close(
+
+    _assert_value_and_gradients_close(precision_policy, baseline,
         actual_value=output["alignment"],
         actual_gradients=gradients,
         expected_value=expected,

@@ -30,7 +30,7 @@ except Exception:
     'HAS_WEIGHT': lambda args: args['w'] is not None,
     'HAS_BIAS': lambda args: args['b'] is not None,
 })
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=["T"], do_not_specialize_on_alignment=["y"])
 def layer_norm_gated_fwd_kernel(
     x,  # pointer to the input
     g,  # pointer to the gate
@@ -1309,7 +1309,7 @@ class FusedRMSNormSwishGateLinear(FusedRMSNormGatedLinear):
         )
 
 
-def _projected_gate_forward(x, g, w, b, activation, eps, needs_grad):
+def _projected_gate_forward(x, g, w, b, activation, eps, needs_grad, out_dtype=None):
     shape = x.shape
     x = x.contiguous()
     D = shape[-1]
@@ -1321,7 +1321,7 @@ def _projected_gate_forward(x, g, w, b, activation, eps, needs_grad):
     for parameter in (w, b):
         if parameter is not None:
             assert parameter.shape == (D,)
-    y = torch.empty_like(x)
+    y = torch.empty_like(x, dtype=out_dtype)
     r = torch.empty(T, device=x.device, dtype=torch.float32) if needs_grad else None
     bt = 32 if D <= 64 and T >= 4096 else 16
     nw = 4 if D <= 128 and T >= 4096 else 8 if D <= 64 else 16

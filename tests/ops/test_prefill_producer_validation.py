@@ -97,7 +97,7 @@ def require_free_gib(size):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')
 @torch.inference_mode()
-def test_summary_launch_beyond_65535_chunks():
+def test_summary_launch_beyond_65535_chunks(precision_policy):
     require_free_gib(2)
     batch, length, heads, key_dim, value_dim = 65536, 64, 1, 3, 5
     key = torch.zeros(batch, length, heads, key_dim, device='cuda')
@@ -113,7 +113,9 @@ def test_summary_launch_beyond_65535_chunks():
         raw_gate=prefix, num_warps=4,
     )
     assert bool((mean == 1).all())
-    torch.testing.assert_close(log_mass, torch.full_like(log_mass, __import__('math').log(64)), rtol=2e-5, atol=2e-5)
+    expected = torch.full_like(log_mass, __import__("math").log(64))
+    precision_policy.assert_close(log_mass, expected, kind="log")
+    torch.testing.assert_close(log_mass, expected, rtol=2e-5, atol=2e-5)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA required')

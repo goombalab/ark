@@ -472,7 +472,6 @@ def _chunk_log_state_bwd_impl(
         route_bool,
         auxiliaries,
         raw_gate.contiguous(), blend=blend,
-        bf16_inputs=q_dtype == k_dtype == value.dtype == torch.bfloat16,
     )
     linear_u = blend.grad_output if blend.linear_weight is not None else blend.linear_grad
     attention_u, attention_r = blend.attention_grad, blend.log_grad

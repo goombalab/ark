@@ -94,13 +94,13 @@ def test_decode_validation_flags(target, value, strided, state_dtype):
 @pytest.mark.parametrize('shape', [(1,20,128,128),(127,20,128,128),(128,20,128,128),(129,20,128,128),(128,16,64,64),(128,16,65,65)])
 @pytest.mark.parametrize('strided',[False,True])
 @pytest.mark.parametrize('dtype',[torch.bfloat16,torch.float32])
-def test_logstate_decode_functional_outputs_and_state_match_oracle(shape,strided,dtype,monkeypatch, state_dtype):
+def test_logstate_decode_functional_outputs_and_state_match_oracle(shape,strided,dtype,monkeypatch, state_dtype, precision_policy):
     def call(**args):
         expected_buffer=args['final_state_buffers']
         out,_=_fused_decode_step_logstate(**args)
         return out,expected_buffer
     monkeypatch.setattr(reuse,'fused_decode_step_logstate',call)
-    reuse._check_reuse_oracle(*shape,strided,'1+elu',dtype,5,False, state_dtype=state_dtype)
+    reuse._check_reuse_oracle(*shape,strided,'1+elu',dtype,5,False, state_dtype=state_dtype, precision_policy=precision_policy)
 
 
 @pytest.mark.parametrize('kind', ['mean', 'log', 'zero'])
@@ -273,9 +273,22 @@ def test_decode_validation_launches(debug, graph, precision_policy, monkeypatch,
     for name in ('_validate_decode_inputs_kernel', '_validate_decode_outputs_kernel'):
         monkeypatch.setattr(validation, name, TrackedKernel(getattr(validation, name), name))
     shape, dtype = (1, 4, 17, 19), torch.bfloat16
-    common.check_actual_policy('common', shape, dtype, precision_policy, monkeypatch, state_dtype=state_dtype)
     expected_launches = ['_validate_decode_inputs_kernel', '_validate_decode_outputs_kernel'] if debug else []
-    assert launches == expected_launches
+    module = importlib.import_module('fla.ops.ark.log_state_recurrence.decode')
+    decode_step = module._fused_decode_step_logstate
+    feature_dtypes = []
+
+    def checked_step(**kwargs):
+        launches.clear()
+        result = decode_step(**kwargs)
+        assert launches == expected_launches
+        feature_dtypes.append(kwargs["q_feature_log"].dtype)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "_fused_decode_step_logstate", checked_step)
+        common.check_actual_policy('common', shape, dtype, precision_policy, monkeypatch, state_dtype=state_dtype)
+    assert feature_dtypes == [torch.float32, torch.bfloat16]
     if graph:
         args, _, reference, baseline = common.CACHE[(shape, dtype, state_dtype)]
         decode = importlib.import_module('fla.ops.ark.log_state_recurrence.decode')._fused_decode_step_logstate
