@@ -21,14 +21,21 @@ from fla.ops.utils.dot import dot_n, dot_residual
 from fla.debug_utils import debug_enabled
 
 from .pack_kv import compress_kv
-from .screening_bounds import (
-    BACKWARD_LOG_GAP, BACKWARD_SCORE_FACTOR, MAX_ABS_COMPONENT,
-    MAX_ABS_COTANGENT, MAX_ABS_LOG_SCORE,
-)
 
 USE_TRITON_INTERPRET = os.environ.get("TRITON_INTERPRET") == "1"
 
 _PACKED_ATTN_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+# Limit the magnitudes used in the FP32 decay differences and norm bounds.
+MAX_ABS_LOG_SCORE = tl.constexpr(2.0 ** 20)
+MAX_ABS_COMPONENT = tl.constexpr(64.0)
+# Backward also bounds the log-mass gradient and softmax correction.
+MAX_ABS_COTANGENT = tl.constexpr(2.0 ** 24)
+
+# Include rounding headroom in the backward dot-product bound.
+BACKWARD_SCORE_FACTOR = tl.constexpr(1.02)
+# Require this log gap before treating a tile as negligible in backward.
+BACKWARD_LOG_GAP = tl.constexpr(96.0)
 
 
 def _validate_packed_attention_qkv_dtypes(Q: torch.Tensor, K: torch.Tensor, V: torch.Tensor) -> None:

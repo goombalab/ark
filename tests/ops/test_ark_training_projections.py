@@ -159,34 +159,51 @@ def test_packed_training_projections_preserve_optional_and_frozen_gradients(dtyp
 
 @pytest.mark.parametrize("projection", ["gate_proj", "up_proj", "down_proj", "output"])
 @pytest.mark.parametrize("replacement", ["bias", "custom_forward"])
-def test_ark_fusion_respects_replaced_projections(monkeypatch, projection, replacement):
-    from torch._subclasses.fake_tensor import FakeTensorMode
-
+def test_ark_respects_replaced_projections(projection, replacement):
     from fla.models.ark.configuration_ark import ArkConfig
     from fla.models.ark.modeling_ark import ArkModel
-    from fla.ops.ark import training
 
     class ShiftedLinear(torch.nn.Linear):
         def forward(self, x):
-            return super().forward(x) + 1
+            return super().forward(x) + self.shift
 
     model = ArkModel(ArkConfig(
         hidden_size=128, num_hidden_layers=1, num_heads=2, num_kv_heads=1,
         num_state_heads=1, intermediate_size=256, vocab_size=128, use_cache=False,
-    )).float().train()
+    )).cuda().float().train()
     block = model.layers[0]
     owner = block.attn.o_proj if projection == "output" else block.mlp
     original = getattr(owner, projection)
     cls = ShiftedLinear if replacement == "custom_forward" else torch.nn.Linear
-    changed = cls(original.in_features, original.out_features, bias=replacement == "bias")
+    changed = cls(original.in_features, original.out_features, bias=replacement == "bias").cuda()
 
-    # This tests the dispatch contract only. Simulate Hopper eligibility
-    # without running a kernel or modifying the module or parameter checks.
-    with FakeTensorMode():
-        hidden = torch.empty(1, 64, 128, device="cuda", dtype=torch.float32)
-    monkeypatch.setattr(training, "is_hopper_device", lambda device: True)
-    monkeypatch.setattr(torch, "is_autocast_enabled", lambda device: device == "cuda")
-    monkeypatch.setattr(torch, "get_autocast_dtype", lambda device: torch.bfloat16)
-    assert training.supports_training_fusion(model, hidden)
-    setattr(owner, projection, changed)
-    assert not training.supports_training_fusion(model, hidden)
+    # Isolate one channel. With unit residuals RMSNorm rounds to one in BF16,
+    # and SiLU(32) rounds to 32. The original block adds zero in every case.
+    hidden = torch.ones(1, 64, 128, device="cuda")
+    shift = hidden.new_zeros(original.out_features)
+    shift[0] = 32 if projection == "gate_proj" else 1
+    with torch.no_grad():
+        block.attn.o_proj.output.weight.zero_()
+        block.mlp.gate_proj.weight.zero_()
+        block.mlp.up_proj.weight.zero_()
+        block.mlp.down_proj.weight.zero_()
+        if projection in ("gate_proj", "up_proj"):
+            block.mlp.down_proj.weight[0, 0] = 1
+            if projection == "gate_proj":
+                block.mlp.up_proj.weight[0, 0] = 1
+            else:
+                block.mlp.gate_proj.weight[0, 0] = 32
+        changed.weight.zero_()
+        if replacement == "bias":
+            changed.bias.copy_(shift)
+        else:
+            changed.register_buffer("shift", shift.bfloat16())
+
+    expected = hidden.clone()
+    expected[..., 0] += 32 if projection in ("gate_proj", "up_proj") else 1
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        before = model(inputs_embeds=hidden).last_hidden_state
+        setattr(owner, projection, changed)
+        after = model(inputs_embeds=hidden).last_hidden_state
+        torch.testing.assert_close(before, model.norm(hidden), atol=0, rtol=0)
+        torch.testing.assert_close(after, model.norm(expected), atol=0, rtol=0)

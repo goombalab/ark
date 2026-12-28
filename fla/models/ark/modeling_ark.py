@@ -17,7 +17,6 @@ from transformers.utils import logging
 from fla.layers.ark import Ark
 from fla.models.ark.configuration_ark import ArkConfig
 from fla.ops.ark.attention import enable_eager_cuda_launchers
-from fla.ops.ark.training import ResidualPair, project_mlp, project_residual, supports_training_fusion
 from fla.models.ark.ark_cache import StaticArkCache
 from fla.models.ark.ark_aux_loss import AuxLossForward
 from fla.modules import FusedCrossEntropyLoss, FusedLinearCrossEntropyLoss
@@ -148,20 +147,11 @@ class ArkBlock(nn.Module):
         prefill_q_pos_start: Optional[torch.Tensor] = None,
         **kwargs: Unpack[Dict]
     ) -> ArkBlockOutput:
-        fused = kwargs.pop("fuse_projections", False)
-        defer_add = kwargs.pop("defer_residual", False)
-        if isinstance(hidden_states, ResidualPair):
-            residual, projections = project_residual(self.attn, self.attn_norm, hidden_states)
-            kwargs["prepared_projections"] = projections
-            hidden_states = residual
-        else:
-            residual = hidden_states
-            hidden_states = (
-                self.attn_norm(hidden_states, workspace=norm_workspace)
-                if self.config.fuse_norm else self.attn_norm(hidden_states)
-            )
-        if fused:
-            kwargs["fuse_output"] = True
+        residual = hidden_states
+        hidden_states = (
+            self.attn_norm(hidden_states, workspace=norm_workspace)
+            if self.config.fuse_norm else self.attn_norm(hidden_states)
+        )
         hidden_states, attentions, past_key_values, aux_losses = self.attn(
             hidden_states=hidden_states,
             attention_mask=attention_mask,
@@ -173,17 +163,14 @@ class ArkBlock(nn.Module):
             prefill_q_pos_start=prefill_q_pos_start,
             **kwargs
         )
-        
-        if fused:
-            residual, hidden_states = project_mlp(self.mlp, self.mlp_norm, hidden_states, residual)
+
+        if self.config.fuse_norm:
+            hidden_states, residual = self.mlp_norm(hidden_states, residual, True, workspace=norm_workspace)
         else:
-            if self.config.fuse_norm:
-                hidden_states, residual = self.mlp_norm(hidden_states, residual, True, workspace=norm_workspace)
-            else:
-                residual = residual + hidden_states
-                hidden_states = self.mlp_norm(residual)
-            hidden_states = self.mlp(hidden_states, **kwargs)
-        hidden_states = ResidualPair(residual, hidden_states) if defer_add else residual + hidden_states
+            residual = residual + hidden_states
+            hidden_states = self.mlp_norm(residual)
+        hidden_states = self.mlp(hidden_states, **kwargs)
+        hidden_states = residual + hidden_states
 
         return ArkBlockOutput(
             hidden_states=hidden_states,
@@ -527,15 +514,7 @@ class ArkModel(ArkPreTrainedModel):
             output_attentions=output_attentions,
             gradient_checkpointing=self.gradient_checkpointing,
         ):
-            fuse_projections = (
-                not use_cache and not output_attentions and not output_hidden_states
-                and not self.gradient_checkpointing and attention_mask is None
-                and supports_training_fusion(self, hidden_states)
-            )
             for layer in self.layers:
-                if fuse_projections:
-                    kwargs["fuse_projections"] = True
-                    kwargs["defer_residual"] = layer is not self.layers[-1]
                 if output_hidden_states:
                     all_hidden_states += (hidden_states,)
 
