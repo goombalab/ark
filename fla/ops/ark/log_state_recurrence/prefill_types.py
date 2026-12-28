@@ -47,3 +47,4 @@ class BackwardWorkspaces(NamedTuple):
     summary_probability: torch.Tensor
     readout_weights: torch.Tensor
     boundary_weights: torch.Tensor
+    query_offset: torch.Tensor

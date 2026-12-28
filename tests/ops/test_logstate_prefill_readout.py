@@ -342,3 +342,47 @@ def test_production_output_launcher_at_failed_table_shapes(batch, length, precis
         log_mass, expected_log[None, :, None].expand_as(log_mass),
         rtol=1e-5, atol=1e-6,
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_opposing_log_offsets_preserve_key_ratio(precision_policy):
+    from fla.ops.ark.log_state_recurrence.chunk import normalized_ark_log_feature_prefill
+
+    # The two visible keys have masses 2 and 1+e. Subtracting the query
+    # maximum before combining features can erase the unit difference.
+    q = torch.full((1, 64, 1, 16), -1000., device="cuda", dtype=torch.bfloat16)
+    q[..., 0], q[..., 1] = 2**26, 0
+    k = torch.zeros_like(q)
+    k[..., 0] = -(2**26)
+    k[:, 1, :, 1] = 1
+    v = torch.zeros_like(q)
+    v[:, 1] = 1
+    gate = torch.zeros(q.shape[:-1], device=q.device, dtype=torch.float32)
+    route = torch.ones_like(gate, dtype=torch.bool)
+    incoming = torch.ones_like(v[0, 1, 0])
+
+    def evaluate(mode):
+        reference = mode == "reference"
+        inputs = [(t.float() if reference else t).detach().requires_grad_() for t in (q, k, v, gate)]
+        query, key, value, decay = inputs
+        if mode == "kernel":
+            out = normalized_ark_log_feature_prefill(
+                query, key, value, decay, route, torch.zeros_like(value),
+                torch.full_like(decay, -torch.inf), scale=1.,
+            )[0, 1, 0]
+        else:
+            terms = query[0, 1, 0].float() + key[0, :2, 0].float()
+            masses = terms.exp().sum(-1)
+            masses = masses * torch.stack((decay[0, 1, 0].exp(), decay.new_ones(())))
+            # Eager rounds normalized weights and the value product to BF16.
+            weights = (masses / masses.sum()).to(value.dtype)
+            out = weights @ value[0, :2, 0]
+        grad = incoming.float() if reference else incoming
+        return (out, *torch.autograd.grad(out, inputs, grad))
+
+    reference, baseline, kernel = map(evaluate, ("reference", "baseline", "kernel"))
+    for i, (actual, expected, eager) in enumerate(zip(kernel, reference, baseline, strict=True)):
+        assert actual.dtype == eager.dtype == (torch.float32 if i == 4 else torch.bfloat16)
+        assert expected.dtype == torch.float32
+        precision_policy.assert_close(actual.float(), expected, kind="backward" if i else "forward",
+                                      baseline=eager.float())

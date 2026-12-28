@@ -54,3 +54,48 @@ def test_matrix_partial_gradient_offsets_past_two_billion_elements():
             torch.testing.assert_close(
                 dk[batch, token], expected_k.expand(h, d), rtol=0, atol=0,
             )
+
+
+def test_auxiliary_query_partial_writes_across_int32_boundary(precision_policy):
+    from fla.ops.ark.auxiliary.positive_feature_log_dot import _exp_aux_log_bwd_q_partial_kernel
+
+    # For short sequences each token owns a separate partial. Launch just
+    # token zero for every row, including the first row beyond signed int32.
+    tokens, width = 32, 256
+    boundary = 2**31
+    stride = tokens * width
+    rows = boundary // stride + 1
+    # Reserve the negative offset too. A wrapped write must hit a guard
+    # inside our own allocation, never another tensor or unmapped memory.
+    # Only tile zero runs. Put the two outputs in adjacent, disjoint tile
+    # slots of the same allocation to halve the required guard storage.
+    storage = torch.empty(2 * boundary + 2 * width, device="cuda", dtype=torch.float32)
+    buffers = storage.unfold(0, 2 * boundary + width, width)
+    guard = buffers[:, :width].fill_(-1)
+    partial, upper = buffers[:, boundary:]
+    for row in (0, rows - 2, rows - 1):
+        buffers[:, boundary + row * stride:boundary + row * stride + width].fill_(-1)
+
+    # The auxiliary log-dot VJP receives FP32 materialized logs and scalar
+    # cotangents. Equal BF16 preactivations give an exactly uniform softmax.
+    raw = torch.zeros((1, 1, 1, 1, width), device="cuda", dtype=torch.bfloat16)
+    logs = raw.float()
+    q = raw.expand(rows, -1, -1, -1, -1)
+    q_log = logs.expand_as(q)
+    k_log = logs.expand(rows, tokens, -1, -1, -1)
+    dy = torch.ones((), device="cuda", dtype=torch.float32).expand(rows, 1, tokens, 1, 1)
+    _exp_aux_log_bwd_q_partial_kernel[(rows, 1)](
+        q, *q.stride(), q_log, k_log, dy, partial, upper,
+        *q_log.stride(), *k_log.stride(), *dy.stride(), tokens, 1, 1,
+        D=width, Q=1, FEATURE_CODE=0, K_GROUPS=1, NT=tokens, BLOCK_T=1, BLOCK_D=width,
+        num_warps=8,
+    )
+    reference = torch.full_like(logs.flatten(), 1 / width)
+    baseline = (logs + logs).flatten().softmax(0)
+    torch.testing.assert_close(guard, torch.full_like(guard, -1), atol=0, rtol=0)
+    for row in (0, rows - 2, rows - 1):
+        start = row * stride
+        actual = partial[start:start + width]
+        precision_policy.assert_close(actual, reference, baseline=baseline, kind="backward")
+        torch.testing.assert_close(actual, reference, atol=0, rtol=0)
+        torch.testing.assert_close(upper[start:start + width], torch.zeros_like(actual), atol=0, rtol=0)

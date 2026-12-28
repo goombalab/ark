@@ -579,7 +579,8 @@ def chunk_log_state_gla_fwd(
 
     from .chunk_o import _log_scores, chunk_log_state_fwd_o
 
-    scores = _log_scores(q_log, k_log, route, raw_gate, decay_epoch, chunk_size)
+    prepared_scores = _log_scores(q_log, k_log, route, raw_gate, decay_epoch, chunk_size)
+    scores, _ = prepared_scores
     output_mean, output_log_mass, blended = chunk_log_state_fwd_o(
         q_log,
         k_log,
@@ -598,7 +599,7 @@ def chunk_log_state_gla_fwd(
         return_mean=return_mean or canonical_flag is not None,
         chunk_size=chunk_size,
         gates=raw_gate,
-        scores=scores,
+        prepared_scores=prepared_scores,
         blended_out=blended_out,
     )
     if canonical_flag is not None:
