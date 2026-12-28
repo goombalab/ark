@@ -17,7 +17,6 @@ from transformers.utils import logging
 from fla.layers.ark import Ark
 from fla.models.ark.configuration_ark import ArkConfig
 from fla.ops.ark.attention import enable_eager_cuda_launchers
-from fla.ops.ark.training import project_mlp, supports_training_fusion
 from fla.models.ark.ark_cache import StaticArkCache
 from fla.models.ark.ark_aux_loss import AuxLossForward
 from fla.modules import FusedCrossEntropyLoss, FusedLinearCrossEntropyLoss
@@ -146,7 +145,6 @@ class ArkBlock(nn.Module):
         aux_idx_all: Optional[torch.Tensor] = None,
         norm_workspace=None,
         prefill_q_pos_start: Optional[torch.Tensor] = None,
-        fuse_mlp: bool = False,
         **kwargs: Unpack[Dict]
     ) -> ArkBlockOutput:
         residual = hidden_states
@@ -165,16 +163,13 @@ class ArkBlock(nn.Module):
             prefill_q_pos_start=prefill_q_pos_start,
             **kwargs
         )
-        
-        if fuse_mlp:
-            residual, hidden_states = project_mlp(self.mlp, self.mlp_norm, hidden_states, residual)
+
+        if self.config.fuse_norm:
+            hidden_states, residual = self.mlp_norm(hidden_states, residual, True, workspace=norm_workspace)
         else:
-            if self.config.fuse_norm:
-                hidden_states, residual = self.mlp_norm(hidden_states, residual, True, workspace=norm_workspace)
-            else:
-                residual = residual + hidden_states
-                hidden_states = self.mlp_norm(residual)
-            hidden_states = self.mlp(hidden_states, **kwargs)
+            residual = residual + hidden_states
+            hidden_states = self.mlp_norm(residual)
+        hidden_states = self.mlp(hidden_states, **kwargs)
         hidden_states = residual + hidden_states
 
         return ArkBlockOutput(
@@ -519,11 +514,6 @@ class ArkModel(ArkPreTrainedModel):
             output_attentions=output_attentions,
             gradient_checkpointing=self.gradient_checkpointing,
         ):
-            fuse_mlp = (
-                not use_cache and not output_attentions and not output_hidden_states
-                and not self.gradient_checkpointing and attention_mask is None
-                and supports_training_fusion(self, hidden_states)
-            )
             for layer in self.layers:
                 if output_hidden_states:
                     all_hidden_states += (hidden_states,)
@@ -552,7 +542,6 @@ class ArkModel(ArkPreTrainedModel):
                         aux_idx_all=aux_idx_all,
                         norm_workspace=norm_workspace,
                         prefill_q_pos_start=prefill_q_pos_start,
-                        fuse_mlp=fuse_mlp,
                         **aux_layer_kwargs,
                         **kwargs
                     )

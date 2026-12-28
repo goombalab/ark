@@ -13,6 +13,7 @@ from torch.distributed.tensor import Placement, Replicate, Shard, distribute_mod
 from torch.distributed.tensor.parallel import ParallelStyle
 
 from fla.modules.activations import swiglu, swiglu_linear
+from fla.modules.linear import _can_bypass_module_calls, project_linear
 
 try:
     from torch.distributed.tensor import DTensor
@@ -67,12 +68,12 @@ class GatedMLP(nn.Module):
         if self.fp32_projection_gradients:
             # Reuse the grouped projection backward: each BF16 contraction
             # accumulates into the shared FP32 input gradient.
-            from fla.modules.linear import project_linear
             gate, y = project_linear((self.gate_proj, self.up_proj), x)
         else:
             gate, y = self.gate_proj(x), self.up_proj(x)
 
-        if self.fuse_swiglu:
+        # The fused operator reads weights directly, bypassing custom forwards and hooks.
+        if self.fuse_swiglu and _can_bypass_module_calls((self.down_proj,)):
             return self.swiglu_linear(gate, y, self.down_proj.weight, self.down_proj.bias)
         else:
             return self.down_proj(swiglu(gate, y))
