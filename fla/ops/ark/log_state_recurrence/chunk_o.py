@@ -24,6 +24,7 @@ from fla.utils import host_cdiv
 _MASS_SCALE = tl.constexpr(2.0 ** 32)
 # Leave room for the scaled mass and summation of a full readout row.
 _VALUE_EXPONENT_LIMIT = tl.constexpr(80)
+_LOG_FP32_MAX = tl.constexpr(math.log(torch.finfo(torch.float32).max))
 
 
 @triton.jit
@@ -65,9 +66,13 @@ def _exp_terms(a, b, c, d, e, f, MASS_SHIFT: tl.constexpr = 0, ACCURATE: tl.cons
 
 @triton.jit
 def _query_offset(q):
-    peak = tl.max(q, 1)
-    peak -= tl.clamp(peak, -1., 1.)
-    return tl.where(peak == -float("inf"), 0., peak)
+    # Center on the largest feature whose exponential fits in FP32. A lone
+    # larger log must cancel its key before it can set the row scale. The
+    # minimum retains the shared offset of rows entirely above that range.
+    peak = tl.max(tl.where(q < _LOG_FP32_MAX, q, 0.), 1)
+    floor = tl.min(tl.where(q == -float("inf"), float("inf"), q), 1)
+    common = tl.where(floor == float("inf"), 0., tl.maximum(floor, peak))
+    return common - tl.clamp(common, -1., 1.)
 
 
 @triton.jit
@@ -105,39 +110,40 @@ def _causal_keys(K, Route, Gate, E, base, sh, kj, HS: tl.constexpr, D: tl.conste
 
 
 @triton.jit
-def _causal_queries(Q, base, h, qi, km, adjustment, HQ: tl.constexpr, D: tl.constexpr):
+def _center_queries(Q, base, h, qi, HQ: tl.constexpr, D: tl.constexpr, Offset=None):
     i = tl.arange(0, 16)
     d = tl.arange(0, max(16, triton.next_power_of_2(D)))
     row = (base + qi * 16 + i) * HQ + h
     q = tl.load(Q + row[:, None] * D + d[None, :], d[None, :] < D, -float("inf")).to(tl.float32)
-    q = q - _query_offset(q)[:, None] + km[None, :]
+    offset = _query_offset(q) if Offset is None else tl.load(Offset + row)
+    return q - offset[:, None]
+
+
+@triton.jit
+def _causal_queries(centered, km, adjustment):
+    q = centered + km[None, :]
     q += adjustment[None, :]
     qm = tl.max(q, 1)
     qp = libdevice.exp(q - tl.where(qm == -float("inf"), 0., qm)[:, None])
     return qp, qm
 
 
-@triton.jit
-def _causal_factors(Q, K, Route, Gate, E, base, h, qi, kj,
-                    HQ: tl.constexpr, HS: tl.constexpr, D: tl.constexpr):
-    kp, km, adjustment, active, shift = _causal_keys(K, Route, Gate, E, base, h // (HQ // HS), kj, HS, D)
-    qp, qm = _causal_queries(Q, base, h, qi, km, adjustment, HQ, D)
-    return qp, kp, qm, active, shift
-
-
 @triton.jit(do_not_specialize=["T"])
-def _lower_scores(Q, K, Route, Gate, E, Scores, T, HQ: tl.constexpr, HS: tl.constexpr, D: tl.constexpr, BT: tl.constexpr):
+def _lower_scores(Q, K, Route, Gate, E, Scores, T, HQ: tl.constexpr, HS: tl.constexpr,
+                  D: tl.constexpr, BT: tl.constexpr, GROUP: tl.constexpr = 1, Offset=None):
     kj, chunk, bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     if kj >= BT // 16 - 1:
         return
-    base = (bh // HQ).to(tl.int64) * T + chunk * BT
-    h = bh % HQ
-    # Every later query tile uses the same centered keys and decay factors.
+    base = (bh // (HQ // GROUP)).to(tl.int64) * T + chunk * BT
+    first = bh % (HQ // GROUP) * GROUP
+    # Reuse the same key factors across query heads and later query tiles.
     k, km, adjustment, _, key_shift = _causal_keys(
-        K, Route, Gate, E, base, h // (HQ // HS), kj, HS, D,
+        K, Route, Gate, E, base, first // (HQ // HS), kj, HS, D,
     )
-    for qi in tl.range(kj + 1, BT // 16, num_stages=1):
-        q, shift = _causal_queries(Q, base, h, qi, km, adjustment, HQ, D)
+    for item in tl.range(0, (BT // 16 - kj - 1) * GROUP, num_stages=1):
+        qi = kj + 1 + item // GROUP
+        h = first + item % GROUP
+        q, shift = _causal_queries(_center_queries(Q, base, h, qi, HQ, D, Offset), km, adjustment)
         precision: tl.constexpr = "ieee" if Q.dtype.element_ty == tl.float32 else "tf32x3"
         mass = tl.dot(q, tl.trans(k), input_precision=precision)
         log = tl.where(mass > 0, shift[:, None] + (libdevice.log(mass / _MASS_SCALE) + key_shift[None, :]), -float("inf"))
@@ -148,7 +154,7 @@ def _lower_scores(Q, K, Route, Gate, E, Scores, T, HQ: tl.constexpr, HS: tl.cons
 
 @triton.jit(do_not_specialize=["T"])
 def _diagonal_scores(Q, K, Route, Scores, T, HQ: tl.constexpr, HS: tl.constexpr,
-                      D: tl.constexpr, BT: tl.constexpr, BLOCK: tl.constexpr):
+                      D: tl.constexpr, BT: tl.constexpr, BLOCK: tl.constexpr, Offset=None):
     # Log features can have disjoint extrema. A shared key scale can
     # erase all visible mass, so reduce each pair about its own maximum.
     tile, chunk, bh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
@@ -166,7 +172,11 @@ def _diagonal_scores(Q, K, Route, Scores, T, HQ: tl.constexpr, HS: tl.constexpr,
     q = tl.load(Q + ((base + rows[:, None]) * HQ + h) * D + d[None, :]).to(tl.float32)
     k = tl.load(K + ((base + cols[:, None]) * HS + sh) * D + d[None, :]).to(tl.float32)
     active = tl.load(Route + (base + cols) * HS + sh).to(tl.int1)
-    q = q - _query_offset(q)[:, None]
+    offset = _query_offset(q)
+    if Offset is not None:
+        # Only the two on-diagonal subtiles own their query rows.
+        tl.store(Offset + (base + rows) * HQ + h, offset, rows == cols)
+    q = q - offset[:, None]
     # Keep pair lanes adjacent so a thread can reduce several features
     # locally before sharing its partial sums with the rest of the warp.
     terms = tl.trans(q)[:, :, None] + tl.trans(k)[:, None, :]
@@ -177,6 +187,9 @@ def _diagonal_scores(Q, K, Route, Scores, T, HQ: tl.constexpr, HS: tl.constexpr,
                                   -shift[None, :, :], 0., 0., 0., MASS_SHIFT=2), 0) * 0.25
         score = shift + libdevice.log(tl.where(total > 0, total, 1.))
     else:
+        # Keep unit-scale feature sums in their natural coordinates. This
+        # avoids subtracting and restoring a small peak around log(sum).
+        shift -= tl.clamp(shift, 0., 1.)
         total = tl.sum(libdevice.exp(terms - shift[None, :, :]), 0)
         score = shift + libdevice.log(tl.where(total > 0, total, 1.))
     visible = (rows[:, None] >= cols[None, :]) & active[None, :] & (total > 0)
@@ -189,23 +202,25 @@ def _log_scores(q, k, route, gates, epoch, chunk_size):
     block = 8
     tiles = chunk_size // 16
     grid = (4 * tiles, tokens // chunk_size, batch * heads)
-    _lower_scores[(tiles - 1, *grid[1:])](
-        q, k, route, gates, epoch, scores, tokens, heads, k.shape[2], features, chunk_size,
-        num_warps=max(1, features // 64),
-    )
+    group = heads // k.shape[2]
+    offset = q.new_empty((batch, tokens, heads), dtype=torch.float32)
     _diagonal_scores[grid](q, k, route, scores, tokens, heads, k.shape[2], features, chunk_size, block,
-                            num_warps=min(8, max(1, features // 32)))
-    return scores
+                           Offset=offset, num_warps=min(8, max(1, features // 32)))
+    _lower_scores[(tiles - 1, grid[1], batch * k.shape[2])](
+        q, k, route, gates, epoch, scores, tokens, heads, k.shape[2], features, chunk_size,
+        GROUP=group, Offset=offset, num_warps=max(1, features // 64),
+    )
+    return scores, offset
 
 
 @triton.jit
 def readout_weights_tile(query, Scores, Gate, E, P, L, ci, base, sh,
                          HS: tl.constexpr, D: tl.constexpr, BD: tl.constexpr,
-                         BT: tl.constexpr, BQ: tl.constexpr, qi, h, G: tl.constexpr):
+                         BT: tl.constexpr, BQ: tl.constexpr, qi, h, G: tl.constexpr, Offset=None):
     q = query.to(tl.float32)
-    offset = _query_offset(q)
-    q = q - offset[:, None]
     t = qi * BQ + tl.arange(0, BQ)
+    offset = _query_offset(q) if Offset is None else tl.load(Offset + (base + t) * (HS * G) + h)
+    q = q - offset[:, None]
     j, d = tl.arange(0, BT), tl.arange(0, BD)
     tok = (base + t) * HS + sh
     col = (base + j) * HS + sh
@@ -229,9 +244,9 @@ def readout_weights_tile(query, Scores, Gate, E, P, L, ci, base, sh,
         w = _exp_terms(tl.where(visible, log_scale, -float("inf")), decay, -shift[:, None], 0., 0., 0., MASS_SHIFT=2)
         bw = _exp_terms(tl.where(epoch[:, None] == 0, q, -float("inf")), ell[None, :], prefix[:, None],
                         -shift[:, None], 0., 0., MASS_SHIFT=2)
-        return w * 0.25, bw * 0.25, shift + offset
+        return w * 0.25, bw * 0.25, shift + offset, offset
     else:
-        return libdevice.exp(local - shift[:, None]), libdevice.exp(boundary - shift[:, None]), shift + offset
+        return libdevice.exp(local - shift[:, None]), libdevice.exp(boundary - shift[:, None]), shift + offset, offset
 
 
 @triton.jit
@@ -244,7 +259,7 @@ def _scaled_contraction_inputs(weights, values):
 
 
 @triton.jit(do_not_specialize=["T"])
-def matrix_readout_kernel(Gate, Scores, P, E, L, V, O, OL, AM, AL, Blend, T,
+def matrix_readout_kernel(Gate, Scores, Offset, P, E, L, V, O, OL, AM, AL, Blend, T,
                           HQ: tl.constexpr, HS: tl.constexpr, D: tl.constexpr, DV: tl.constexpr,
                           BT: tl.constexpr, BQ: tl.constexpr, BV: tl.constexpr,
                           LS: tl.constexpr, QueryView, StateView):
@@ -273,8 +288,8 @@ def matrix_readout_kernel(Gate, Scores, P, E, L, V, O, OL, AM, AL, Blend, T,
     if OL is None and value_dtype != tl.float32:
         need_log = use_attention
     q = QueryView.load([b, chunk * BT + qi * BQ, h, 0]).reshape(BQ, D)
-    w, b_w, peak = readout_weights_tile(
-        q, Scores, Gate, E, P, L, ci, base, sh, HS, D, D, BT, BQ, qi, h, HQ // HS,
+    w, b_w, peak, _ = readout_weights_tile(
+        q, Scores, Gate, E, P, L, ci, base, sh, HS, D, D, BT, BQ, qi, h, HQ // HS, Offset,
     )
     lm = tl.full((BQ,), -float("inf"), tl.float32)
     if need_log:
@@ -322,7 +337,7 @@ def chunk_log_state_fwd_o(
     q, k, value, route, p, e, mean, ell, scale,
     attention_mean=None, attention_log_mass=None, output_dtype=torch.float32,
     return_linear=True, return_mean=True, *, chunk_size, linear_output_dtype=torch.float32,
-    gates, blended_out=None, scores=None,
+    gates, blended_out=None, prepared_scores=None,
 ):
     """Write the requested linear statistics and blended output."""
     if not return_linear and attention_mean is None:
@@ -349,11 +364,12 @@ def chunk_log_state_fwd_o(
     value_tile = min(64 if features > 128 else 128, values)
     query_view = TensorDescriptor.from_tensor(q, [1, query_tile, 1, features])
     state_view = TensorDescriptor.from_tensor(mean, [1, 1, 1, features, value_tile])
-    if scores is None:
-        scores = _log_scores(q, k, route, gates, e, chunk_size)
+    if prepared_scores is None:
+        prepared_scores = _log_scores(q, k, route, gates, e, chunk_size)
+    scores, offset = prepared_scores
     tiles = (chunk_size // query_tile) * host_cdiv(values, value_tile)
     matrix_readout_kernel[(tiles, batch * query_heads, chunks)](
-        gates, scores, p, e, ell, value, out, log_mass,
+        gates, scores, offset, p, e, ell, value, out, log_mass,
         attention_mean, attention_log_mass, blended, tokens,
         query_heads, state_heads, features, values, chunk_size, query_tile,
         value_tile, math.log(scale),

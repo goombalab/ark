@@ -46,14 +46,24 @@ def supports_training_fusion(model, hidden):
             or hooks._global_backward_hooks or hooks._global_backward_pre_hooks):
         return False
     for block in model.layers:
-        if not hasattr(block, "attn") or type(block.mlp) is not GatedMLP:
+        children = block._modules
+        attn, mlp = children.get("attn"), children.get("mlp")
+        if attn is None or type(mlp) is not GatedMLP:
             return False
-        attn = block.attn
-        if (type(block.attn_norm) is not RMSNorm or type(block.mlp_norm) is not RMSNorm
-                or type(attn.o_norm) is not FusedRMSNormGated
-                or type(attn.input_proj) is not Linear or type(attn.o_proj) is not Linear
-                or not attn.input_proj.pack or not attn.input_proj._has_prepared_parameters()):
+        attention = attn._modules
+        inputs, outputs = attention.get("input_proj"), attention.get("o_proj")
+        if (type(children.get("attn_norm")) is not RMSNorm or type(children.get("mlp_norm")) is not RMSNorm
+                or type(attention.get("o_norm")) is not FusedRMSNormGated
+                or type(inputs) is not Linear or type(outputs) is not Linear
+                or not inputs.pack or not inputs._has_prepared_parameters()):
             return False
+        # project_mlp and project_output consume only these weights. A bias
+        # or a custom forward requires the ordinary module calls.
+        projections = mlp._modules
+        for proj in (projections.get("gate_proj"), projections.get("up_proj"),
+                     projections.get("down_proj"), outputs._modules.get("output")):
+            if type(proj) is not nn.Linear or proj._parameters.get("bias") is not None:
+                return False
         for module in block.modules():
             if (not module.training or module._forward_hooks or module._forward_pre_hooks
                     or module._backward_hooks or module._backward_pre_hooks

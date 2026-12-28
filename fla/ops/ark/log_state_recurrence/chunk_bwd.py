@@ -17,7 +17,7 @@ from .prefill_types import BackwardWorkspaces, GradientNeeds, PrefillWorkspaces
 _PRECISE_VALUE_PIPE = 2
 _VALUE_GRAD_TILE = (128, 8)
 _SCORE_GRAD_TILE = (64, 32, 4)
-_BOUNDARY_GRAD_TILE = (16, 4)
+_BOUNDARY_GRAD_TILE = (8, 2)
 _BWD_PIPE_STAGES = 3
 _SUMMARY_PIPE_STAGES = 2
 _SUMMARY_MEAN_TILE = (64, 64, 4)
@@ -85,12 +85,12 @@ def prepare_matrix_backward(q, k, value, route, aux: PrefillWorkspaces, gate, bl
             num_warps=kernels._STATE_SCAN_WARPS,
         )
         bl = reconstructed_log
-    la, bw, shift, den = kernels._recompute_readout_statistics(
+    la, bw, shift, den, offset = kernels._recompute_readout_statistics(
         q, gate, scores, p, e, bl, blend,
     )
     return BackwardWorkspaces(
         PrefillWorkspaces(bm, bl, lm, ll, p, e, cd, scores),
-        shift, den, prob, la, bw,
+        shift, den, prob, la, bw, offset,
     )
 
 
@@ -241,23 +241,23 @@ def chunk_log_state_gla_bwd(
     if need_q or need_k:
         # Keep the same product rounding when only one gradient is requested.
         kernels._diagonal_dqk[(4, N, B * HQ)](
-            q, k, aux.states.log_scores, s, dq if need_q else None, kp, T, HQ, HS, D, triton.next_power_of_2(D),
+            q, k, aux.query_offset, aux.states.log_scores, s, dq if need_q else None, kp, T, HQ, HS, D, triton.next_power_of_2(D),
             attention_grad_log if attention_mean is not None else grad_log, attention_mean is not None,
             num_warps=min(8, max(1, triton.next_power_of_2(D) // 32)),
             enable_fp_fusion=False,
         )
-        factors = None
-        if need_q:
-            tiles = B * N * HS * 3
-            factors = q.new_empty((tiles, 19, D), dtype=torch.float32)
-            kernels._query_key_factors_kernel[(tiles,)](
-                k, route, gate, e, factors, T, HS, D, num_warps=min(8, max(1, D // 64)),
-            )
+        tiles = B * N * HS * 3
+        rows = 2 + (17 if need_q else 0) + (16 if need_k else 0)
+        factors = q.new_empty((tiles, rows, D), dtype=torch.float32)
+        kernels._query_key_factors_kernel[(tiles,)](
+            k, route, gate, e, factors, T, HS, D, rows, need_q, need_k,
+            num_warps=min(8, max(1, D // 64)),
+        )
         for is_query, dest in ((True, dq if need_q else None), (False, kp)):
             if dest is not None:
                 # Adjacent chunks reuse the same head layout within each triangular tile.
                 kernels._lower_dqk[(N, B * HQ, 3)](
-                    q, k, route, gate, e, factors if is_query else None, s, dest, T, HQ, HS, D, is_query,
+                    q, k, aux.query_offset, factors, s, dest, T, HQ, HS, D, is_query, rows,
                     num_warps=min(8, max(1, D // 64)), num_stages=1,
                 )
     dvs = None

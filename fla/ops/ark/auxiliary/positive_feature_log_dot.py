@@ -484,7 +484,7 @@ def _exp_aux_log_bwd_q_partial_kernel(
                 acc += tl.where(large, 0.0, finite)
     acc = libdevice.div_rn(acc, divisor)
     upper = libdevice.div_rn(upper, divisor)
-    element = (row * NT + token_tile) * D + d
+    element = (row.to(tl.int64) * NT + token_tile) * D + d
     tl.store(partials + element, acc, mask=d < D)
     upper = _restore_nonfinite(upper, has_nan, has_pos_inf, has_neg_inf)
     tl.store(upper_partials + element, upper, mask=d < D)

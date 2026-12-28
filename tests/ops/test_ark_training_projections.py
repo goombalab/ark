@@ -155,3 +155,38 @@ def test_packed_training_projections_preserve_optional_and_frozen_gradients(dtyp
         if a is not None:
             assert torch.equal(a, repeat)
             precision_policy.assert_close(a.double(), r, baseline=b.double(), kind='backward')
+
+
+@pytest.mark.parametrize("projection", ["gate_proj", "up_proj", "down_proj", "output"])
+@pytest.mark.parametrize("replacement", ["bias", "custom_forward"])
+def test_ark_fusion_respects_replaced_projections(monkeypatch, projection, replacement):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from fla.models.ark.configuration_ark import ArkConfig
+    from fla.models.ark.modeling_ark import ArkModel
+    from fla.ops.ark import training
+
+    class ShiftedLinear(torch.nn.Linear):
+        def forward(self, x):
+            return super().forward(x) + 1
+
+    model = ArkModel(ArkConfig(
+        hidden_size=128, num_hidden_layers=1, num_heads=2, num_kv_heads=1,
+        num_state_heads=1, intermediate_size=256, vocab_size=128, use_cache=False,
+    )).float().train()
+    block = model.layers[0]
+    owner = block.attn.o_proj if projection == "output" else block.mlp
+    original = getattr(owner, projection)
+    cls = ShiftedLinear if replacement == "custom_forward" else torch.nn.Linear
+    changed = cls(original.in_features, original.out_features, bias=replacement == "bias")
+
+    # This tests the dispatch contract only. Simulate Hopper eligibility
+    # without running a kernel or modifying the module or parameter checks.
+    with FakeTensorMode():
+        hidden = torch.empty(1, 64, 128, device="cuda", dtype=torch.float32)
+    monkeypatch.setattr(training, "is_hopper_device", lambda device: True)
+    monkeypatch.setattr(torch, "is_autocast_enabled", lambda device: device == "cuda")
+    monkeypatch.setattr(torch, "get_autocast_dtype", lambda device: torch.bfloat16)
+    assert training.supports_training_fusion(model, hidden)
+    setattr(owner, projection, changed)
+    assert not training.supports_training_fusion(model, hidden)
