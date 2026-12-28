@@ -1,35 +1,19 @@
-"""Fused normalization and projection autograd boundaries for Ark training."""
-
-from typing import NamedTuple
+"""Fused residual normalization and MLP projections for Ark training."""
 
 import torch
 from torch import nn
 
-from fla.modules.fused_norm_gate import FusedRMSNormGated, _projected_gate_forward, layer_norm_gated_bwd
+from fla.modules.fused_norm_gate import FusedRMSNormGated
 from fla.modules.layernorm import RMSNorm, layer_norm_bwd, layer_norm_fwd
-from fla.modules.linear import (
-    Linear,
-    _finish_projection_gradients,
-    _fp32_gradient_products,
-    _packed_projection_forward,
-    _packed_projection_products,
-    _separate_projection_products,
-    complete_lora_projections,
-)
+from fla.modules.linear import Linear, _separate_projection_products
 from fla.modules.mlp import GatedMLP
-from fla.ops.ark.projections import prepare_projection_outputs
 from fla.utils import is_hopper_device
-
-
-class ResidualPair(NamedTuple):
-    residual: torch.Tensor
-    branch: torch.Tensor
 
 
 def supports_training_fusion(model, hidden):
     """Require ordinary, unwrapped FP32 modules under BF16 autocast.
 
-    Whole-block fusion bypasses module calls. Inspect live hooks and weights
+    Keep MLP fusion limited to standard Ark blocks. Inspect hooks and weights
     before the layer loop, including after conversion or parameter replacement.
     """
     if (torch.compiler.is_compiling() or not model.training or not torch.is_grad_enabled()
@@ -57,8 +41,7 @@ def supports_training_fusion(model, hidden):
                 or type(inputs) is not Linear or type(outputs) is not Linear
                 or not inputs.pack or not inputs._has_prepared_parameters()):
             return False
-        # project_mlp and project_output consume only these weights. A bias
-        # or a custom forward requires the ordinary module calls.
+        # Keep the existing eligibility rules for modified blocks.
         projections = mlp._modules
         for proj in (projections.get("gate_proj"), projections.get("up_proj"),
                      projections.get("down_proj"), outputs._modules.get("output")):
@@ -86,11 +69,11 @@ def _norm_forward(x, residual, weight, eps):
     return y.view_as(x), rstd, summed
 
 
-def _norm_backward(dy, dr, summed, weight, rstd, *, separate_add=False):
+def _norm_backward(dy, dr, summed, weight, rstd):
     dx, dw, _, _ = layer_norm_bwd(
         dy.flatten(0, 1), summed, weight, None, rstd=rstd,
         dres=dr.flatten(0, 1) if dr is not None else None,
-        is_rms_norm=True, unfused_add=separate_add,
+        is_rms_norm=True,
     )
     return dx.view_as(dy), dw
 
@@ -118,70 +101,3 @@ def project_mlp(mlp, norm, x, residual):
         x, residual, norm.weight, mlp.gate_proj.weight, mlp.up_proj.weight, norm.eps,
     )
     return summed, mlp.swiglu_linear(gate, up, mlp.down_proj.weight, None)
-
-
-class _NormPacked(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x, branch, weight, eps, layout, indices, *params):
-        y, rstd, summed = _norm_forward(x, branch, weight, eps)
-        outputs, xb, wb = _packed_projection_forward(y, layout, params, None, indices)
-        ctx.save_for_backward(xb, wb, weight, rstd, summed, *params)
-        ctx.layout = layout
-        ctx.set_materialize_grads(False)
-        return summed.view_as(x), *outputs
-
-    @staticmethod
-    def backward(ctx, dr, *gs):
-        xb, wb, weight, rstd, summed, *params = ctx.saved_tensors
-        needs = (True, False, *ctx.needs_input_grad[6:])
-        products = _packed_projection_products(gs, xb, wb, ctx.layout, xb.shape, needs)
-        dy, _, *dp = _finish_projection_gradients(
-            gs, None, None, params, ctx.layout, needs, *products,
-        )
-        dx, dw = _norm_backward(dy, dr, summed, weight, rstd, separate_add=True)
-        return dx, dx, dw, None, None, None, *dp
-
-
-def project_residual(attn, norm, pair):
-    group = attn.input_proj
-    names = group._training_names
-    layout = group._execution_layouts[1]
-    if attn.detach_inputs_for_aux_loss:
-        layout = layout._replace(detach_index=names.index("router_proj"))
-    indices = tuple(names.index(k) for k in ("v_proj", "f_proj", "router_proj"))
-    summed, *parts = _NormPacked.apply(
-        pair.residual, pair.branch, norm.weight, norm.eps, layout, indices, *group._execution_parameters[1],
-    )
-    values = dict(zip(names, parts, strict=True))
-    if group.lora_bases:
-        values = complete_lora_projections(values, group._modules, group.lora_bases)
-    return summed, prepare_projection_outputs(attn, values)
-
-
-class _GateLinear(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x, gate, weight, projection, activation, eps):
-        y, rstd = _projected_gate_forward(x, gate, weight, None, activation, eps, True, torch.bfloat16)
-        wb = projection.bfloat16()
-        ctx.save_for_backward(x.contiguous().flatten(0, 2), gate, weight, rstd, y, wb)
-        ctx.activation, ctx.eps = activation, eps
-        out = torch.mm(y.view(-1, wb.shape[1]), wb.t(), out_dtype=torch.float32)
-        return out.view(*x.shape[:2], -1)
-
-    @staticmethod
-    def backward(ctx, grad):
-        x, gate, weight, rstd, y, wb = ctx.saved_tensors
-        dy, dprojection = _fp32_gradient_products(
-            grad.flatten(0, 1), y.view(-1, wb.shape[1]), wb, True, True, higher_order=False,
-        )
-        dx, dg, dw, _, _ = layer_norm_gated_bwd(
-            dy.view_as(x), x, gate.contiguous().view_as(x), weight, None,
-            activation=ctx.activation, eps=ctx.eps, rstd=rstd, is_rms_norm=True,
-            compute_input_grad=True, compute_gate_grad=True, compute_weight_grad=True, compute_bias_grad=False,
-        )
-        return dx.view_as(y), dg.view_as(y), dw, dprojection, None, None
-
-
-def project_output(attn, x, gate):
-    norm = attn.o_norm
-    return _GateLinear.apply(x, gate, norm.weight, attn.o_proj.output.weight, norm.activation, norm.eps)
