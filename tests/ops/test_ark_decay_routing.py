@@ -365,7 +365,13 @@ def test_decay_preserves_clamp_boundary_and_second_derivative(storage_rounding, 
     x = torch.tensor([-2., 0., 2.], device='cuda', requires_grad=True)
     boundary = (F.logsigmoid(x.detach()) / 4.)[1].item()
     y = scaled_log_sigmoid(x, 4., is_decode=True, storage_rounding=storage_rounding, clamp_min=boundary)
-    baseline = (F.logsigmoid(x) / 4.).clamp_min(boundary)
+    raw = F.logsigmoid(x) / 4.
+    clamped = raw.clamp_min(boundary)
+    # Ark includes equality in the active region. PyTorch releases differ
+    # on the derivative of clamp_min at equality, so probe it directly.
+    clamp_grad, = torch.autograd.grad(clamped.sum(), raw, retain_graph=True)
+    assert clamp_grad[1].item() in (0., 1.)
+    baseline = torch.where((raw == boundary) & (clamp_grad == 0), raw, clamped)
     dx, = torch.autograd.grad(y.sum(), x, create_graph=True)
     expected_dx, = torch.autograd.grad(baseline.sum(), x, create_graph=True)
     ddx, = torch.autograd.grad(dx.sum(), x)

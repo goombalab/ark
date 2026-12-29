@@ -723,7 +723,7 @@ def _can_bypass_module_calls(modules):
     # arithmetic nor its call semantics. Live hooks still prevent bypass.
     return not (hooks._global_forward_hooks or hooks._global_forward_pre_hooks
                 or hooks._global_backward_hooks or hooks._global_backward_pre_hooks
-                or any(type(module) not in (nn.Linear, nn.Sequential, nn.Identity)
+                or any(type(module) not in (nn.Linear, FP32GradLinear, nn.Sequential, nn.Identity)
                        or module._forward_hooks or module._forward_pre_hooks
                        or module._backward_hooks or module._backward_pre_hooks
                        or "forward" in module.__dict__
@@ -732,13 +732,30 @@ def _can_bypass_module_calls(modules):
                        for module in modules if module is not None))
 
 
+def _uses_projection_amp(module, x):
+    return (module.training and torch.is_autocast_enabled("cuda")
+            and torch.get_autocast_dtype("cuda") == torch.bfloat16
+            and module.bias is None and x.is_cuda and x.dtype in (torch.float32, torch.bfloat16)
+            and module.weight.dtype == torch.float32)
+
+
+class FP32GradLinear(nn.Linear):
+    """Keep projection gradient precision independent of module hooks."""
+
+    def forward(self, input):
+        if _uses_projection_amp(self, input):
+            return _apply_training_projection(
+                _LinearProjection, input, None, None, (), None, False, self.weight,
+            )[0]
+        return super().forward(input)
+
+
 def _can_training_projection(module, x):
-    return not (not module.training or not torch.is_autocast_enabled("cuda")
-            or torch.get_autocast_dtype("cuda") != torch.bfloat16
-            or type(module) is not nn.Linear or module.bias is not None
-            or not x.is_cuda or x.dtype not in (torch.float32, torch.bfloat16)
-            or module.weight.dtype != torch.float32
-            or not _can_bypass_module_calls((module,)))
+    # A BF16 input must receive the same per-child gradient rounding
+    # with and without hooks. FP32 inputs can share the cast and sum.
+    return ((type(module) is nn.Linear or (type(module) is FP32GradLinear and x.dtype == torch.float32))
+            and _uses_projection_amp(module, x)
+            and _can_bypass_module_calls((module,)))
 
 
 def project_linear(modules, x, *, output_fp32=False, prepared_input=None):

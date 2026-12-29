@@ -13,7 +13,7 @@ from torch.distributed.tensor import Placement, Replicate, Shard, distribute_mod
 from torch.distributed.tensor.parallel import ParallelStyle
 
 from fla.modules.activations import swiglu, swiglu_linear
-from fla.modules.linear import _can_bypass_module_calls, project_linear
+from fla.modules.linear import FP32GradLinear, _can_bypass_module_calls, project_linear
 
 try:
     from torch.distributed.tensor import DTensor
@@ -52,9 +52,10 @@ class GatedMLP(nn.Module):
         if hidden_act != 'swish':
             raise ValueError(f'Unsupported hidden_act: {hidden_act}')
 
-        self.gate_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=False)
-        self.up_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=False)
-        self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=False)
+        self.gate_proj = FP32GradLinear(self.hidden_size, self.intermediate_size, bias=False)
+        self.up_proj = FP32GradLinear(self.hidden_size, self.intermediate_size, bias=False)
+        linear = FP32GradLinear if fuse_swiglu else nn.Linear
+        self.down_proj = linear(self.intermediate_size, self.hidden_size, bias=False)
         if self.fuse_swiglu:
             self.swiglu_linear = SwiGLULinear()
 
@@ -63,7 +64,6 @@ class GatedMLP(nn.Module):
         x: torch.Tensor,
         **kwargs: Unpack[Any]
     ) -> torch.Tensor:
-        # Share AMP eligibility and FP32 gradient accumulation across models.
         gate, y = project_linear((self.gate_proj, self.up_proj), x)
 
         # The fused operator reads weights directly, bypassing custom forwards and hooks.
