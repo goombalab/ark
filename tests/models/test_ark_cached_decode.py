@@ -226,14 +226,9 @@ DTYPE = torch.bfloat16
 
 def test_prefill_initializer_sets_pre_update_snapshot(monkeypatch):
     """Pin the initializer on CPU so non-GPU CI also catches the rewind."""
-    def fake_compress_kv_into(*, K, V, Kc, Vc, key_idx, n_valid, **_):
-        Kc.copy_(K)
-        Vc.copy_(V)
-        indices = torch.arange(K.shape[1], dtype=key_idx.dtype).view(1, -1, 1)
-        key_idx.copy_(indices.expand_as(key_idx))
-        n_valid.fill_(K.shape[1])
+    from tests.ops.ark_packing_reference import pack_prefill_reference
 
-    monkeypatch.setattr("fla.models.ark.ark_cache.compress_kv_into", fake_compress_kv_into)
+    monkeypatch.setattr("fla.models.ark.ark_cache.pack_prefill_cache", pack_prefill_reference)
     state = StaticArkLayerState(1, T_PREFILL + 1, 1, 4, 2, 2, torch.device("cpu"), DTYPE)
     k = torch.zeros(1, T_PREFILL, 1, 2, dtype=DTYPE)
     v = torch.zeros_like(k)

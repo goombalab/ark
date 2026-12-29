@@ -259,11 +259,7 @@ def _pack_retained_kv_into_checked(K, V, mask, Kc, Vc, key_idx, n_valid, retaine
     """Shared layout/alias checks and packing for eager and opaque dispatch."""
     if _packing_has_overlap(K, V, mask, Kc, Vc, key_idx, n_valid):
         if _packing_has_overlap(K, V, mask, Kc, Vc, key_idx, n_valid, outputs_only=True):
-            # Conflicting destinations cannot independently hold all outputs.
-            # Preserve their existing behavior; staging only resolves overlap
-            # between a source and an otherwise disjoint destination.
-            _compress_kv_eager(K, V, mask, Kc, Vc, key_idx, n_valid)
-            return
+            raise ValueError("KV packing destinations must be disjoint and non-overlapping")
         outputs = (Kc, Vc, key_idx, n_valid)
         staged = tuple(torch.empty_like(x) for x in outputs)
         pack_retained_kv(K, V, mask, *staged, retained_empty)
@@ -675,15 +671,18 @@ def fused_pack_kv(
 
     Kc/Vc are differentiable w.r.t. K/V; key_idx/n_valid are not.
     """
-    assert K.is_cuda and V.is_cuda and isexp.is_cuda, \
-        "fused_pack_kv requires CUDA tensors"
+    _validate_pack_inputs(K, V, isexp)
     op = torch.ops.ark.pack_kv_counts if return_causal_counts else torch.ops.ark.pack_kv_fwd
     return op(K, V, isexp, retained_empty, capacity)
 
 
-def _can_fuse_pack(*tensors: torch.Tensor) -> bool:
-    """The packing producer is CUDA-only; generic tensor inputs use eager packing."""
-    return all(tensor.is_cuda for tensor in tensors)
+def _validate_pack_inputs(K, V, mask, *outputs):
+    if not K.is_cuda or any(x.device != K.device for x in (V, mask, *outputs)):
+        raise ValueError("KV packing requires all tensors on the same CUDA device")
+    if K.ndim != 4 or V.ndim != 4 or V.shape[:3] != K.shape[:3] or mask.shape != K.shape[:3]:
+        raise RuntimeError("Expected K and V with shape [B,T,H,D] and mask with shape [B,T,H]")
+    if any(x.is_complex() for x in (K, V, *outputs)):
+        raise TypeError("KV packing requires real-valued tensors")
 
 
 def compress_kv_into(
@@ -711,8 +710,13 @@ def compress_kv_into(
         retained_empty: a producer-proven empty hard route; the shared CUDA
             scatter checks this claim and omits only the unnecessary scan.
     """
+    _validate_pack_inputs(K, V, isexp, Kc, Vc, key_idx, n_valid)
     B, T, H, D = K.shape
     Dv = V.size(-1)
+    if key_idx.ndim != 3 or key_idx.shape[::2] != (B, H):
+        raise RuntimeError("key_idx must have shape [B,Tk,H]")
+    if key_idx.dtype != torch.int64 or n_valid.dtype not in (torch.int32, torch.int64):
+        raise TypeError("key_idx must be int64 and n_valid must be int32 or int64")
     Tk = key_idx.shape[1]
 
     if Kc.shape != (B, Tk, H, D):
@@ -726,78 +730,19 @@ def compress_kv_into(
         raise RuntimeError(f"compress_kv_into overflow: Tk={Tk}, T={T}")
 
     m = isexp.bool()
-    payloads = (K, V, Kc, Vc)
-    if (
-        _can_fuse_pack(*payloads, m, key_idx, n_valid)
-        and all(x.device == K.device for x in (*payloads, m, key_idx, n_valid))
-        and not any(x.is_complex() for x in payloads)
-        and key_idx.dtype == torch.int64 and n_valid.dtype in (torch.int32, torch.int64)
-        and V.shape[:3] == (B, T, H) and m.shape == (B, T, H)
-        and key_idx.shape == (B, Tk, H)
-    ):
-        if torch.is_grad_enabled() and any(x.requires_grad for x in payloads):
-            if _packing_has_overlap(K, V, m, Kc, Vc, key_idx, n_valid, outputs_only=True):
-                return _compress_kv_eager(K, V, m, Kc, Vc, key_idx, n_valid)
-            # Autograd requires functional outputs. Reuse the same packing
-            # core and its registered GPU backward, then bind cache writes
-            # through copy_ so destination views and untouched owners retain
-            # their existing PyTorch mutation/gradient semantics.
-            packed_k, packed_v, packed_idx, counts = fused_pack_kv(
-                K, V, m, retained_empty=retained_empty, capacity=Tk
-            )
-            Kc.copy_(packed_k)
-            Vc.copy_(packed_v)
-            key_idx.copy_(packed_idx)
-            n_valid.copy_(counts)
-            return
-        if not torch.compiler.is_compiling() and torch.is_inference_mode_enabled():
-            _pack_retained_kv_into_checked(K, V, m, Kc, Vc, key_idx, n_valid, retained_empty)
-        else:
-            pack_retained_kv_into(K, V, m, Kc, Vc, key_idx, n_valid, retained_empty)
-        return
-    _compress_kv_eager(K, V, m, Kc, Vc, key_idx, n_valid)
-
-
-def _compress_kv_eager(K, V, mask, Kc=None, Vc=None, key_idx=None, n_valid=None, *, shrink=False):
-    """Shared tensor fallback for allocating and in-place packing."""
-    batch, time, heads, key_dim = K.shape
-    value_dim = V.shape[-1]
-    ranks = mask.cumsum(1, dtype=torch.int32)
-    counts = ranks[:, -1] if time else ranks.new_zeros((batch, heads))
-    allocating = key_idx is None
-    if allocating:
-        capacity = int(ranks.max().item()) if shrink and time else time
-        key_idx = torch.full((batch, capacity, heads), -1, device=K.device, dtype=torch.long)
+    outputs = (Kc, Vc, key_idx, n_valid)
+    if torch.is_grad_enabled() and any(x.requires_grad for x in (K, V, Kc, Vc)):
+        if _packing_has_overlap(K, V, m, *outputs, outputs_only=True):
+            raise ValueError("KV packing destinations must be disjoint and non-overlapping")
+        # Functional packing keeps the registered backward. copy_ preserves
+        # gradients to destination views and untouched parts of their owners.
+        packed = fused_pack_kv(K, V, m, retained_empty=retained_empty, capacity=Tk)
+        for destination, source in zip(outputs, packed):
+            destination.copy_(source)
+    elif not torch.compiler.is_compiling() and torch.is_inference_mode_enabled():
+        _pack_retained_kv_into_checked(K, V, m, *outputs, retained_empty)
     else:
-        capacity = key_idx.shape[1]
-        n_valid.copy_(counts)
-        # Preserve the write order for caller-provided destinations that alias.
-        key_idx.fill_(-1)
-        Kc.zero_()
-        Vc.zero_()
-
-    if time and capacity:
-        key_idx.scatter_reduce_(
-            1,
-            (ranks - 1).clamp_min(0).long(),
-            torch.arange(time, device=K.device, dtype=key_idx.dtype)
-            .view(1, time, 1).expand(batch, time, heads).masked_fill(~mask, -1),
-            reduce="amax",
-            include_self=True,
-        )
-        indices = key_idx.clamp_min(0)[..., None]
-        keys = K.gather(1, indices.expand(batch, capacity, heads, key_dim)).masked_fill(key_idx[..., None] < 0, 0)
-        if not allocating:
-            Kc.copy_(keys)
-        values = V.gather(1, indices.expand(batch, capacity, heads, value_dim)).masked_fill(key_idx[..., None] < 0, 0)
-        if not allocating:
-            Vc.copy_(values)
-    elif allocating:
-        keys = K.new_zeros((batch, capacity, heads, key_dim))
-        values = V.new_zeros((batch, capacity, heads, value_dim))
-
-    if allocating:
-        return keys, values, key_idx, counts, ranks
+        pack_retained_kv_into(K, V, m, *outputs, retained_empty)
 
 
 def compress_kv(K: torch.Tensor, V: torch.Tensor, isexp: torch.Tensor, shrink: bool = False, *, return_causal_counts: bool = False):
@@ -823,11 +768,14 @@ def compress_kv(K: torch.Tensor, V: torch.Tensor, isexp: torch.Tensor, shrink: b
         key_idx:  (B, Tk, H)      source timestep per row, or ``-1`` if padded
         n_valid:  (B, H)          number of valid packed rows per head
     """
-    if (
-        shrink is False
-        and _can_fuse_pack(K, V, isexp)
-    ):
-        return fused_pack_kv(K, V, isexp, return_causal_counts=return_causal_counts)
+    result = fused_pack_kv(K, V, isexp, return_causal_counts=return_causal_counts)
+    if not shrink:
+        return result
 
-    result = _compress_kv_eager(K, V, isexp.bool(), shrink=shrink)
-    return result if return_causal_counts else result[:4]
+    # Only the packed rows shrink. Per-query counts retain the dense time axis.
+    counts = result[3]
+    size = int(counts.max().item()) if counts.numel() else 0
+    if size == K.shape[1]:
+        return result
+    rows = tuple(x[:, :size].clone(memory_format=torch.contiguous_format) for x in result[:3])
+    return (*rows, *result[3:])

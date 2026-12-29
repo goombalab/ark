@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from fla.ops.ark.packed_forgetting_attention.packed_causal import packed_causal_attention
-from fla.ops.ark.packed_forgetting_attention.prefill_metadata import write_prefill_metadata
+from tests.ops.ark_packing_reference import write_prefill_metadata
 from fla.ops.ark.packed_forgetting_attention.cache_packing import pack_prefill_cache
 
 # Packing-produced metadata matches attention preparation, including its VJP.

@@ -14,7 +14,7 @@ from torch.distributed.device_mesh import init_device_mesh
 def _check_ark_ddp(rank, rendezvous, policy, backend):
     if os.environ.get("FLAME_DIR"):
         sys.path.insert(0, os.environ["FLAME_DIR"])
-    from train import parallelize, use_ark_ddp
+    from train import parallelize, use_accumulating_ddp
     from fla.models.ark.configuration_ark import ArkConfig
 
     device = torch.device("cuda", rank) if backend == "nccl" else torch.device("cpu")
@@ -30,7 +30,7 @@ def _check_ark_ddp(rank, rendezvous, policy, backend):
                                tp_enabled=False, cp_enabled=False, pp_enabled=False)
         config = SimpleNamespace(activation_checkpoint=SimpleNamespace(mode="none"),
                                  training=SimpleNamespace(compile=False, gradient_accumulation_steps=2))
-        assert use_ark_ddp(model, dims, config)
+        assert use_accumulating_ddp(dims, config)
         parallelize(model, init_device_mesh(device.type, (2,), mesh_dim_names=("dp_replicate",)), dims, config)
 
         # Different rank-local gradients make both early sync and missing sync observable.

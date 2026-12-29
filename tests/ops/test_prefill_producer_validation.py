@@ -2,7 +2,7 @@
 
 import pytest
 import torch
-from fla.ops.ark.log_state_recurrence.chunk_fwd import chunk_log_state_fwd_kernel_h
+from fla.ops.ark.log_state_recurrence.chunk_fwd import vector_state_scan_kernel
 from fla.ops.ark.log_state_recurrence.chunk_summary import chunk_log_state_fwd_kernel_summary
 
 
@@ -43,7 +43,7 @@ def test_scan_checks_local_boundary_and_final(log_value, mean_value):
     final_mean = torch.empty(b, h, d, v, device="cuda")
     final_log = torch.empty(b, h, d, device="cuda")
     flag = torch.ones((), device="cuda", dtype=torch.int32)
-    chunk_log_state_fwd_kernel_h[(d, 1, b * h)](
+    vector_state_scan_kernel[(d, 1, b * h)](
         local_mean,
         local_log,
         decay,
@@ -56,7 +56,7 @@ def test_scan_checks_local_boundary_and_final(log_value, mean_value):
         H=h,
         D=d,
         V=v,
-        BT=64,
+        BT=64, BD=1,
         BV=128,
         num_warps=4,
     )

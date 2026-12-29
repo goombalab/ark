@@ -115,7 +115,10 @@ def test_cold_recurrent_initialization_rejects_unknown_state_head_layout():
         )
 
 
-def test_attention_state_export_preserves_arena_references():
+def test_attention_state_export_preserves_arena_references(monkeypatch):
+    from tests.ops.ark_packing_reference import pack_prefill_reference
+
+    monkeypatch.setattr(cache_module, "pack_prefill_cache", pack_prefill_reference)
     state = _layer_state()
     state.init_from_prefill(
         torch.zeros(2, 3, 1, 3),
@@ -352,7 +355,7 @@ def test_prefill_shape_and_capacity_contracts_are_explicit_exceptions(
     def unexpected_compression(*args, **kwargs):
         raise AssertionError("invalid prefill reached cache mutation")
 
-    monkeypatch.setattr(cache_module, "compress_kv_into", unexpected_compression)
+    monkeypatch.setattr(cache_module, "pack_prefill_cache", unexpected_compression)
     with pytest.raises(ValueError, match="is_softmax shape"):
         state.init_from_prefill(k, v, log_cum, None)
     with pytest.raises(ValueError, match="Overflow in dense prefill"):
@@ -393,7 +396,10 @@ def test_model_cache_arenas_preserve_initialization_and_layer_isolation(dtype):
 
 
 @torch.inference_mode()
-def test_cache_stores_distinct_decay_heads_and_int32_slots():
+def test_cache_stores_distinct_decay_heads_and_int32_slots(monkeypatch):
+    from tests.ops.ark_packing_reference import pack_prefill_reference
+
+    monkeypatch.setattr(cache_module, "pack_prefill_cache", pack_prefill_reference)
     config = ArkConfig(
         num_heads=4, num_kv_heads=1, num_hidden_layers=2,
         hidden_size=16, head_qk_dim=4, head_v_dim=4,

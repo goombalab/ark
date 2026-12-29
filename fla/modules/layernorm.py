@@ -26,7 +26,6 @@ from torch.distributed import DeviceMesh
 from torch.distributed.tensor import Replicate, Shard, distribute_module
 from torch.distributed.tensor.parallel import ParallelStyle
 
-from fla.ops.utils import eager_cuda_launchers
 from fla.modules.norm_grad import finalize_norm_grads
 from fla.utils import get_multiprocessor_count, input_guard, is_hopper_device, is_nvidia
 
@@ -805,10 +804,6 @@ def layer_norm_bwd(
 class LayerNormFunction(torch.autograd.Function):
 
     @staticmethod
-    @eager_cuda_launchers.autograd_forward(
-        attributes=("eps", "is_rms_norm", "num_groups", "has_residual", "prenorm", "x_dtype"),
-        shape_attribute="x_shape_og",
-    )
     @input_guard
     def forward(
         ctx,
@@ -863,10 +858,6 @@ class LayerNormFunction(torch.autograd.Function):
         return y if not prenorm else (y, res_out.reshape(x_shape_og))
 
     @staticmethod
-    @eager_cuda_launchers.autograd_backward(
-        attributes=("x_shape_og", "eps", "is_rms_norm", "num_groups", "has_residual", "prenorm", "x_dtype"),
-        shape_attribute="x_shape_og", flat_rows=(0, 4),
-    )
     @input_guard
     def backward(ctx, dy, *args):
         x, weight, bias, mean, rstd = ctx.saved_tensors

@@ -4,8 +4,6 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from .chunk_fwd import chunk_log_state_decay_tile
-
 
 @triton.jit
 def _add_decay(a, b):
@@ -53,10 +51,6 @@ def chunk_log_state_fwd_kernel_summary(
     BD: tl.constexpr,
     BV: tl.constexpr,
     raw_gate=None,
-    decay_prefix=None,
-    RAW_GATE=None,
-    CHUNK_DECAY=None,
-    SummaryGate=None,
     PreparedSuffix=None,
     PreparedActive=None,
     ValueView=None,
@@ -93,8 +87,6 @@ def chunk_log_state_fwd_kernel_summary(
     k_log += base_row * D
     value += base_row * V
     route += base_row
-    if decay_prefix is not None:
-        decay_prefix += base_row
     decay_epoch += base_row
     offset_dtype: tl.constexpr = (
         tl.int64 if BT * H * max(D, V) > 2147483647 else tl.int32
@@ -118,17 +110,7 @@ def chunk_log_state_fwd_kernel_summary(
     else:
         routed = tl.load(route + local_token * H, mask=token_present, other=0).to(tl.int1)
     last_token = (tl.minimum(BT, T - i_chunk * BT) - 1).to(offset_dtype)
-    if RAW_GATE is not None:
-        raw = tl.load(RAW_GATE + base_row + local_token * H, token_present, 0).to(tl.float32)
-        token_raw, epoch, _ = chunk_log_state_decay_tile(raw)
-        end_raw = tl.sum(tl.where(local_token == last_token, token_raw, 0.), 0)
-        end_epoch = tl.sum(tl.where(local_token == last_token, epoch, 0), 0)
-        if (i_d == 0) & (i_v == 0):
-            tl.store(decay_prefix + local_token * H, token_raw, token_present)
-            tl.store(decay_epoch + local_token * H, epoch, token_present)
-            index = ((i_b.to(tl.int64) * chunks + i_chunk) * H + i_h)
-            tl.store(CHUNK_DECAY + index, tl.where(end_epoch == 0, end_raw, -float('inf')))
-    elif PreparedActive is None:
+    if PreparedActive is None:
         epoch = tl.load(decay_epoch + local_token * H, token_present, -1).to(tl.int64)
         end_epoch = tl.load(decay_epoch + last_token * H).to(tl.int64)
     key_finite = tl.abs(key_log) < float("inf")
@@ -142,10 +124,8 @@ def chunk_log_state_fwd_kernel_summary(
             PreparedSuffix + base_row + local_token * H, token_present, 0.0,
         )
     else:
-        if SummaryGate is None:
-            SummaryGate = raw_gate
         next_gate = tl.load(
-            SummaryGate + base_row + (local_token + 1) * H,
+            raw_gate + base_row + (local_token + 1) * H,
             (local_token + 1 < BT) & (token + 1 < T), 0.0,
         ).to(tl.float32)
         next_gate = tl.where(next_gate == -float("inf"), 0.0, next_gate)

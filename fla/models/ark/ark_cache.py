@@ -7,8 +7,7 @@ import torch
 from transformers.cache_utils import Cache as _HFCacheBase
 from fla.ops.ark import cache_update
 from fla.ops.ark.cache_update import CacheStepBuffers
-from fla.ops.ark.packed_forgetting_attention.pack_kv import compress_kv_into
-from fla.ops.ark.packed_forgetting_attention.prefill_metadata import write_prefill_metadata
+from fla.ops.ark.packed_forgetting_attention.cache_packing import pack_prefill_cache
 from fla.ops.ark.state import LogArkState
 
 from fla.debug_utils import debug_enabled as validation_enabled
@@ -206,7 +205,6 @@ class StaticArkLayerState:
             }
         for name, value in buffers.items():
             setattr(self, name, value)
-        self._retained_decode_bound: Optional[torch.Tensor] = None
 
     @property
     def is_kv_empty(self) -> bool:
@@ -223,7 +221,6 @@ class StaticArkLayerState:
         self._h_mean = None
         self._h_log_mass = None
         self._h_log_mass_next = None
-        self._retained_decode_bound = None
         self._initialized = False
 
     @property
@@ -352,52 +349,22 @@ class StaticArkLayerState:
         if t_pre > max_len:
             raise ValueError("Overflow in dense prefill: " f"T_pre={t_pre}, max_cache_len={max_len}")
 
-        if k.is_cuda:
-            from fla.ops.ark.packed_forgetting_attention.cache_packing import pack_prefill_cache
-
-            pack_prefill_cache(
-                k,
-                v,
-                is_softmax,
-                log_cum,
-                self._k,
-                self._v,
-                self._key_idx,
-                self._n_valid,
-                self._log_cum,
-                self._last_log_cum,
-                self._logk,
-                self._q_pos_start,
-                self._pos,
-                retained_empty=retained_empty,
-                causal_counts=causal_counts,
-            )
-            self._initialized = True
-            return
-
-        if causal_counts is not None:
-            causal_counts.copy_(is_softmax.to(torch.int32).cumsum(1))
-        compress_kv_into(
-            K=k,
-            V=v,
-            isexp=is_softmax,
-            Kc=self._k[:, :t_dense],
-            Vc=self._v[:, :t_dense],
-            key_idx=self._key_idx[:, :t_dense],
-            n_valid=self._n_valid,
-            retained_empty=retained_empty,
-        )  # writes into self._k, self._v, self._key_idx, self._n_valid
-
-        write_prefill_metadata(
+        pack_prefill_cache(
+            k,
+            v,
+            is_softmax,
             log_cum,
-            self._key_idx[:, :t_dense],
+            self._k,
+            self._v,
+            self._key_idx,
+            self._n_valid,
             self._log_cum,
             self._last_log_cum,
             self._logk,
             self._q_pos_start,
             self._pos,
             retained_empty=retained_empty,
-            packed_indices=True,
+            causal_counts=causal_counts,
         )
         self._initialized = True
 
@@ -439,7 +406,6 @@ class StaticArkLayerState:
         threshold: float = 0.5,
         copy_log_snapshot: bool = False,
         release_scan: bool = False,
-        wait_for_norm: bool = False,
         check_capacity: bool = False,
     ) -> None:
         """Append one token using completed inputs or explicit fused destinations.
@@ -489,10 +455,9 @@ class StaticArkLayerState:
             linear_mask_out=linear_mask_out, normalizer=normalizer, threshold=threshold,
             check_capacity=check_capacity
             and (torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing()),
-            retained_bound=self._retained_decode_bound,
             snapshot_src=self._h_log_mass if copy_log_snapshot else None,
             snapshot_dst=self._h_log_mass_next if copy_log_snapshot else None,
-            release_scan=release_scan, wait_for_norm=wait_for_norm,
+            release_scan=release_scan,
         )
 
     def export_attention_state(self) -> ArkAttentionState:
@@ -515,19 +480,6 @@ class StaticArkLayerState:
         for name in ArkAttentionState._fields[:-1]:
             setattr(self, f"_{name}", getattr(state, name))
         self._initialized = state.initialized
-        self._retained_decode_bound = None
-
-    def certify_retained_decode_prefix(self) -> None:
-        """Initialize the bound from the native packed cache after prefill."""
-        from fla.ops.ark.log_state_recurrence.retained_bounds import prefill_retained_bound
-
-        self._retained_decode_bound = prefill_retained_bound(
-            self._k, self._v, self._logk, self._n_valid,
-        )
-
-    @property
-    def retained_decode_bound(self) -> Optional[torch.Tensor]:
-        return self._retained_decode_bound if self.retained_decode_prefix_is_causal else None
 
     def get_prefill_attn_inputs(self) -> ArkPrefillAttentionInputs:
         """Return the packed cache inputs used by prefill packed attention."""

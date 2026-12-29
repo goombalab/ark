@@ -9,7 +9,8 @@ dot, a potentially subnormal shifted dot, or the full
 ``[B, Q, T, H, G, D]`` pair tensor.  Autograd retains only the inputs and their
 canonical FP32 log-features, whose storage is
 ``O(B * H * D * (Q * G + T * K_GROUPS))``.  Backward recomputes one length-D
-log-weight vector at a time and separates large terms from ordinary ones in one pass.
+log-weight vector at a time. Reductions with more than two terms process large
+contributions first so a later cancellation cannot erase small residuals.
 Query reductions use two disjoint sums per token for short sequences
 and per tile for longer sequences.  The backward is the exact
 feature-axis softmax VJP multiplied by ``d log(phi(x)) / dx`` and therefore
@@ -21,7 +22,6 @@ is applied by division using the original preactivation after accumulation.
 
 from __future__ import annotations
 
-from functools import lru_cache
 
 import math
 from typing import Tuple
@@ -107,6 +107,18 @@ def _finite_or_flag(term, has_nan, has_pos_inf, has_neg_inf):
         has_pos_inf | is_pos_inf,
         has_neg_inf | is_neg_inf,
     )
+
+
+@triton.jit
+def _accumulate_vjp(term, acc, upper, has_nan, has_pos_inf, has_neg_inf, sweep, threshold, TWO_SWEEPS: tl.constexpr):
+    finite, has_nan, has_pos_inf, has_neg_inf = _finite_or_flag(term, has_nan, has_pos_inf, has_neg_inf)
+    # Cancel large terms before adding unit-sized contributions.
+    if TWO_SWEEPS:
+        finite = tl.where((tl.abs(finite) >= 2.0 ** 32) == (sweep == 0), finite, 0.)
+    large = tl.abs(finite) >= threshold
+    upper += tl.where(large, finite, 0.0) * 2.0 ** -32
+    acc += tl.where(large, 0.0, finite)
+    return acc, upper, has_nan, has_pos_inf, has_neg_inf
 
 
 @triton.jit
@@ -311,7 +323,9 @@ def _exp_aux_log_bwd_k_kernel(
     # Keep small residuals separate while the largest terms cancel.
     # Both sums have headroom for the entire reduction, including all groups.
     large_threshold = _HALF_FP32_MAX / (Q * REDUCE_GROUPS)
-    for sweep in tl.range(2, loop_unroll_factor=1):
+    # Two terms need no reordering. A third term can introduce cancellation.
+    ordered: tl.constexpr = Q * REDUCE_GROUPS > 2
+    for sweep in tl.range(2 if ordered else 1, loop_unroll_factor=1):
         for reduction_idx in tl.range(
             0,
             Q * REDUCE_GROUPS,
@@ -343,18 +357,9 @@ def _exp_aux_log_bwd_k_kernel(
                 ).to(tl.float32)
                 contribution = _feature_vjp(upstream, q_log_value, k_log_value, d < D)
                 contribution = tl.where(mask, contribution, 0.0)
-                finite, has_nan, has_pos_inf, has_neg_inf = _finite_or_flag(
-                    contribution,
-                    has_nan,
-                    has_pos_inf,
-                    has_neg_inf,
+                acc, upper, has_nan, has_pos_inf, has_neg_inf = _accumulate_vjp(
+                    contribution, acc, upper, has_nan, has_pos_inf, has_neg_inf, sweep, large_threshold, ordered,
                 )
-                # Accumulate the middle range before unit-sized contributions.
-                # Both sweeps use the same arithmetic and two original accumulators.
-                finite = tl.where((tl.abs(finite) >= 2.0 ** 32) == (sweep == 0), finite, 0.)
-                large = tl.abs(finite) >= large_threshold
-                upper += tl.where(large, finite, 0.0) * 2.0 ** -32
-                acc += tl.where(large, 0.0, finite)
     acc = libdevice.div_rn(acc, divisor)
     upper = libdevice.div_rn(upper, divisor)
     acc = tl.fma(upper, 2.0 ** 32, acc)
@@ -469,19 +474,9 @@ def _exp_aux_log_bwd_q_partial_kernel(
                 ).to(tl.float32)
                 contribution = _feature_vjp(upstream, q_log_value, k_log_value, d < D)
                 contribution = tl.where(d < D, contribution, 0.0)
-                finite, has_nan, has_pos_inf, has_neg_inf = _finite_or_flag(
-                    contribution,
-                    has_nan,
-                    has_pos_inf,
-                    has_neg_inf,
+                acc, upper, has_nan, has_pos_inf, has_neg_inf = _accumulate_vjp(
+                    contribution, acc, upper, has_nan, has_pos_inf, has_neg_inf, sweep, large_threshold, BLOCK_T != 1,
                 )
-                # Accumulate the middle range before unit-sized contributions.
-                # Both sweeps use the same arithmetic and two original accumulators.
-                if BLOCK_T != 1:
-                    finite = tl.where((tl.abs(finite) >= 2.0 ** 32) == (sweep == 0), finite, 0.)
-                large = tl.abs(finite) >= large_threshold
-                upper += tl.where(large, finite, 0.0) * 2.0 ** -32
-                acc += tl.where(large, 0.0, finite)
     acc = libdevice.div_rn(acc, divisor)
     upper = libdevice.div_rn(upper, divisor)
     element = (row.to(tl.int64) * NT + token_tile) * D + d
@@ -646,11 +641,6 @@ def _validate(
             or k_feature_log.dtype != torch.float32
         ):
             raise TypeError("auxiliary feature logs must use FP32 storage")
-
-
-@lru_cache(maxsize=None)
-def _is_h100(device: torch.device) -> bool:
-    return "H100" in torch.cuda.get_device_name(device)
 
 
 def _tile_shape(feature_dim: int) -> tuple[int, int, int]:

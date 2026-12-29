@@ -9,7 +9,6 @@ from typing import NamedTuple
 
 import torch
 
-from fla.modules.linear import Linear, LinearOverlap
 
 
 def _prepare_qkv_features(owner, projected):
@@ -40,19 +39,13 @@ class ArkProjectionOutputs(NamedTuple):
     output_gate: torch.Tensor | None
 
 
-def project_ark(layer, hidden_states, *, is_decode=False) -> ArkProjectionOutputs:
+def project_ark(layer, hidden_states) -> ArkProjectionOutputs:
     """Request completed projections and adapt their head layouts for Ark."""
     projection = layer.input_proj
-    options = {}
-    if is_decode and type(projection) is Linear:
-        overlap = LinearOverlap("staged")
-        if projection.supports_weight_overlap(hidden_states, overlap):
-            options["overlap_weights"] = overlap
     projected = projection(
         hidden_states,
         contiguous_outputs=() if hidden_states.shape[1] == 1 else ("v_proj", "f_proj", "router_proj"),
         detach_input="router_proj" if layer.training and layer.detach_inputs_for_aux_loss else None,
-        **options,
     )
     q, k, v, q_feature, k_feature = _prepare_qkv_features(layer, projected)
     return ArkProjectionOutputs(q, k, v, q_feature, k_feature,

@@ -11,7 +11,6 @@ import triton.language as tl
 from fla.debug_utils import debug_enabled as validation_enabled
 from fla.ops.ark.routing import logit_threshold
 from fla.ops.utils.op import logsigmoid_triton
-from fla.ops.ark.log_state_recurrence.retained_bounds import MAX_KEY_NORM, MAX_LOG_DECAY, MAX_VALUE, NORM_FLOOR
 from fla.utils import host_cdiv, host_next_power_of_2
 
 
@@ -188,12 +187,10 @@ def _static_cache_step_kernel(
     STATE_TILE: tl.constexpr = 1,
     DIV: tl.constexpr = 1.0,
     THRESH: tl.constexpr = 0.0,
-    retained_bound=None, snapshot_src=None, snapshot_dst=None,
+    snapshot_src=None, snapshot_dst=None,
     RELEASE_SCAN: tl.constexpr = False,
-    WAIT_FOR_NORM: tl.constexpr = False,
-    EARLY_SNAPSHOT: tl.constexpr = False,
 ):
-    if RELEASE_SCAN and not WAIT_FOR_NORM:
+    if RELEASE_SCAN:
         tl.extra.cuda.gdc_launch_dependents()
     b = tl.program_id(0).to(tl.int64)
     h = tl.program_id(1) * HEAD_TILE + tl.arange(0, HEAD_TILE).to(tl.int64)
@@ -264,18 +261,9 @@ def _static_cache_step_kernel(
     logk_off = b * logk_s0 + safe_slot * logk_s1 + h * logk_s2
     tl.store(logk_buf_ptr + logk_off, new_cum, mask=write_kv)
 
-    if EARLY_SNAPSHOT and snapshot_dst is not None:
-        # The previous recurrent state is ready while Q/K normalize.
-        _copy_recurrent_log_snapshot(snapshot_src, snapshot_dst, bhk, is_hk, D, BLOCK_D)
-
     d_offs = tl.arange(0, BLOCK_D)
     k_new_base = b * k_s0 + h * k_s1
     k_buf_base = ((b * max_len + safe_slot) * H_kv + h) * D
-    if WAIT_FOR_NORM:
-        # The scan may load Q early, so release it only after both norms are visible.
-        tl.extra.cuda.gdc_wait()
-        if RELEASE_SCAN:
-            tl.extra.cuda.gdc_launch_dependents()
     k_vals = tl.load(
         k_new_ptr + k_new_base[:, None] + d_offs[None, :] * k_s2,
         mask=(d_offs[None, :] < D) & write_kv[:, None],
@@ -293,24 +281,7 @@ def _static_cache_step_kernel(
     )
     tl.store(v_buf_ptr + v_buf_base[:, None] + dv_offs[None, :], v_vals, mask=(dv_offs[None, :] < Dv) & write_kv[:, None])
 
-    if retained_bound is not None:
-        # The appended row is already in registers. Publish its contribution
-        # to the monotone bound before the scan reads the new cache prefix.
-        prev_log = tl.load(
-            logk_buf_ptr + b * logk_s0 + (safe_slot - 1) * logk_s1 + h * logk_s2,
-            write_kv & (slot > 0), 0.,
-        )
-        key = k_vals.to(tl.float32)
-        value = v_vals.to(tl.float32)
-        norm = tl.maximum(NORM_FLOOR, 2. * tl.sqrt(tl.sum(key * key, 1)), propagate_nan=tl.PropagateNan.ALL)
-        safe = (norm < MAX_KEY_NORM) & (tl.abs(new_cum) < MAX_LOG_DECAY)
-        safe &= tl.min((tl.abs(value) <= MAX_VALUE).to(tl.int32), 1) != 0
-        safe &= (slot == 0) | (new_cum <= prev_log)
-        old_bound = tl.load(retained_bound + bhk, write_kv, 0.)
-        bound = tl.maximum(old_bound, tl.where(safe, norm, float("inf")))
-        tl.store(retained_bound + bhk, bound, write_kv)
-
-    if not EARLY_SNAPSHOT and snapshot_dst is not None:
+    if snapshot_dst is not None:
         _copy_recurrent_log_snapshot(snapshot_src, snapshot_dst, bhk, is_hk, D, BLOCK_D)
 
     # The slot load is replicated across warps, and every warp uses it to
@@ -368,14 +339,13 @@ def _prepare_static_cache_step(pos, last, snapshot, pos_snapshot):
         snapshot.copy_(last)
 
 
-def _call_cache_step_kernel_eager(
-    buffers: CacheStepBuffers,
+def _launch_cache_step(
+    buffers: list[torch.Tensor],
     f_new: Optional[torch.Tensor],
     k_new: torch.Tensor,
     v_new: torch.Tensor,
     is_softmax: Optional[torch.Tensor],
     query_heads: int,
-    *,
     raw_decay: Optional[torch.Tensor] = None,
     router_logits: Optional[torch.Tensor] = None,
     decay_out: Optional[torch.Tensor] = None,
@@ -384,11 +354,9 @@ def _call_cache_step_kernel_eager(
     normalizer: float = 1.0,
     threshold: float = 0.5,
     check_capacity: bool = False,
-    retained_bound: Optional[torch.Tensor] = None,
     snapshot_src: Optional[torch.Tensor] = None,
     snapshot_dst: Optional[torch.Tensor] = None,
     release_scan: bool = False,
-    wait_for_norm: bool = False,
 ) -> None:
     (
         log_cum,
@@ -471,9 +439,6 @@ def _call_cache_step_kernel_eager(
     v_s0, v_s1, v_s2 = v_new.stride()
     sm_s0, sm_s1 = is_softmax.stride()
 
-    if wait_for_norm:
-        options["launch_pdl"] = True
-
     # One block owns a KV head and its shared decay timeline entry.
     _static_cache_step_kernel[(B, 1 if fused else H_kv)](
         log_cum,
@@ -517,57 +482,10 @@ def _call_cache_step_kernel_eager(
         debug=validation_enabled() or check_capacity,
         HEAD_TILE=host_next_power_of_2(H_kv) if fused else 1,
         FUSE_POST=fused,
-        retained_bound=retained_bound, snapshot_src=snapshot_src, snapshot_dst=snapshot_dst,
-        RELEASE_SCAN=release_scan, WAIT_FOR_NORM=wait_for_norm,
-        EARLY_SNAPSHOT=wait_for_norm and snapshot_dst is not None,
+        snapshot_src=snapshot_src, snapshot_dst=snapshot_dst,
+        RELEASE_SCAN=release_scan,
         **options,
     )
-
-
-@torch.library.custom_op(
-    "ark::cache_decode_step",
-    mutates_args=("buffers", "decay_out", "softmax_mask_out", "linear_mask_out", "retained_bound", "snapshot_dst"),
-)
-def _cache_decode_step(
-    buffers: list[torch.Tensor],
-    decay: Optional[torch.Tensor],
-    keys: torch.Tensor,
-    values: torch.Tensor,
-    route: Optional[torch.Tensor],
-    query_heads: int,
-    raw_decay: Optional[torch.Tensor],
-    router_logits: Optional[torch.Tensor],
-    decay_out: Optional[torch.Tensor],
-    softmax_mask_out: Optional[torch.Tensor],
-    linear_mask_out: Optional[torch.Tensor],
-    normalizer: float,
-    threshold: float,
-    check_capacity: bool,
-    retained_bound: Optional[torch.Tensor],
-    snapshot_src: Optional[torch.Tensor],
-    snapshot_dst: Optional[torch.Tensor],
-    release_scan: bool,
-    wait_for_norm: bool,
-) -> None:
-    _call_cache_step_kernel_eager(
-        CacheStepBuffers(*buffers),
-        decay, keys, values, route, query_heads,
-        raw_decay=raw_decay, router_logits=router_logits,
-        decay_out=decay_out, softmax_mask_out=softmax_mask_out,
-        linear_mask_out=linear_mask_out, normalizer=normalizer,
-        threshold=threshold, check_capacity=check_capacity, retained_bound=retained_bound,
-        snapshot_src=snapshot_src, snapshot_dst=snapshot_dst, release_scan=release_scan,
-        wait_for_norm=wait_for_norm,
-    )
-
-
-@_cache_decode_step.register_fake
-def _cache_decode_step_fake(
-    buffers, decay, keys, values, route, query_heads,
-    raw_decay, router_logits, decay_out, softmax_mask_out, linear_mask_out,
-    normalizer, threshold, check_capacity, retained_bound, snapshot_src, snapshot_dst, release_scan, wait_for_norm,
-):
-    return None
 
 
 def cache_decode_step(
@@ -586,11 +504,9 @@ def cache_decode_step(
     normalizer: float = 1.0,
     threshold: float = 0.5,
     check_capacity: bool = False,
-    retained_bound: Optional[torch.Tensor] = None,
     snapshot_src: Optional[torch.Tensor] = None,
     snapshot_dst: Optional[torch.Tensor] = None,
     release_scan: bool = False,
-    wait_for_norm: bool = False,
 ) -> None:
     """Update cache storage from completed inputs or fused raw logits.
 
@@ -599,20 +515,21 @@ def cache_decode_step(
     [B,Hkv] and ``linear_mask_out`` [B,1,Hstate,1] from the supplied logits.
     Destinations belong to the caller; only cache buffers and destinations mutate.
     """
-    if not torch.compiler.is_compiling():
-        return _call_cache_step_kernel_eager(
-            buffers, decay, keys, values, route, query_heads,
-            raw_decay=raw_decay, router_logits=router_logits,
-            decay_out=decay_out, softmax_mask_out=softmax_mask_out,
-            linear_mask_out=linear_mask_out, normalizer=normalizer,
-            threshold=threshold, check_capacity=check_capacity, retained_bound=retained_bound,
-            snapshot_src=snapshot_src, snapshot_dst=snapshot_dst, release_scan=release_scan,
-            wait_for_norm=wait_for_norm,
-        )
-    # Flatten only the persistent cache structure at the compiler boundary.
-    _cache_decode_step(
-        list(buffers), decay, keys, values, route,
-        query_heads, raw_decay, router_logits, decay_out,
-        softmax_mask_out, linear_mask_out, normalizer, threshold, check_capacity,
-        retained_bound, snapshot_src, snapshot_dst, release_scan, wait_for_norm,
+    launch = _cache_decode_step if torch.compiler.is_compiling() else _launch_cache_step
+    launch(
+        list(buffers), decay, keys, values, route, query_heads,
+        raw_decay, router_logits, decay_out, softmax_mask_out, linear_mask_out,
+        normalizer, threshold, check_capacity, snapshot_src, snapshot_dst, release_scan,
     )
+
+
+_cache_decode_step = torch.library.custom_op(
+    "ark::cache_decode_step",
+    _launch_cache_step,
+    mutates_args=("buffers", "decay_out", "softmax_mask_out", "linear_mask_out", "snapshot_dst"),
+)
+
+
+@_cache_decode_step.register_fake
+def _cache_decode_step_fake(*args, **kwargs):
+    return None

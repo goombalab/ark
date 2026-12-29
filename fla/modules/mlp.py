@@ -33,7 +33,6 @@ class GatedMLP(nn.Module):
         intermediate_size: Optional[int] = None,
         hidden_act: str = 'swish',
         fuse_swiglu: bool = True,
-        fp32_projection_gradients: bool = False,
     ) -> GatedMLP:
         super().__init__()
 
@@ -49,7 +48,6 @@ class GatedMLP(nn.Module):
         self.intermediate_size = intermediate_size
         self.hidden_act = hidden_act
         self.fuse_swiglu = fuse_swiglu
-        self.fp32_projection_gradients = fp32_projection_gradients
 
         if hidden_act != 'swish':
             raise ValueError(f'Unsupported hidden_act: {hidden_act}')
@@ -65,12 +63,8 @@ class GatedMLP(nn.Module):
         x: torch.Tensor,
         **kwargs: Unpack[Any]
     ) -> torch.Tensor:
-        if self.fp32_projection_gradients:
-            # Reuse the grouped projection backward: each BF16 contraction
-            # accumulates into the shared FP32 input gradient.
-            gate, y = project_linear((self.gate_proj, self.up_proj), x)
-        else:
-            gate, y = self.gate_proj(x), self.up_proj(x)
+        # Share AMP eligibility and FP32 gradient accumulation across models.
+        gate, y = project_linear((self.gate_proj, self.up_proj), x)
 
         # The fused operator reads weights directly, bypassing custom forwards and hooks.
         if self.fuse_swiglu and _can_bypass_module_calls((self.down_proj,)):

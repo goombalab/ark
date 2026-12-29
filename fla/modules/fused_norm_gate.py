@@ -12,7 +12,6 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from fla.ops.utils import eager_cuda_launchers
 from fla.modules.norm_grad import finalize_norm_grads
 from fla.utils import get_multiprocessor_count, input_guard
 
@@ -1349,7 +1348,6 @@ def _projected_gate_forward(x, g, w, b, activation, eps, needs_grad):
 class _ProjectedGate(torch.autograd.Function):
 
     @staticmethod
-    @eager_cuda_launchers.autograd_forward(attributes=("activation", "eps"), shape_attribute="shape")
     def forward(ctx, x, g, w, b, activation, eps, needs_grad):
         x = x.contiguous()
         y, r = _projected_gate_forward(x, g, w, b, activation, eps, needs_grad)
@@ -1360,10 +1358,6 @@ class _ProjectedGate(torch.autograd.Function):
         return y
 
     @staticmethod
-    @eager_cuda_launchers.autograd_backward(
-        attributes=("shape", "activation", "eps", "needs_input_grad"), shape_attribute="shape",
-        flat_scales=((0, 20), (4, 20)), shape_from_gradient=True,
-    )
     def backward(ctx, dy):
         x, g, w, b, r = ctx.saved_tensors
         dx, dg, dw, db, _ = layer_norm_gated_bwd(

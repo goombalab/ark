@@ -1,15 +1,8 @@
 """Exact FP32 recurrent decode coefficients shared by position and value tiles."""
-from typing import NamedTuple
 
-import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
-
-
-class RecurrentDecodeCoefficients(NamedTuple):
-    probability: torch.Tensor
-    flags: torch.Tensor
 
 
 @triton.jit

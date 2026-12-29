@@ -111,9 +111,13 @@ def routing_masks_from_logits(logits, threshold, heads, *, return_scores=True):
 # %%%%%%%%%%%%%%%%%%%%%%%%%%%% Router statistics %%%%%%%%%%%%%%%%%%%%%%%%%%%%
 # %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
 
-@triton.jit(do_not_specialize=["T"])
+@triton.jit(do_not_specialize=[
+    "T", "Length", "logit_batch", "logit_time", "logit_head", "mask_batch", "mask_time", "mask_head",
+])
 def _update_router_stats_kernel(
-    Logits, IsSoftmax, Stats, HeadStats, Step, T,
+    Logits, IsSoftmax, Stats, HeadStats, Step, T, Length,
+    logit_batch, logit_time, logit_head, mask_batch, mask_time, mask_head,
+    DENSE: tl.constexpr,
     Heads: tl.constexpr, RowBlock: tl.constexpr, HeadBlock: tl.constexpr,
 ):
     rows = tl.arange(0, RowBlock)
@@ -123,9 +127,17 @@ def _update_router_stats_kernel(
     for start in range(0, T, RowBlock):
         row = rows + start
         valid = (row[:, None] < T) & (heads[None, :] < Heads)
-        offsets = row.to(tl.int64)[:, None] * Heads + heads[None, :]
-        is_softmax = tl.load(IsSoftmax + offsets, valid, other=True)
-        logits = tl.load(Logits + offsets, valid, other=0).to(tl.float32)
+        token = row.to(tl.int64)[:, None]
+        if DENSE:
+            logit_offsets = token * Heads + heads[None, :]
+            mask_offsets = logit_offsets
+        else:
+            batch = token // Length
+            position = token % Length
+            logit_offsets = batch * logit_batch + position * logit_time + heads[None, :] * logit_head
+            mask_offsets = batch * mask_batch + position * mask_time + heads[None, :] * mask_head
+        is_softmax = tl.load(IsSoftmax + mask_offsets, valid, other=True)
+        logits = tl.load(Logits + logit_offsets, valid, other=0.).to(tl.float32)
         count += tl.where(valid & ~is_softmax, 1, 0)
         prob += tl.where(valid, tl.div_rn(1.0, 1.0 + libdevice.exp(logits)), 0.0)
     head_count = tl.sum(count, 0)
@@ -162,40 +174,20 @@ class RouterStats(nn.Module):
         self.register_buffer("step", torch.zeros(1, dtype=torch.long), persistent=True)
 
     @torch.no_grad()
-    def _update_running_average(self, buf: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
-        value = value.detach().to(dtype=buf.dtype)
-        self.step.add_(1)
-        alpha = torch.reciprocal(self.step.to(dtype=buf.dtype))
-        buf.lerp_(value, alpha)
-        return alpha
-
-
-    @torch.no_grad()
     def update_from_logits(self, logits, is_softmax):
         if not self.enabled:
             return
-        if (logits.is_cuda and is_softmax.device == self.stats.device == logits.device
-                and self.stats.dtype == self.head_linear_frac.dtype == torch.float32
-                and logits.shape == is_softmax.shape and logits.shape[-1] == self.num_kv_heads
-                and logits.is_contiguous() and is_softmax.is_contiguous()):
-            _update_router_stats_kernel[(1,)](
-                logits, is_softmax, self.stats, self.head_linear_frac, self.step,
-                logits.numel() // self.num_kv_heads,
-                self.num_kv_heads, 256, triton.next_power_of_2(self.num_kv_heads),
-                num_warps=4, enable_fp_fusion=False,
-            )
-            return
-        linear = (~is_softmax).float()
-        if linear.numel():
-            values = torch.stack((linear.mean(), torch.sigmoid(-logits.float()).mean()))
-            per_head = linear.mean(dim=(0, 1))
-        else:
-            values = self.stats.new_zeros(2)
-            per_head = self.head_linear_frac.new_zeros(self.num_kv_heads)
-        alpha = self._update_running_average(self.stats, values)
-        self.head_linear_frac.lerp_(
-            per_head.to(dtype=self.head_linear_frac.dtype),
-            alpha.to(dtype=self.head_linear_frac.dtype),
+        if not logits.is_cuda or not (is_softmax.device == self.stats.device == logits.device):
+            raise ValueError("Router statistics require logits, masks and buffers on the same CUDA device")
+        if logits.ndim != 3 or logits.shape != is_softmax.shape or logits.shape[-1] != self.num_kv_heads:
+            raise ValueError("Expected matching [batch, time, KV heads] logits and routing masks")
+        _update_router_stats_kernel[(1,)](
+            logits, is_softmax, self.stats, self.head_linear_frac, self.step,
+            logits.numel() // self.num_kv_heads, max(1, logits.shape[1]),
+            *logits.stride(), *is_softmax.stride(),
+            logits.is_contiguous() and is_softmax.is_contiguous(),
+            self.num_kv_heads, 256, triton.next_power_of_2(self.num_kv_heads),
+            num_warps=4, enable_fp_fusion=False,
         )
 
     @torch.no_grad()

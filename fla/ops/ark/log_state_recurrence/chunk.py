@@ -184,7 +184,6 @@ def chunk_log_state_fwd_blend(
     return_mean: bool = True,
     output_final_state: bool = True,
     chunk_size: int = _CHUNK_SIZE,
-    allow_fused_decay: bool = True,
     blended_out: torch.Tensor | None = None,
 ) -> PrefillResult:
     """Run normalized linear attention and blend directly from log-features.
@@ -220,7 +219,6 @@ def chunk_log_state_fwd_blend(
             return_mean=return_mean,
             output_final_state=output_final_state,
             chunk_size=chunk_size,
-            allow_fused_decay=allow_fused_decay,
             blended_out=blended_out,
         )
     except ValueError as error:
@@ -301,7 +299,6 @@ def _chunk_log_state_fwd_impl(
         retain_auxiliaries=needs_backward,
         output_final_state=output_final_state,
         chunk_size=_CHUNK_SIZE,
-        allow_fused_decay=False,
     )
     output = parts.output[:, :original_length].contiguous()
     linear_log = parts.linear_log[:, :original_length].contiguous()
@@ -663,7 +660,6 @@ def _inference_batch(
         return_linear=debug_enabled(),
         output_final_state=output_final_state,
         chunk_size=_CHUNK_SIZE,
-        allow_fused_decay=False,
         blended_out=blended_out,
     )
     if strict_positive:

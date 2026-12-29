@@ -28,7 +28,7 @@ PACKED_CAUSAL_DECODE = (
 )
 DOT_KERNELS = {
     "dot_n",
-    "_packed_attention_fwd_tile",
+    "_packed_attention_fwd_kernel",
     "_ark_bwd_dq_dk_dv",
 }
 

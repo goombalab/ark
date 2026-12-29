@@ -119,7 +119,10 @@ def test_release_invalid_later_layer_bounds_mask_writes_inplace(target, graph_mo
 
 
 @pytest.mark.usefixtures("ark_cuda_defaults")
-def test_nonempty_static_cache_requires_cache_updates():
+def test_nonempty_static_cache_requires_cache_updates(monkeypatch):
+    from tests.ops.ark_packing_reference import pack_prefill_reference
+
+    monkeypatch.setattr("fla.models.ark.ark_cache.pack_prefill_cache", pack_prefill_reference)
     config = _tiny_config()
     layer = ArkModel(config).layers[0].attn
     cache = StaticArkCache(config, 2, 8, torch.device("cpu"), torch.float32)

@@ -55,7 +55,7 @@ def prepare_matrix_backward(q, k, value, route, aux: PrefillWorkspaces, gate, bl
         )
         # Reconstruct centered state means only for backward. The forward states
         # and their cache ownership are never modified.
-        from .chunk_fwd import chunk_log_state_fwd_kernel_h
+        from .chunk_fwd import vector_state_scan_kernel
 
         lm = torch.empty((B, T // 64, HS, D, DV), device=q.device, dtype=torch.float32)
         bm = torch.empty_like(lm)
@@ -67,7 +67,7 @@ def prepare_matrix_backward(q, k, value, route, aux: PrefillWorkspaces, gate, bl
             prob,value,lm,T,HS,D,DV,f_tile,value_tile,num_warps=sum_warps,PREC="tf32x3",
             ValueScale=blend.value_exponent if blend is not None and value.dtype == torch.bfloat16 else None,
         )
-        chunk_log_state_fwd_kernel_h[(D, 1, B * HS)](
+        vector_state_scan_kernel[(D, 1, B * HS)](
             lm,
             ll,
             cd,
@@ -81,6 +81,7 @@ def prepare_matrix_backward(q, k, value, route, aux: PrefillWorkspaces, gate, bl
             D=D,
             V=DV,
             BT=64,
+            BD=1,
             BV=triton.next_power_of_2(DV),
             num_warps=kernels._STATE_SCAN_WARPS,
         )

@@ -161,6 +161,7 @@ def test_qk_norm_tile_selection_preserves_bitwise_outputs_and_gradients(dtype, l
         *(m.weight for m in modules),
         *(m.bias for m in modules),
         torch.float32,
+        False,  # is_decode
     )
     out = qk_norm(inputs, modules, feature_map=feature_map)
     for actual, expected in zip(out, ref):

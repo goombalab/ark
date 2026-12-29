@@ -357,7 +357,7 @@ def packed_decay_forward(QDESC, KDESC, VDESC, VALUE, ROW_END, VALID, OUT, OUT_DE
                          TLOG, HL: gl.constexpr, DS: gl.constexpr, KS: gl.constexpr, PS: gl.constexpr,
                         T, TK, scale, HQ: gl.constexpr, HK: gl.constexpr, COUNTS: gl.constexpr,
                         BQ: gl.constexpr, BK: gl.constexpr, DIM: gl.constexpr, NW: gl.constexpr,
-                        VB: gl.constexpr, VH: gl.constexpr, SHARE_KV: gl.constexpr, REVERSE_INTERLEAVED: gl.constexpr, UNSCALED: gl.constexpr, GROUP_KV: gl.constexpr, MIN_LIVE_KEYS: gl.constexpr):
+                        VB: gl.constexpr, VH: gl.constexpr, SHARE_KV: gl.constexpr, REVERSE_INTERLEAVED: gl.constexpr, UNSCALED: gl.constexpr, GROUP_KV: gl.constexpr):
     TILE_Q: gl.constexpr = BQ // 2 if SHARE_KV else BQ
     if REVERSE_INTERLEAVED:
         query_blocks = gl.num_programs(1)
@@ -389,10 +389,6 @@ def packed_decay_forward(QDESC, KDESC, VDESC, VALUE, ROW_END, VALID, OUT, OUT_DE
         b = h // HQ
         hq = h % HQ
         hk = hq // (HQ // HK)
-    if MIN_LIVE_KEYS > 0:
-        valid_count = gl.load(VALID + b.to(gl.int64) * VB + hk * VH)
-        if valid_count < MIN_LIVE_KEYS:
-            return
     batch_offset = b.to(gl.int64)
     ch = hk if COUNTS == HK else hq
     lh = hk if HL == HK else hq
@@ -467,7 +463,7 @@ def packed_decay_forward(QDESC, KDESC, VDESC, VALUE, ROW_END, VALID, OUT, OUT_DE
         mbarrier.invalidate(v_free.index(slot))
 
 
-def launch(q, k, v, counts, valid, out, log, decay, key_decay, pos, scale, bq, bk, warps, *, row_max=None, inv_sum=None, mean=None, min_live_keys=0):
+def launch(q, k, v, counts, valid, out, log, decay, key_decay, pos, scale, bq, bk, warps, *, row_max=None, inv_sum=None, mean=None):
     b, t, h, d = q.shape
     cap, hk = k.shape[1:3]
     q_desc = TensorDescriptor.from_tensor(q.view(b, t, h*d), [1, bq // 2, d], TILE_LAYOUT)
@@ -503,5 +499,5 @@ def launch(q, k, v, counts, valid, out, log, decay, key_decay, pos, scale, bq, b
     packed_decay_forward[attention_grid](
         q_desc, k_desc, v_desc, v, counts, valid, out, out_desc, log, row_max, inv_sum, mean, decay, key_decay, pos,
         decay.shape[1], decay.shape[2], decay.stride(), key_decay.stride(), (pos.stride(0), position_stride),
-        t, cap, scale if row_max is not None and d == 64 else scale * 1.4426950216, h, hk, counts.shape[-1], bq, bk, d, compute_warps, *valid.stride(), share_kv, reverse_interleaved, unscaled, group_kv, min_live_keys, num_warps=compute_warps,
+        t, cap, scale if row_max is not None and d == 64 else scale * 1.4426950216, h, hk, counts.shape[-1], bq, bk, d, compute_warps, *valid.stride(), share_kv, reverse_interleaved, unscaled, group_kv, num_warps=compute_warps,
     )

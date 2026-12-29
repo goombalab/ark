@@ -102,6 +102,8 @@ def pack_prefill_cache(
     retained_empty=False,
     causal_counts=None,
 ):
+    if not k.is_cuda or any(x.device != k.device for x in (v, mask, log, kc, vc, index, counts, lo, last, lk, qp, pos)):
+        raise ValueError("Prefill packing requires all tensors on the same CUDA device")
     if torch.compiler.is_compiling() and not torch.is_grad_enabled():
         _pack_prefill_cache_inference(
             k, v, mask, log, kc, vc, index, counts, lo, last, lk, qp, pos,

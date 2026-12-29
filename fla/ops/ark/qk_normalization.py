@@ -12,17 +12,10 @@ import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
-from fla.ops.utils import eager_cuda_launchers
 from fla.modules.layernorm import RMSNorm, layer_norm_bwd
 from fla.modules.layernorm import _grouped_log_feature_grad_kernel as _log_norm_grad_kernel
 
-from fla.modules.layernorm import grouped_norm_kernel, grouped_norms
-from fla.ops.ark.log_state_recurrence.decode_coefficients import (
-    RecurrentDecodeCoefficients, recurrent_decode_coefficients,
-)
 from fla.ops.ark.projections import ArkProjectionOutputs
-from fla.ops.ark.routing import logit_threshold
-from fla.ops.utils.op import logsigmoid_triton
 from fla.utils import host_cdiv, host_next_power_of_2
 
 if TYPE_CHECKING:
@@ -40,7 +33,6 @@ class ArkNormalizedFeatures(NamedTuple):
     recurrent_features: Tuple[torch.Tensor, torch.Tensor]
     q_feature_preactivation: Optional[torch.Tensor]
     k_feature_preactivation: Optional[torch.Tensor]
-    decode_coefficients: Optional[RecurrentDecodeCoefficients] = None
 
 
 def normalize_ark(
@@ -64,229 +56,19 @@ def normalize_ark(
     if layer.qk_norm:
         inputs = (q_pre, k_pre, q, k)
         modules = (layer.q_norm_lin, layer.k_norm_lin, layer.q_norm_attn, layer.k_norm_attn)
-        if is_decode:
-            values, recurrent_features = grouped_norms(inputs, modules, log_mode=layer.feature_map)
-            q_pre, k_pre, q, k = values
-        else:
-            keep_preactivations = retain_preactivations or layer.training or torch.is_grad_enabled()
-            values = qk_norm(
-                inputs,
-                modules,
-                feature_map={"exp": "log_exp", "1+elu": "log_1plus_elu", "relu": "log_relu"}[layer.feature_map],
-                return_linear=keep_preactivations,
-                log_dtype=torch.bfloat16 if bf16_logs else torch.float32,
-            )
-            q_pre, k_pre, q, k = values[:4]
-            recurrent_features = values[4:]
+        values = qk_norm(
+            inputs, modules, is_decode=is_decode,
+            feature_map={"exp": "log_exp", "1+elu": "log_1plus_elu", "relu": "log_relu"}[layer.feature_map],
+            return_linear=is_decode or retain_preactivations or layer.training or torch.is_grad_enabled(),
+            log_dtype=torch.bfloat16 if bf16_logs else torch.float32,
+        )
+        q_pre, k_pre, q, k = values[:4]
+        recurrent_features = values[4:]
     if recurrent_features is None:
         recurrent_features = (layer.log_feature_fn(q_pre), layer.log_feature_fn(k_pre))
         if bf16_logs:
             recurrent_features = tuple(feature.to(torch.bfloat16) for feature in recurrent_features)
     return ArkNormalizedFeatures(q, k, recurrent_features, q_pre, k_pre)
-
-
-@triton.jit
-def _paired_qk_norm_tile(X, W_linear, W_attention, Y_linear, Y_attention, Log,
-                         b, h, row, bs: tl.constexpr, hs: tl.constexpr, cs: tl.constexpr,
-                         eps: tl.constexpr, N: tl.constexpr, BN: tl.constexpr):
-    cols = tl.arange(0, BN)
-    offsets = b.to(tl.int64) * bs + h.to(tl.int64) * hs + cols[None, :] * cs
-    value = tl.load(X + offsets, cols[None, :] < N, 0.).to(tl.float32)
-    inverse = 1 / tl.sqrt(tl.sum(value * value, 1) / N + eps)
-    affine_input = tl.reshape(value * inverse[:, None], (BN,))
-    dst = row.to(tl.int64) * N + cols
-    if W_attention is not None:
-        attn = affine_input * tl.load(W_attention + cols, cols < N, 0.).to(tl.float32)
-        tl.store(Y_attention + dst, attn, cols < N)
-    if W_linear is not None:
-        linear = affine_input * tl.load(W_linear + cols, cols < N, 0.).to(tl.float32)
-        positive = linear >= 0.
-        log_feature = tl.where(positive, libdevice.log1p(tl.where(positive, linear, 0.)), linear)
-        tl.store(Y_linear + dst, linear, cols < N)
-        tl.store(Log + dst, log_feature, cols < N)
-        return log_feature
-    return tl.full((BN,), -float("inf"), tl.float32)
-
-
-@triton.jit
-def _ark_decode_norm_release(
-    X0,
-    X1,
-    X2,
-    X3,
-    W0,
-    W1,
-    W2,
-    W3,
-    Y0,
-    Y1,
-    Y2,
-    Y3,
-    L0,
-    L1,
-    S0,
-    S1,
-    S2,
-    S3,
-    MODE: tl.constexpr,
-    ROWS: tl.constexpr,
-    INNER: tl.constexpr,
-    BSTRIDE: tl.constexpr,
-    RSTRIDE: tl.constexpr,
-    CSTRIDE: tl.constexpr,
-    N: tl.constexpr,
-    EPS: tl.constexpr,
-    BN: tl.constexpr,
-    BT: tl.constexpr,
-    OLD_LOG, DECAY, ROUTER,
-    PROB, FLAGS, NEXT_LOG,
-    F_B: tl.constexpr, F_H: tl.constexpr,
-    R_B: tl.constexpr, R_H: tl.constexpr,
-    DIVISOR: tl.constexpr, THRESHOLD: tl.constexpr, PAIR_QK: tl.constexpr,
-    PAIR_QUERY: tl.constexpr = False,
-):
-    tl.extra.cuda.gdc_launch_dependents()
-    if PAIR_QUERY:
-        tl.static_assert(not PAIR_QK and MODE == "1+elu" and BT == 1)
-        row = tl.program_id(0)
-        key_log_registers = tl.full((BN,), -float("inf"), tl.float32)
-        if row < ROWS[0]:
-            _paired_qk_norm_tile(X0, W0, W2, Y0, Y2, L0, row // INNER[0], row % INNER[0], row,
-                                 BSTRIDE[0], RSTRIDE[0], CSTRIDE[0], EPS, N, BN)
-        elif row < ROWS[0] + ROWS[1]:
-            key = row - ROWS[0]
-            key_log_registers = _paired_qk_norm_tile(
-                X1, W1, None, Y1, Y3, L1, key // INNER[1], key % INNER[1], key,
-                BSTRIDE[1], RSTRIDE[1], CSTRIDE[1], EPS, N, BN,
-            )
-        else:
-            key = row - ROWS[0] - ROWS[1]
-            _paired_qk_norm_tile(X3, None, W3, Y1, Y3, None, key // INNER[3], key % INNER[3],
-                                 key, BSTRIDE[3], RSTRIDE[3], CSTRIDE[3], EPS, N, BN)
-    elif PAIR_QK:
-        tl.static_assert(MODE == "1+elu" and BT == 1)
-        row = tl.program_id(0)
-        key_log_registers = tl.full((BN,), -float("inf"), tl.float32)
-        if row < ROWS[0]:
-            q_batch = row // INNER[0]
-            q_head = row % INNER[0]
-            _paired_qk_norm_tile(X0, W0, W2, Y0, Y2, L0, q_batch, q_head, row,
-                                 BSTRIDE[0], RSTRIDE[0], CSTRIDE[0], EPS, N, BN)
-        else:
-            key = row - ROWS[0]
-            k_batch = key // INNER[1]
-            k_head = key % INNER[1]
-            key_log_registers = _paired_qk_norm_tile(
-                X1, W1, W3, Y1, Y3, L1, k_batch, k_head, key, BSTRIDE[1], RSTRIDE[1],
-                CSTRIDE[1], EPS, N, BN,
-            )
-    else:
-        grouped_norm_kernel(
-            X0, X1, X2, X3, W0, W1, W2, W3,
-            Y0, Y1, Y2, Y3, L0, L1, S0, S1,
-            S2, S3, MODE, ROWS, INNER, BSTRIDE, RSTRIDE, CSTRIDE,
-            N, EPS, BN, BT,
-        )
-
-    if OLD_LOG is not None:
-        tl.static_assert(BT == 1)
-        key_row = tl.program_id(0) - ROWS[0]
-        if (key_row >= 0) & (key_row < ROWS[1]):
-            batch = key_row.to(tl.int64) // INNER[1]
-            head = key_row % INNER[1]
-            raw_decay = tl.load(DECAY + batch * F_B + head * F_H).to(tl.float32)
-            gate = logsigmoid_triton(raw_decay) / DIVISOR
-            gate = tl.inline_asm_elementwise(
-                "mov.f32 $0, $1;", constraints="=f,f", args=[gate],
-                dtype=tl.float32, is_pure=True, pack=1,
-            )
-            raw_route = tl.load(ROUTER + batch * R_B + head * R_H).to(tl.float32)
-            linear = ~(raw_route > THRESHOLD)
-            feature = tl.arange(0, BN)
-            offset = key_row.to(tl.int64) * N + feature
-            old_log = tl.load(OLD_LOG + offset, feature < N, -float("inf"))
-            if PAIR_QK or PAIR_QUERY:
-                key_log = key_log_registers
-            else:
-                # The current CTA owns the entire normalized key row.
-                tl.debug_barrier()
-                key_log = tl.load(L1 + offset, feature < N, -float("inf"))
-            prob, both, dominant, next_log = recurrent_decode_coefficients(
-                old_log, key_log, gate, linear, feature < N,
-            )
-            flags = both.to(tl.uint8) | (dominant.to(tl.uint8) << 1)
-            tl.store(PROB + offset, prob, feature < N)
-            tl.store(FLAGS + offset, flags, feature < N)
-            tl.store(NEXT_LOG + offset, next_log, feature < N)
-
-
-
-def normalize_for_cache_append(
-    layer, projected, *, old_log_mass=None, updated_log_mass=None, pair_qk=False, pair_query=False,
-) -> ArkNormalizedFeatures | None:
-    """Launch Ark's decode norms with early release for its fused cache append."""
-    mode = layer.feature_map
-    if not layer.qk_norm or mode not in ("1+elu", "relu", "exp"):
-        return None
-    mods = (layer.q_norm_lin, layer.k_norm_lin, layer.q_norm_attn, layer.k_norm_attn)
-    eps = mods[0].eps if type(mods[0]) is RMSNorm else None
-    for mod in mods:
-        if (type(mod) is not RMSNorm or mod.eps != eps or mod.weight is None or mod.bias is not None
-                or mod._forward_hooks or mod._forward_pre_hooks or mod._backward_hooks
-                or mod._backward_pre_hooks or "forward" in vars(mod) or "parametrizations" in mod._modules):
-            return None
-    xs = (projected.q_feature_preactivation, projected.k_feature_preactivation, projected.q, projected.k)
-    n = xs[0].shape[-1]
-    if not 0 < n <= 128 or not all(
-        x.ndim == 4 and x.shape[1] == 1 and x.shape[-1] == n and x.dtype == torch.bfloat16 for x in xs
-    ):
-        return None
-    weights = tuple(mod.weight for mod in mods)
-    if not all(w.shape == (n,) and w.is_contiguous() and w.device == xs[0].device for w in weights):
-        return None
-    outputs = tuple(torch.empty(x.shape, device=x.device, dtype=torch.float32 if i < 2 else x.dtype)
-                    for i, x in enumerate(xs))
-    # EXP uses the normalized preactivations directly. Only pass written
-    # destinations to the launch so the compiler can track their mutations.
-    logs = (None, None) if mode == "exp" else tuple(torch.empty_like(y) for y in outputs[:2])
-    heads = tuple(x.shape[2] for x in xs)
-    rows = tuple(x.shape[0] * x.shape[2] for x in xs)
-    if pair_qk and (mode != "1+elu" or xs[0] is not xs[2] or xs[1] is not xs[3]):
-        pair_qk = False
-    pair_query = (
-        pair_query and not pair_qk and old_log_mass is not None
-        and mode == "1+elu" and xs[0] is xs[2] and xs[1] is xs[3]
-    )
-    coefficients = None
-    coefficient_args = dict(
-        OLD_LOG=None, DECAY=None, ROUTER=None, PROB=None, FLAGS=None, NEXT_LOG=None,
-        F_B=0, F_H=0, R_B=0, R_H=0, DIVISOR=1., THRESHOLD=0., PAIR_QK=pair_qk, PAIR_QUERY=pair_query,
-    )
-    if old_log_mass is not None:
-        probability = torch.empty_like(old_log_mass)
-        flags = torch.empty_like(old_log_mass, dtype=torch.uint8)
-        coefficients = RecurrentDecodeCoefficients(probability, flags)
-        decay, router = projected.decay_logits, projected.router_logits
-        coefficient_args.update(
-            OLD_LOG=old_log_mass, DECAY=decay, ROUTER=router,
-            PROB=probability, FLAGS=flags, NEXT_LOG=updated_log_mass,
-            F_B=decay.stride(0), F_H=decay.stride(2), R_B=router.stride(0), R_H=router.stride(2),
-            DIVISOR=layer.gate_logit_normalizer, THRESHOLD=logit_threshold(layer.router_threshold),
-        )
-    norm_blocks = sum(rows[:2]) if pair_qk else sum(rows) - (rows[2] if pair_query else 0)
-    _ark_decode_norm_release[(norm_blocks,)](
-        *xs, *weights, *outputs, *logs, None, None, None, None,
-        mode, rows, heads, tuple(x.stride(0) for x in xs), tuple(x.stride(2) for x in xs),
-        tuple(x.stride(3) for x in xs), n, eps, host_next_power_of_2(n), 1,
-        num_warps=4, launch_pdl=True, **coefficient_args,
-    )
-    q_pre, k_pre, q, k = outputs
-    if mode == "exp":
-        logs = (q_pre, k_pre)
-    return ArkNormalizedFeatures(q, k, logs, q_pre, k_pre, coefficients)
-
-
-# Grouped normalization operations and their shared backward.
 
 
 @triton.jit
@@ -330,6 +112,7 @@ def _qk_norm_forward_tile(
     BT: tl.constexpr,
     BD: tl.constexpr,
     block,
+    DECODE: tl.constexpr,
 ):
     # Preserve runtime-scalar FP32 rounding when epsilon is specialized.
     EPS = tl.full((), EPS, tl.float32)
@@ -338,7 +121,7 @@ def _qk_norm_forward_tile(
     x = tl.load(
         X + (r // HEADS)[:, None].to(tl.int64) * TOKEN_STRIDE + (r % HEADS)[:, None] * D + c[None, :], (r[:, None] < T) & (c[None, :] < D), other=0
     ).to(tl.float32)
-    if X.dtype.element_ty == tl.float32:
+    if X.dtype.element_ty == tl.float32 and not DECODE:
         x = x.to(tl.float64)
     if RMS:
         mean = tl.full((BT,), 0, tl.float32)
@@ -354,10 +137,10 @@ def _qk_norm_forward_tile(
         var = _row_square_sum_tile(center, BT, BD) / D
     else:
         var = tl.sum(center * center, 1) / D
-    if X.dtype.element_ty == tl.float32:
+    if X.dtype.element_ty == tl.float32 and not DECODE:
         # Keep the FP32 reference budget at singleton/near-zero outputs.
         rs = 1.0 / libdevice.sqrt_rn(var + EPS.to(tl.float64))
-    elif FEATURE_MAP == "log_exp" or FEATURE_MAP == "log_1plus_elu":
+    elif not DECODE and (FEATURE_MAP == "log_exp" or FEATURE_MAP == "log_1plus_elu"):
         rs = tl.rsqrt(var + EPS)
     else:
         rs = 1 / tl.sqrt(var + EPS)
@@ -431,6 +214,7 @@ def _qk_norm_forward_kernel(
     RS: tl.constexpr,
     BT: tl.constexpr,
     FEATURE_MAP: tl.constexpr,
+    DECODE: tl.constexpr,
 ):
     s = tl.program_id(0)
     n0 = tl.cdiv(T0, BT)
@@ -455,6 +239,7 @@ def _qk_norm_forward_kernel(
             BT,
             triton.next_power_of_2(DS[0]),
             s,
+            DECODE,
         )
     elif s < n0 + n1:
         _qk_norm_forward_tile(
@@ -475,6 +260,7 @@ def _qk_norm_forward_kernel(
             BT,
             triton.next_power_of_2(DS[1]),
             s - n0,
+            DECODE,
         )
     elif s < n0 + n1 + n2:
         _qk_norm_forward_tile(
@@ -495,6 +281,7 @@ def _qk_norm_forward_kernel(
             BT,
             triton.next_power_of_2(DS[2]),
             s - n0 - n1,
+            DECODE,
         )
     else:
         _qk_norm_forward_tile(
@@ -515,14 +302,21 @@ def _qk_norm_forward_kernel(
             BT,
             triton.next_power_of_2(DS[3]),
             s - n0 - n1 - n2,
+            DECODE,
         )
 
 
-def _qk_norm_forward(eps, rms, tile, warps, feature_map, args, *, need_stats, return_linear, log_dtype=torch.float32):
+def _token_stride(x):
+    # With one token per sequence, successive tokens are separated by the
+    # batch stride. A packed QKV view can have padding between requests.
+    return x.stride(0) if x.shape[1] == 1 else x.stride(1)
+
+
+def _qk_norm_forward(eps, rms, tile, warps, feature_map, args, *, need_stats, return_linear, log_dtype=torch.float32, is_decode=False):
     xs, ws, bs = args[:4], args[4:8], args[8:12]
     def supported(x):
         return (x.ndim == 4 and x.stride(-1) == 1 and x.stride(-2) == x.shape[-1]
-                and (x.shape[0] == 1 or x.stride(0) == x.shape[1] * x.stride(1)))
+                and (x.shape[0] == 1 or x.stride(0) == x.shape[1] * _token_stride(x)))
     sources, hs, ss = [], [], []
     for x in xs:
         layout_supported = supported(x)
@@ -531,7 +325,7 @@ def _qk_norm_forward(eps, rms, tile, warps, feature_map, args, *, need_stats, re
             layout_supported = supported(x)
         sources.append(x)
         hs.append(x.shape[-2] if layout_supported else 1)
-        ss.append(x.stride(1) if layout_supported else x.shape[-1])
+        ss.append(_token_stride(x) if layout_supported else x.shape[-1])
     xs, hs, ss = tuple(sources), tuple(hs), tuple(ss)
     ws = tuple(w.contiguous() if w is not None else None for w in ws)
     bs = tuple(b.contiguous() if b is not None else None for b in bs)
@@ -574,6 +368,7 @@ def _qk_norm_forward(eps, rms, tile, warps, feature_map, args, *, need_stats, re
             rms,
             tile,
             feature_map or "none",
+            is_decode,
             num_warps=warps,
             num_stages=1,
         )
@@ -787,13 +582,10 @@ def _affine_reduction_geometry(rows, width, device_index):
 
 class _QKNorm(torch.autograd.Function):
     @staticmethod
-    @eager_cuda_launchers.autograd_forward(
-        attributes=("rms", "eps", "feature_map"), materialize=False, tensor_position=5,
-    )
     def forward(ctx, eps, rms, tile, warps, feature_map, *args):
         xs, ws, bs, ys, ls, ms, rs = _qk_norm_forward(
-            eps, rms, tile, warps, feature_map, args[:-1],
-            need_stats=True, return_linear=True, log_dtype=args[-1],
+            eps, rms, tile, warps, feature_map, args[:-2],
+            need_stats=True, return_linear=True, log_dtype=args[-2], is_decode=args[-1],
         )
         # Nonlinear log features need normalized values for their VJP.
         feature_inputs = ys[:2] if feature_map in ("log_1plus_elu", "log_relu") else (None, None)
@@ -896,15 +688,15 @@ class _QKNorm(torch.autograd.Function):
                     is_rms_norm=ctx.rms[i], x_dtype=x.dtype, eps=ctx.eps[i],
                     compute_input_grad=need_x, compute_weight_grad=need_w, compute_bias_grad=need_b,
                     input_heads=x.shape[-2] if x.ndim == 4 else 1,
-                    input_token_stride=x.stride(1) if x.ndim == 4 else d,
+                    input_token_stride=_token_stride(x) if x.ndim == 4 else d,
                 )
             dxs.append(dx.view_as(x) if dx is not None else None)
             dws.append(dw)
             dbs.append(db)
-        return None, None, None, None, None, *dxs, *dws, *dbs, None
+        return None, None, None, None, None, *dxs, *dws, *dbs, None, None
 
 
-def qk_norm(inputs, modules, *, feature_map=None, return_linear=True, log_dtype=torch.float32):
+def qk_norm(inputs, modules, *, feature_map=None, return_linear=True, log_dtype=torch.float32, is_decode=False):
     """Normalize four independent streams in one launch.
 
     feature_map=None returns four normalized tensors. ``log_1plus_elu``, ``log_relu``, or
@@ -945,9 +737,9 @@ def qk_norm(inputs, modules, *, feature_map=None, return_linear=True, log_dtype=
     if not return_linear and (feature_map is None or needs_grad):
         raise ValueError("Omitting linear normalized outputs requires log-features and no gradients")
     if needs_grad:
-        return _QKNorm.apply(eps, rms, tile, warps, feature_map, *args, log_dtype)
+        return _QKNorm.apply(eps, rms, tile, warps, feature_map, *args, log_dtype, is_decode)
     _, _, _, ys, ls, _, _ = _qk_norm_forward(
         eps, rms, tile, warps, feature_map, args,
-        need_stats=False, return_linear=return_linear, log_dtype=log_dtype,
+        need_stats=False, return_linear=return_linear, log_dtype=log_dtype, is_decode=is_decode,
     )
     return (*ys, *ls) if feature_map is not None else ys
