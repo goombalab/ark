@@ -11,7 +11,7 @@ SHARED_TILE: gl.constexpr = gl.NVMMASharedLayout(128, 16, rank=3)
 
 @gluon.jit(do_not_specialize=["TQ", "TK", "TLOG"])
 def packed_small_decay_forward(
-    QDESC, KDESC, VDESC, VALUE, OUT, LOG, ROW_MAX, INV_SUM, ROW_END, VALID, QPOS, QDECAY, KDECAY,
+    QDESC, KDESC, VDESC, VALUE, OUT, LOG, ROW_END, VALID, QPOS, QDECAY, KDECAY,
     TQ, TK, TLOG, SCALE,
     HQ: gl.constexpr, HK: gl.constexpr, HCOUNT: gl.constexpr, HDECAY: gl.constexpr,
     PS, QS, KS, VS, BQ: gl.constexpr, BK: gl.constexpr, D: gl.constexpr,
@@ -88,12 +88,9 @@ def packed_small_decay_forward(
     mass = gl.where(has_mass, maximum + gl.log2(total) * 0.69314718056, neg_inf)
     stats = (qb * TQ + row) * HQ + hq
     gl.store(LOG + stats, gl.where(invalid, float("nan"), mass), row < TQ)
-    if ROW_MAX is not None:
-        gl.store(ROW_MAX + stats, gl.where(has_mass, maximum, neg_inf), row < TQ)
-        gl.store(INV_SUM + stats, gl.where(has_mass, inverse, 0.), row < TQ)
 
 
-def launch(q, k, v, counts, valid, out, log, decay, key_decay, pos, scale, bq, bk, *, row_max=None, inv_sum=None):
+def launch(q, k, v, counts, valid, out, log, decay, key_decay, pos, scale, bq, bk):
     b, t, h, d = q.shape
     cap, hk = k.shape[1:3]
     q_desc = TensorDescriptor.from_tensor(q.view(b, t, h*d), [1, bq, d], SHARED_TILE)
@@ -101,7 +98,7 @@ def launch(q, k, v, counts, valid, out, log, decay, key_decay, pos, scale, bq, b
     v_desc = TensorDescriptor.from_tensor(v.view(b, cap, hk*d), [1, bk, d], SHARED_TILE)
     position_stride = pos.stride(1) if pos.ndim == 2 and pos.shape[1] != 1 else 0
     packed_small_decay_forward[(b * h, triton.cdiv(t, bq))](
-        q_desc, k_desc, v_desc, v, out, log, row_max, inv_sum, counts, valid, pos, decay, key_decay,
+        q_desc, k_desc, v_desc, v, out, log, counts, valid, pos, decay, key_decay,
         t, cap, decay.shape[1], scale, h, hk, counts.shape[-1], decay.shape[-1],
         (pos.stride(0), position_stride), decay.stride(), key_decay.stride(), valid.stride(),
         bq, bk, d, num_warps=4,

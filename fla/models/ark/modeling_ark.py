@@ -16,9 +16,8 @@ from transformers.utils import logging
 
 from fla.layers.ark import Ark
 from fla.models.ark.configuration_ark import ArkConfig
-from fla.ops.ark.attention import enable_eager_cuda_launchers
 from fla.models.ark.ark_cache import StaticArkCache
-from fla.models.ark.ark_aux_loss import AuxLossForward
+from fla.models.ark.ark_aux_loss import aggregate_aux_losses, can_batch_aux
 from fla.modules import FusedCrossEntropyLoss, FusedLinearCrossEntropyLoss
 from fla.modules import GatedMLP as GLAMLP
 from fla.modules import RMSNorm
@@ -27,11 +26,9 @@ from fla.modules.l2warp import l2_warp
 
 try:
     from torch.distributed.tensor import DTensor
-    from torch.distributed.device_mesh import DeviceMesh
     from torch.distributed._tensor.placement_types import Placement, Replicate
 except (ImportError, AttributeError):
     DTensor = None
-    DeviceMesh = None
     Placement = None
     Replicate = None
 
@@ -132,7 +129,6 @@ class ArkBlock(nn.Module):
             intermediate_size=config.intermediate_size,
             hidden_act=config.hidden_act,
             fuse_swiglu=config.fuse_swiglu,
-            fp32_projection_gradients=True,
         )
 
     def forward(
@@ -145,6 +141,7 @@ class ArkBlock(nn.Module):
         aux_idx_all: Optional[torch.Tensor] = None,
         norm_workspace=None,
         prefill_q_pos_start: Optional[torch.Tensor] = None,
+        aux_batch=None,
         **kwargs: Unpack[Dict]
     ) -> ArkBlockOutput:
         residual = hidden_states
@@ -161,6 +158,7 @@ class ArkBlock(nn.Module):
             aux_idx_all=aux_idx_all,
             norm_workspace=norm_workspace,
             prefill_q_pos_start=prefill_q_pos_start,
+            aux_batch=aux_batch,
             **kwargs
         )
 
@@ -492,12 +490,20 @@ class ArkModel(ArkPreTrainedModel):
 
         all_hidden_states = () if output_hidden_states else None
         all_attns = () if output_attentions else None
-        aux_loss = AuxLossForward(
-            self, hidden_states, attention_mask=attention_mask, use_cache=use_cache,
-            output_attentions=output_attentions,
-        )
-        aux_idx_all = aux_loss.sampled_queries
-        aux_layer_kwargs = aux_loss.layer_kwargs
+        aux_outputs = []
+        aux_batch = None
+        aux_idx_all = None
+        if self.training and attention_mask is None:
+            aux_idx_all = torch.randint(
+                0, hidden_states.shape[1],
+                (len(self.layers), hidden_states.shape[0], self.config.num_aux_queries),
+                device=hidden_states.device,
+            )
+
+            tokens = hidden_states.shape[0] * hidden_states.shape[1]
+            if not use_cache and not output_attentions and can_batch_aux(self, tokens):
+                aux_batch = []
+                kwargs["aux_batch"] = aux_batch
 
         is_decode = bool(use_cache and past_key_values.has_prefill)
         # Immutable, per-forward offsets: routes and packed indices stay local
@@ -506,57 +512,51 @@ class ArkModel(ArkPreTrainedModel):
             (hidden_states.shape[0],),
             device=hidden_states.device, dtype=torch.int32,
         )
-        with enable_eager_cuda_launchers(
-            hidden_states,
-            self.config,
-            training=self.training,
-            use_cache=use_cache,
-            output_attentions=output_attentions,
-            gradient_checkpointing=self.gradient_checkpointing,
-        ):
-            for layer in self.layers:
-                if output_hidden_states:
-                    all_hidden_states += (hidden_states,)
+        for layer in self.layers:
+            if output_hidden_states:
+                all_hidden_states += (hidden_states,)
 
-                if self.gradient_checkpointing and self.training:
-                    # Reentrant checkpoint returns a plain tuple; restore field names.
-                    layer_outputs = ArkBlockOutput(*self._gradient_checkpointing_func(
-                        layer.__call__,
-                        hidden_states,
-                        attention_mask,
-                        past_key_values,
-                        use_cache,
-                        output_attentions,
-                        aux_idx_all,
-                        None,  # Training keeps independently saved norm statistics.
-                        prefill_q_pos_start,
-                        **kwargs
-                    ))
-                else:
-                    layer_outputs = layer(
-                        hidden_states,
-                        attention_mask=attention_mask,
-                        past_key_values=past_key_values,
-                        use_cache=use_cache,
-                        output_attentions=output_attentions,
-                        aux_idx_all=aux_idx_all,
-                        norm_workspace=norm_workspace,
-                        prefill_q_pos_start=prefill_q_pos_start,
-                        **aux_layer_kwargs,
-                        **kwargs
-                    )
-                hidden_states = layer_outputs.hidden_states
-                past_key_values = layer_outputs.past_key_values
+            if self.gradient_checkpointing and self.training:
+                # Reentrant checkpoint returns a plain tuple; restore field names.
+                layer_outputs = ArkBlockOutput(*self._gradient_checkpointing_func(
+                    layer.__call__,
+                    hidden_states,
+                    attention_mask,
+                    past_key_values,
+                    use_cache,
+                    output_attentions,
+                    aux_idx_all,
+                    None,  # Training keeps independently saved norm statistics.
+                    prefill_q_pos_start,
+                    **kwargs
+                ))
+            else:
+                layer_outputs = layer(
+                    hidden_states,
+                    attention_mask=attention_mask,
+                    past_key_values=past_key_values,
+                    use_cache=use_cache,
+                    output_attentions=output_attentions,
+                    aux_idx_all=aux_idx_all,
+                    norm_workspace=norm_workspace,
+                    prefill_q_pos_start=prefill_q_pos_start,
+                    **kwargs
+                )
+            hidden_states = layer_outputs.hidden_states
+            past_key_values = layer_outputs.past_key_values
 
-                aux_loss.record(layer_outputs)
-                if output_attentions:
-                    all_attns += (layer_outputs.attentions,)
+            if layer_outputs.alignment is not None:
+                aux_outputs.append(layer_outputs)
+            if output_attentions:
+                all_attns += (layer_outputs.attentions,)
 
-            accumulated_aux_loss = aux_loss.finish(flush_and_update_lambda=flush_and_update_lambda)
-            hidden_states = (
-                self.norm(hidden_states, workspace=norm_workspace)
-                if self.config.fuse_norm else self.norm(hidden_states)
-            )
+        accumulated_aux_loss = aggregate_aux_losses(
+            self, aux_outputs, flush_and_update_lambda=flush_and_update_lambda, aux_batch=aux_batch,
+        )
+        hidden_states = (
+            self.norm(hidden_states, workspace=norm_workspace)
+            if self.config.fuse_norm else self.norm(hidden_states)
+        )
 
         if use_cache:
             past_key_values.advance(cache_offset)
@@ -732,8 +732,10 @@ class ArkForCausalLM(ArkPreTrainedModel, GenerationMixin):
         fuse_linear_and_cross_entropy = self.config.fuse_cross_entropy and self.training and labels is not None
 
         loss, logits, aux_loss = None, None, None
-        if not fuse_linear_and_cross_entropy or labels is None:
-            logits = self.lm_head(hidden_states if logits_to_keep is None else hidden_states[:, -logits_to_keep:])
+        if not fuse_linear_and_cross_entropy:
+            # Labels supervise the full sequence, even when returning only the last logits.
+            projected = hidden_states if labels is not None or not logits_to_keep else hidden_states[:, -logits_to_keep:]
+            logits = self.lm_head(projected)
         if labels is not None:
             criterion = (
                 self.linear_cross_entropy if fuse_linear_and_cross_entropy
@@ -748,6 +750,8 @@ class ArkForCausalLM(ArkPreTrainedModel, GenerationMixin):
                 scores = logits.float() if logits.dtype in (torch.float16, torch.bfloat16) else logits
                 loss = criterion(scores.view(labels.numel(), -1), labels.view(-1))
                 loss = l2_warp(loss, logits) if self.config.use_l2warp else loss
+                if logits_to_keep:
+                    logits = logits[:, -logits_to_keep:].contiguous()
 
             # Get aggregated auxiliary loss from the decoder (separate from main loss).
             if accumulated_aux_loss is not None:

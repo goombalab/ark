@@ -20,6 +20,7 @@ from triton.language.extra import libdevice
 
 from fla.ops.ark.state import LogArkState
 from fla.utils import host_cdiv
+from .chunk_summary import chunk_log_state_fwd_kernel_summary
 from .prefill_types import PrefillResult, PrefillWorkspaces
 from .validation import _validate_log_feature_inputs
 
@@ -146,143 +147,10 @@ def _log1p_from_probability(weight, probability):
 
 
 @triton.jit(do_not_specialize=["T"])
-def chunk_log_state_fwd_kernel_h(
-    local_mean,
-    local_log_mass,
-    chunk_decay,
-    boundary_mean,
-    boundary_log_mass,
-    final_mean,
-    final_log_mass,
-    canonical_flag,
-    T,
-    H: tl.constexpr,
-    D: tl.constexpr,
-    V: tl.constexpr,
-    BT: tl.constexpr,
-    BV: tl.constexpr,
-):
-    """Compose chunk summaries; final state exports are optional."""
-
-    feature, i_v, i_bh = (
-        tl.program_id(0),
-        tl.program_id(1),
-        tl.program_id(2),
-    )
-    i_b = i_bh // H
-    i_h = i_bh % H
-    chunks = tl.cdiv(T, BT)
-    lane = i_v * BV + tl.arange(0, BV)
-    lane_present = lane < V
-    scalar_lane = tl.arange(0, 1)
-
-    state_mean = tl.zeros((BV,), dtype=tl.float32)
-    state_log = tl.full((1,), -float("inf"), dtype=tl.float32)
-    if canonical_flag is not None:
-        canonical = tl.full((BV,), True, tl.int1)
-
-    for i_chunk in range(0, chunks):
-        state_row = (((i_b * chunks + i_chunk) * H + i_h) * D + feature).to(tl.int64)
-        state_offset = state_row * V + lane
-        tl.store(
-            boundary_mean + state_offset,
-            state_mean,
-            mask=lane_present,
-        )
-        if i_v == 0:
-            tl.store(
-                boundary_log_mass + state_row + scalar_lane,
-                state_log,
-            )
-
-        local_mean_value = tl.load(
-            local_mean + state_offset,
-            mask=lane_present,
-            other=0.0,
-        ).to(tl.float32)
-        local_log = tl.load(local_log_mass + state_row + scalar_lane).to(tl.float32)
-        if canonical_flag is not None:
-            canonical &= (local_log == local_log) & (local_log != float("inf"))
-            canonical &= (
-                (local_log != -float("inf")) | (local_mean_value == 0.0) | ~lane_present
-            )
-        local_present = (local_log > -float("inf")) & (local_log < float("inf"))
-        decay = tl.load(chunk_decay + (i_b * chunks + i_chunk) * H + i_h).to(tl.float32)
-        decay_is_finite = (decay > -float("inf")) & (decay < float("inf"))
-        state_present = (state_log > -float("inf")) & (state_log < float("inf"))
-        old_present = state_present & decay_is_finite
-        old_log = tl.where(old_present, state_log + decay, -float("inf"))
-
-        both = old_present & local_present
-        maximum = tl.maximum(old_log, local_log)
-        safe_maximum = tl.where(both, maximum, 0.0)
-        old_is_maximum = old_log >= local_log
-        smaller = tl.minimum(old_log, local_log)
-        small_weight = tl.where(
-            both,
-            libdevice.exp(smaller - safe_maximum),
-            0.0,
-        )
-        denominator = 1.0 + small_weight
-        # The denominator and its reciprocal are normal even for empty merges.
-        reciprocal = tl.inline_asm_elementwise(
-            "rcp.approx.ftz.f32 $0, $1;", constraints="=f,f",
-            args=[denominator], dtype=tl.float32, is_pure=True, pack=1,
-        )
-        reciprocal = tl.fma(reciprocal, tl.fma(-denominator, reciprocal, 1.0), reciprocal)
-        small_probability = small_weight * reciprocal
-        dominant_mean = tl.where(old_is_maximum, state_mean, local_mean_value)
-        other_mean = tl.where(old_is_maximum, local_mean_value, state_mean)
-        merged_mean = dominant_mean + small_probability * (other_mean - dominant_mean)
-        merged_log = safe_maximum + _log1p_from_probability(small_weight, small_probability)
-
-        merged_mean = tl.where(
-            old_present & ~local_present,
-            state_mean,
-            merged_mean,
-        )
-        merged_mean = tl.where(
-            local_present & ~old_present,
-            local_mean_value,
-            merged_mean,
-        )
-        present = old_present | local_present
-        state_mean = tl.where(present, merged_mean, 0.0)
-        merged_log = tl.where(
-            old_present & ~local_present,
-            old_log,
-            merged_log,
-        )
-        merged_log = tl.where(
-            local_present & ~old_present,
-            local_log,
-            merged_log,
-        )
-        state_log = tl.where(present, merged_log, -float("inf"))
-        if canonical_flag is not None:
-            canonical &= (state_log == state_log) & (state_log != float("inf"))
-            canonical &= (
-                (state_log != -float("inf")) | (state_mean == 0.0) | ~lane_present
-            )
-
-    if canonical_flag is not None:
-        tl.atomic_min(canonical_flag, 0, mask=(tl.min(canonical.to(tl.int32), 0) == 0))
-    if final_mean is not None:
-        final_offset = (i_bh * D + feature).to(tl.int64) * V + lane
-        tl.store(final_mean + final_offset, state_mean, mask=lane_present)
-    if final_log_mass is not None and i_v == 0:
-        tl.store(
-            final_log_mass + i_bh * D + feature + scalar_lane,
-            state_log,
-        )
-
-
-
-@triton.jit(do_not_specialize=["T"])
 def vector_state_scan_kernel(Mean, Log, Decay, Out, OutLog, Final, FinalLog, Canonical,
                              T, H: tl.constexpr, D: tl.constexpr, V: tl.constexpr,
                              BT: tl.constexpr, BD: tl.constexpr, BV: tl.constexpr,
-                             STAGES: tl.constexpr):
+                             STAGES: tl.constexpr = 1):
     df, vf, bh = tl.program_id(0),tl.program_id(1),tl.program_id(2)
     b,h = bh//H,bh%H
     n = tl.cdiv(T,BT)
@@ -358,7 +226,7 @@ def _validate_prefill_support(q_log, k_log, value):
         raise RuntimeError("log-state matrix prefill requires an NVIDIA SM90 CUDA device")
 
 
-def _summary_schedule(batch, heads, chunks, features, values, chunk_size, hopper, bf16, fuse_decay):
+def _summary_schedule(batch, heads, chunks, features, values, chunk_size, hopper, bf16):
     """Return feature tile, value tile and warps for each summary CTA."""
     if chunk_size >= 128:
         return 64, 64 if values <= 64 else 128, 4
@@ -372,10 +240,8 @@ def _summary_schedule(batch, heads, chunks, features, values, chunk_size, hopper
             return 32 if reuse_panel else 16, 64, 2
         if work >= 64:
             return 16, 64, 4
-    elif work >= 32 or (batch == 1 and heads == 4 and 5 <= chunks <= 8):
-        # D128 amortizes wider tiles earlier. Fusing decay further reduces
-        # the number of CTAs needed to reuse each value panel.
-        if work >= 512 or (fuse_decay and work >= 128):
+    elif work >= 32:
+        if work >= 512:
             return 32, 128, 4
         return 16, 64, 2
     return 16, 32, 2 if reuse_panel else 4
@@ -399,7 +265,6 @@ def chunk_log_state_gla_fwd(
     return_mean: bool = True,
     output_final_state: bool = True,
     chunk_size: int = _CHUNK_SIZE,
-    allow_fused_decay: bool = True,
     blended_out: torch.Tensor | None = None,
 ) -> PrefillResult:
     """Run max-shifted prefill; optionally produce the normalized branch blend.
@@ -503,26 +368,12 @@ def chunk_log_state_gla_fwd(
     route = route.to(torch.bool).contiguous()
     chunks = T // chunk_size
     hopper = _readout_sm_budget(q_log.device.index) > 0
-    # The paired short Hopper measurements use the 400M and 2B BF16
-    # geometries through batch eight. Share eligibility across both schedules.
-    fuse_decay = (
-        allow_fused_decay and hopper and D == V and (D, HQ) in ((64, 16), (128, 20)) and HS == 4
-        and B <= 8 and T <= 512 and value.dtype == torch.bfloat16
-    )
     bf16_logs = q_log.dtype == k_log.dtype == torch.bfloat16
-    prepared_suffix = torch.empty_like(raw_gate) if bf16_logs and not fuse_decay else None
+    prepared_suffix = torch.empty_like(raw_gate) if bf16_logs else None
     prepared_active = torch.empty_like(route) if prepared_suffix is not None else None
-    if fuse_decay:
-        decay_prefix = torch.empty_like(raw_gate, dtype=torch.float32)
-        decay_epoch = torch.empty_like(raw_gate, dtype=torch.int64)
-        chunk_decay = torch.empty((B, chunks, HS), device=raw_gate.device, dtype=torch.float32)
-    elif prepared_suffix is not None:
-        decay_prefix, decay_epoch, chunk_decay = _chunk_log_state_fwd_decay(
-            raw_gate, chunk_size=chunk_size,
-            suffix=prepared_suffix, route=route, active=prepared_active,
-        )
-    else:
-        decay_prefix, decay_epoch, chunk_decay = _chunk_log_state_fwd_decay(raw_gate, chunk_size=chunk_size)
+    decay_prefix, decay_epoch, chunk_decay = _chunk_log_state_fwd_decay(
+        raw_gate, chunk_size=chunk_size, suffix=prepared_suffix, route=route, active=prepared_active,
+    )
     local_mean = torch.empty(
         (B, chunks, HS, D, V),
         device=q_log.device,
@@ -547,10 +398,8 @@ def chunk_log_state_gla_fwd(
     ) if output_final_state else None
 
     BD_SUMMARY, BV_SUMMARY, summary_warps = _summary_schedule(
-        B, HS, chunks, D, V, chunk_size, hopper, bf16_logs and value.dtype == torch.bfloat16, fuse_decay,
+        B, HS, chunks, D, V, chunk_size, hopper, bf16_logs and value.dtype == torch.bfloat16,
     )
-    from .chunk_summary import chunk_log_state_fwd_kernel_summary
-
     value_view = TensorDescriptor.from_tensor(value, [1, chunk_size, 1, BV_SUMMARY])
     summary_view = TensorDescriptor.from_tensor(local_mean, [1, 1, 1, BD_SUMMARY, BV_SUMMARY])
     skip_final = not output_final_state and canonical_flag is None
@@ -559,10 +408,7 @@ def chunk_log_state_gla_fwd(
     ](
         k_log, value, route, decay_epoch, local_mean, local_log_mass, T,
         H=HS, D=D, V=V, BT=chunk_size, BD=BD_SUMMARY, BV=BV_SUMMARY,
-        raw_gate=None, decay_prefix=decay_prefix,
-        RAW_GATE=raw_gate if fuse_decay else None,
-        CHUNK_DECAY=chunk_decay if fuse_decay else None,
-        SummaryGate=raw_gate, PreparedSuffix=prepared_suffix,
+        raw_gate=raw_gate, PreparedSuffix=prepared_suffix,
         PreparedActive=prepared_active,
         ValueView=value_view, SummaryView=summary_view,
         HEADS_CONTIGUOUS=True, RECIP_MODE=2,

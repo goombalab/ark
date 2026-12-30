@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 import torch
 import triton
-from fla.ops.ark.log_state_recurrence.chunk_fwd import chunk_log_state_fwd_kernel_h
+from fla.ops.ark.log_state_recurrence.chunk_fwd import vector_state_scan_kernel
 from fla.ops.ark.log_state_recurrence.chunk_fwd import chunk_log_state_fwd_decay
 from fla.ops.ark.log_state_recurrence.chunk_summary import chunk_log_state_fwd_kernel_summary
 from fla.ops.ark.log_state_recurrence import chunk_fwd as cf
@@ -203,7 +203,7 @@ def _launch_state_kernels(
         raw_gate=raw_gate,
         num_warps=4,
     )
-    chunk_log_state_fwd_kernel_h[
+    vector_state_scan_kernel[
         (D, triton.cdiv(V, 128), B * H)
     ](
         local_mean,
@@ -218,7 +218,7 @@ def _launch_state_kernels(
         H=H,
         D=D,
         V=V,
-        BT=CHUNK_SIZE,
+        BT=CHUNK_SIZE, BD=1,
         BV=128,
         num_warps=4,
     )
@@ -331,10 +331,10 @@ def test_boundary_scan_can_omit_final_state(chunks, value_dim):
         boundary_mean, boundary_log = torch.empty_like(mean), torch.empty_like(mass)
         final_mean = torch.empty(b, h, d, value_dim, device="cuda") if export else None
         final_log = torch.empty(b, h, d, device="cuda") if export else None
-        chunk_log_state_fwd_kernel_h[(d, 1, b * h)](
+        vector_state_scan_kernel[(d, 1, b * h)](
             mean, mass, decay, boundary_mean, boundary_log,
             final_mean, final_log, None, chunks * CHUNK_SIZE,
-            H=h, D=d, V=value_dim, BT=CHUNK_SIZE,
+            H=h, D=d, V=value_dim, BT=CHUNK_SIZE, BD=1,
             BV=triton.next_power_of_2(value_dim), num_warps=4,
         )
         outputs.append((boundary_mean, boundary_log))

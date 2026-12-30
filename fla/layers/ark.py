@@ -292,7 +292,7 @@ class Ark(nn.Module):
         attention_max_elements: Optional[int] = None,
         norm_workspace=None,
         prefill_q_pos_start: Optional[torch.Tensor] = None,
-        aux_loss_state=None,
+        aux_batch=None,
         **kwargs: Unpack[Dict],
     ) -> Tuple[
         torch.Tensor,
@@ -325,18 +325,12 @@ class Ark(nn.Module):
             output_attentions=output_attentions,
             kwargs=kwargs,
         )
-        projected = project_ark(self, hidden_states, is_decode=is_decode)
-        load_output_weights_early = (
-            is_decode
-            and not (self.use_output_gate or self.use_output_norm)
-            and self.o_proj.can_load_weights_early(hidden_states)
-        )
+        projected = project_ark(self, hidden_states)
         result = ark_attention(
             self, hidden_states, projected, is_decode=is_decode,
             layer_state=layer_state, use_cache=use_cache,
             output_attentions=output_attentions, aux_idx_all=aux_idx_all,
-            prefill_q_pos_start=prefill_q_pos_start,
-            aux_loss_state=aux_loss_state, load_output_weights_early=load_output_weights_early,
+            prefill_q_pos_start=prefill_q_pos_start, aux_batch=aux_batch,
         )
         output = result.output
         gate = None
@@ -353,7 +347,7 @@ class Ark(nn.Module):
             output = output * F.silu(gate)
 
         output = output.flatten(-2)
-        output = self.o_proj(output, load_weights_early=load_output_weights_early)["output"]
+        output = self.o_proj(output)["output"]
         return output, result.attentions, past_key_values, result.aux_losses
 
 

@@ -86,9 +86,9 @@ def _log_feature_fp64(value: torch.Tensor, feature_map: str) -> torch.Tensor:
     if feature_map == "exp":
         return value
     if feature_map == "1+elu":
-        # log(1 + ELU(x)) is x below zero and log1p(x) at/above zero.
+        # The linear branch gives the exact derivative 1 at zero, independent of clamp_min.
         return torch.where(
-            value < 0.0,
+            value <= 0.0,
             value,
             torch.log1p(value.clamp_min(0.0)),
         )

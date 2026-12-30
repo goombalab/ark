@@ -67,6 +67,15 @@ def is_hopper_device(device: torch.device) -> bool:
     return _is_hopper_device(device)
 
 
+def use_eager_pdl(device: torch.device) -> bool:
+    """Use Hopper dependent launches outside compiler-traced kernels.
+
+    Inductor treats the inline launch instructions as writes to every input,
+    forcing it to copy views before each kernel.
+    """
+    return not torch.compiler.is_compiling() and is_hopper_device(device)
+
+
 @lru_cache(maxsize=1)
 def check_environments():
     """

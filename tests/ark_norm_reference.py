@@ -27,5 +27,6 @@ def norm_reference(inputs, modules, *, fp64=False, log_features=False, fp32_firs
         output_dtype = work.dtype if fp64 or (fp32_first_two and i < 2) else x.dtype
         ys.append(y.to(output_dtype))
     if log_features:
-        ys += [torch.where(y >= 0, torch.log1p(y.clamp_min(0)), y) for y in ys[:2]]
+        # At zero the derivative is 1. Avoid differentiating clamp_min at its boundary.
+        ys += [torch.where(y > 0, torch.log1p(y.clamp_min(0)), y) for y in ys[:2]]
     return tuple(ys), (*xs, *ws, *(b for b in bs if b is not None))

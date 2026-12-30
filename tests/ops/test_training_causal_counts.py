@@ -1,6 +1,7 @@
 """Non-cache packing exposes the same frontiers as generic attention search."""
 import pytest
 import torch
+from tests.ops.ark_packing_reference import pack_reference
 from fla.ops.ark.packed_forgetting_attention.pack_kv import compress_kv
 from fla.ops.ark.packed_forgetting_attention.packed_causal import packed_causal_attention
 
@@ -9,8 +10,8 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason='CUDA requ
 @pytest.mark.parametrize('length', [0, 1, 65, 513])
 @pytest.mark.parametrize('pattern', ['empty', 'full', 'uniform', 'skew'])
 @pytest.mark.parametrize('fused', [False, True])
-def test_training_causal_counts_match_search_reference(length, pattern, fused, monkeypatch):
-    monkeypatch.setattr('fla.ops.ark.packed_forgetting_attention.pack_kv._can_fuse_pack', lambda *tensors: fused)
+def test_training_causal_counts_match_search_reference(length, pattern, fused):
+    pack = compress_kv if fused else pack_reference
     torch.manual_seed(37)
     k=torch.randn(2,length,2,32,device='cuda',requires_grad=True)
     v=torch.randn_like(k,requires_grad=True)
@@ -18,11 +19,11 @@ def test_training_causal_counts_match_search_reference(length, pattern, fused, m
     if pattern=='empty':mask[:]=False
     if pattern=='full':mask[:]=True
     if pattern=='skew':mask[:,:,0]=False;mask[:,:,1]=True
-    result=compress_kv(k,v,mask,return_causal_counts=True)
+    result=pack(k,v,mask,return_causal_counts=True)
     torch.testing.assert_close(result[4],mask.cumsum(1,dtype=torch.int32),rtol=0,atol=0)
     assert not result[4].requires_grad
     if length:
-        reference=compress_kv(k,v,mask)
+        reference=pack(k,v,mask)
         for a,b in zip(result,reference):torch.testing.assert_close(a,b,rtol=0,atol=0)
         g=[torch.randn_like(k),torch.randn_like(v)]
         actual=torch.autograd.grad(result[:2],(k,v),g,retain_graph=True)

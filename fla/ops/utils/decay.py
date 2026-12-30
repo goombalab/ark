@@ -11,7 +11,6 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from fla.ops.utils import eager_cuda_launchers
 from fla.ops.utils.op import logsigmoid_triton, scaled_logsigmoid_grad_tile
 from fla.utils import is_hopper_device
 
@@ -163,7 +162,6 @@ _decay_parameter_sum.register_autograd(_decay_sum_backward, setup_context=_decay
 
 class _Decay(torch.autograd.Function):
     @staticmethod
-    @eager_cuda_launchers.autograd_forward(attributes=("clamp_min", "div", "storage_rounding"), materialize=False)
     def forward(ctx, x, div, storage_rounding, clamp_min, prefix, a_log, dt_bias):
         ctx.save_for_backward(x, a_log, dt_bias)
         ctx.clamp_min = clamp_min

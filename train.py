@@ -67,10 +67,10 @@ def add_ark_metric_args(parser) -> None:
         )
 
 
-def use_ark_ddp(model, dims, config):
+def use_accumulating_ddp(dims, config):
+    """Defer gradient synchronization until the last microbatch in plain eager DDP."""
     return (
-        getattr(getattr(model, "config", None), "model_type", None) == "ark"
-        and dims.dp_replicate_enabled and not dims.dp_shard_enabled
+        dims.dp_replicate_enabled and not dims.dp_shard_enabled
         and not dims.tp_enabled and not dims.cp_enabled and not dims.pp_enabled
         and config.activation_checkpoint.mode == "none" and not config.training.compile
         and config.training.gradient_accumulation_steps > 1
@@ -78,7 +78,7 @@ def use_ark_ddp(model, dims, config):
 
 
 def parallelize(model, world_mesh, parallel_dims, job_config):
-    if use_ark_ddp(model, parallel_dims, job_config):
+    if use_accumulating_ddp(parallel_dims, job_config):
         from torch.distributed._composable.replicate import replicate
         replicate(model, device_mesh=world_mesh, bucket_cap_mb=64, gradient_as_bucket_view=True)
     else:
@@ -326,7 +326,7 @@ def main(job_config: JobConfig):
 
         model_parts = [model]
 
-    sync_last = use_ark_ddp(model_parts[0], parallel_dims, job_config)
+    sync_last = use_accumulating_ddp(parallel_dims, job_config)
     configure_ark_metrics(model_parts, job_config.metrics)
 
     device_mem_stats = device_memory_monitor.get_peak_stats()

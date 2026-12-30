@@ -22,7 +22,9 @@ def test_source_overlap_snapshot(monkeypatch, shift, empty, grads, dtype):
     def forbidden(*args, **kwargs):
         raise AssertionError("Input/output overlap must not select eager packing")
 
-    monkeypatch.setattr(mod, "_compress_kv_eager", forbidden)
+    monkeypatch.setattr(torch.Tensor, "cumsum", forbidden)
+    monkeypatch.setattr(torch.Tensor, "scatter_reduce_", forbidden)
+    monkeypatch.setattr(torch.Tensor, "gather", forbidden)
     torch.manual_seed(51)
     original = torch.randn(2, 66, 3, 7, device="cuda", dtype=dtype)
     mask = torch.rand(2, 65, 3, device="cuda") > 0.4
@@ -60,7 +62,9 @@ def test_cross_input_overlap_graph_replay(monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError("unexpected eager packing")
 
-    monkeypatch.setattr(mod, "_compress_kv_eager", forbidden)
+    monkeypatch.setattr(torch.Tensor, "cumsum", forbidden)
+    monkeypatch.setattr(torch.Tensor, "scatter_reduce_", forbidden)
+    monkeypatch.setattr(torch.Tensor, "gather", forbidden)
     k = torch.randn(1, 513, 2, 17, device="cuda")
     v = torch.randn_like(k)
     saved_k, saved_v = k.clone(), v.clone()
@@ -259,3 +263,19 @@ def test_proven_empty_compile_and_external_replay():
         torch.cuda.synchronize()
         for got, want in zip(outputs, reference(*inputs, capacity)):
             torch.testing.assert_close(got.cpu(), want, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("grad", [False, True])
+@pytest.mark.parametrize("internal", [False, True])
+def test_conflicting_packing_destinations_rejected_before_write(grad, internal):
+    k = torch.ones(1, 17, 2, 7, device="cuda", requires_grad=grad)
+    mask = torch.ones(k.shape[:3], device="cuda", dtype=torch.bool)
+    ko = torch.full_like(k, 7)
+    vo = ko.clone()[:, :1].expand_as(ko) if internal else ko
+    idx = torch.full_like(mask, 7, dtype=torch.long)
+    counts = torch.full((1, 2), 7, device="cuda", dtype=torch.int32)
+    with torch.set_grad_enabled(grad), pytest.raises(ValueError, match="disjoint"):
+        compress_kv_into(k, k, mask, ko, vo, idx, counts)
+    for x in (ko, vo, idx, counts):
+        assert (x == 7).all()

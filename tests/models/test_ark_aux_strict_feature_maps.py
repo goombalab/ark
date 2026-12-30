@@ -344,7 +344,7 @@ def _log_feature(preactivation: torch.Tensor, feature_map: str) -> torch.Tensor:
         return preactivation
     if feature_map == "1+elu":
         return torch.where(
-            preactivation >= 0.0,
+            preactivation > 0.0,
             torch.log1p(preactivation.clamp_min(0.0)),
             preactivation,
         )

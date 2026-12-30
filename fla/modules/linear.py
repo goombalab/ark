@@ -5,12 +5,11 @@ owns storage prepared at construction or explicit conversion/loading; training
 uses temporary casts and inference reads that allocation.
 Model-specific selection, attention layouts and features belong to callers.
 """
-import ctypes
 import linecache
 from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Literal, NamedTuple
+from typing import NamedTuple
 
 import torch
 import torch.nn as nn
@@ -21,26 +20,9 @@ from torch.utils._python_dispatch import is_in_torch_dispatch_mode
 import triton
 import triton.language as tl
 
-from triton.experimental import gluon
-from triton.experimental.gluon import language as gl
-
-try:
-    from triton.experimental.gluon.language.nvidia.ampere import async_copy, mma_v2
-except ImportError:
-    async_copy = mma_v2 = None
-
-try:
-    from triton.experimental.gluon.language.nvidia.hopper import mbarrier, tma, warpgroup_mma
-    from triton.experimental.gluon.nvidia.hopper import TensorDescriptor
-except ImportError:
-    # Triton builds without these primitives still support ordinary Linear.
-    mbarrier = tma = warpgroup_mma = TensorDescriptor = None
-
-from fla.debug_utils import debug_enabled
-from fla.ops.utils import eager_cuda_launchers
 from fla.ops.utils.matmul import matmul_fp32_bf16, matmul_tile
 from fla.ops.utils.pack import pack_tensors_kernel
-from fla.utils import host_cdiv, is_hopper_device
+from fla.utils import host_cdiv, is_hopper_device, use_eager_pdl
 
 
 # %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
@@ -51,20 +33,6 @@ class PackedLinearOperands(NamedTuple):
     weight: torch.Tensor
     bias: torch.Tensor | None
     widths: tuple[int, ...]
-
-
-class LinearOverlap(NamedTuple):
-    """Launch settings for a small BF16 inference projection.
-
-    TMA consumes a programmatic release from the producer. Staged loading
-    can attach an early edge during graph capture.
-    """
-
-    method: Literal["staged", "tma"]
-    columns: int = 64
-    stages: int = 0
-    early_panels: int = 0
-    interleave_groups: int = 1
 
 
 @dataclass(frozen=True, eq=False)
@@ -286,8 +254,7 @@ class Linear(nn.Module):
         # Parameter identity and layout change only at this owner's explicit
         # storage lifecycle boundaries. Keep the immutable execution metadata
         # here rather than rebuilding it for every differentiable forward.
-        self._execution_parameters = []
-        self._execution_layouts = []
+        self._execution = []
         for amp in (False, True):
             names = self._training_names if amp else self.names
             modules = tuple(self.get_submodule(name) for name in names)
@@ -297,12 +264,12 @@ class Linear(nn.Module):
                 bias_ids.append(None if module.bias is None else len(params))
                 if module.bias is not None:
                     params.append(module.bias)
-            self._execution_parameters.append(tuple(params))
-            self._execution_layouts.append(PackedProjectionLayout(
+            layout = PackedProjectionLayout(
                 self._training_widths if amp else self.widths,
                 self._training_pads if amp else self.widths,
                 tuple(bias_ids), None, amp and self._fp32_output is not None,
-            ))
+            )
+            self._execution.append((tuple(params), layout))
 
         # Read-only view of existing storage, rebuilt only by its owner.
         inference_weight = self._packed_weight
@@ -352,191 +319,129 @@ class Linear(nn.Module):
                 break
             offset += width
 
-    def supports_weight_overlap(self, x, overlap_weights: LinearOverlap):
-        """Check whether the next call can use the selected inference schedule."""
-        if (
-            self.training or torch.is_grad_enabled() or torch.is_autocast_enabled("cuda")
-            or debug_enabled() or not x.is_cuda or x.dtype != torch.bfloat16 or x.ndim != 3 or x.shape[1] != 1
-            or not 0 < x.shape[0] <= 16 or not x.is_contiguous()
-            or not is_hopper_device(x.device)
-            or not self.pack or self.lora_features or "forward" in self.__dict__
-            or self._forward_hooks or self._forward_pre_hooks or self._backward_hooks or self._backward_pre_hooks
-            or not self._has_prepared_parameters() or not _can_bypass_module_calls(tuple(self.modules())[1:])
-        ):
-            return False
-        weight, bias, widths = self._inference_operands
-        k = x.shape[-1]
-        width = host_cdiv(sum(widths), 8) * 8
-        if (
-            weight.dtype != x.dtype or weight.device != x.device or not weight.is_contiguous()
-            or weight.shape[0] < width or weight.shape[1] != k
-            or torch.overrides.has_torch_function((x, weight) if bias is None else (x, weight, bias))
-            or is_in_torch_dispatch_mode(include_infra_modes=False)
-        ):
-            return False
-        method = overlap_weights.method
-        tile_rows = 8 if x.shape[0] <= 8 else 16
-        if method == "tma":
-            return (
-                warpgroup_mma is not None and bias is None and len(widths) == 1 and widths[0] == weight.shape[0]
-                and overlap_weights.columns in (32, 64) and overlap_weights.interleave_groups >= 1
-                and width % (overlap_weights.columns * overlap_weights.interleave_groups) == 0
-                and k % 256 == 0 and 1 <= overlap_weights.stages <= k // 256
-                and 0 <= overlap_weights.early_panels <= overlap_weights.stages
-                and overlap_weights.stages * (64 + tile_rows) * 512 <= 229376
-            )
-        if method != "staged" or mma_v2 is None:
-            return False
-        if (torch.compiler.is_compiling() or torch.cuda.current_device() != x.device.index
-                or not torch.cuda.is_current_stream_capturing() or x.storage_offset() % 8 or k % 512):
-            return False
-        return (
-            k >= 1024
-            and bias is not None and bias.dtype == x.dtype and bias.device == x.device
-            and bias.is_contiguous() and bias.numel() >= width
-        )
-
-    def _early_weight_load_config(self) -> LinearOverlap:
-        columns = 64 if self.output_width % 64 == 0 else 32
-        stages = min(4, self.in_features // 256)
-        return LinearOverlap("tma", columns=columns, stages=stages, early_panels=min(3, stages))
-
-    def can_load_weights_early(self, x) -> bool:
-        """Check eligibility before the producer decides whether to signal early."""
-        return self.supports_weight_overlap(x, self._early_weight_load_config())
-
-    def forward(
-        self, x, *, contiguous_outputs=(), detach_input=None,
-        overlap_weights: LinearOverlap | None = None, load_weights_early: bool = False,
-    ):
-        if load_weights_early:
-            overlap_weights = self._early_weight_load_config()
-        if (overlap_weights is not None and detach_input is None
-                and self.supports_weight_overlap(x, overlap_weights)):
-            operands = self._inference_operands
-            result = _linear_weight_overlap(x, operands, overlap_weights)
-            if result is not None:
-                outputs = split_packed_outputs(
-                    result[..., :sum(operands.widths)], operands.widths,
-                    tuple(self.names.index(name) for name in contiguous_outputs),
-                )
-                return dict(zip(self.names, outputs, strict=True))
-
+    def _forward_native(self, x, amp, detach_input):
+        """Preserve native module calls and the declared FP32 output boundary."""
+        storage_dtype = self.storage_dtype
         fp32_output = self._fp32_output
+        outputs = {}
+        for name in self.base_names:
+            module = self._modules[name]
+            operand = x.detach() if name == detach_input else x
+            if amp and name == fp32_output:
+                # This declaration requests FP32 arithmetic, not a BF16
+                # result cast after native autocast has rounded it.
+                with torch.autocast("cuda", enabled=False):
+                    outputs[name] = module(operand.float())
+            elif (self.specifications[name].bias and operand.ndim == 3
+                  and operand.is_cuda and not operand.is_contiguous()
+                  and operand.stride(-1) == 1
+                  and (operand.shape[0] == 1 or operand.shape[1] == 1
+                       or operand.stride(0) == operand.shape[1] * operand.stride(1))
+                  and (amp or (storage_dtype == operand.dtype == torch.bfloat16
+                               and not torch.is_autocast_enabled("cuda")))):
+                # A packed row view can feed native addmm directly. Native
+                # linear on a strided 3D operand otherwise rounds its dot
+                # product before adding bias. Retain the contiguous native
+                # projection's bias epilogue and sole BF16 output rounding.
+                if (not self.requires_contiguous_input and type(module) is nn.Linear
+                        and module.bias is not None
+                        and not torch.overrides.has_torch_function((operand, module.weight, module.bias))):
+                    matrix = operand.view(-1, operand.shape[-1])
+                    if is_in_torch_dispatch_mode(include_infra_modes=False):
+                        # Keep the contraction visible to user dispatch modes.
+                        result = torch.addmm(module.bias, matrix, module.weight.t())
+                    else:
+                        result = F.linear(matrix, module.weight, module.bias)
+                    outputs[name] = result.view(*operand.shape[:-1], result.shape[-1])
+                else:
+                    # Preserve 3D child calls, hooks and replacement results.
+                    outputs[name] = module(operand)
+            else:
+                outputs[name] = module(operand)
+        for name, base in self.lora_bases.items():
+            operand = x.detach() if name == detach_input else x
+            outputs[name] = outputs[base] + self._modules[name](operand)
+        return ({name: outputs[name] for name in self.output_names}
+                if self.lora_bases else outputs)
+
+    def _forward_packed(self, x, amp, detach_input, contiguous_outputs):
+        names = self._training_names if amp else self.names
+        packed = None if amp else self._inference_operands
+        params, layout = (), None
+        # BF16 inference already owns its operands. Backward layout and
+        # parameter lists are needed only by differentiable or AMP execution.
+        if amp or torch.is_grad_enabled():
+            params, layout = self._execution[1 if amp else 0]
+            if detach_input is not None:
+                layout = layout._replace(detach_index=names.index(detach_input))
+            # Aligned, unbiased training groups already own the required layout.
+            if amp and not self.bias_names and names == self.names and layout.pads == self.widths:
+                packed = PackedLinearOperands(self._packed_weight, None, layout.widths)
+        outputs = project_packed_linear(
+            x, params, layout, packed=packed,
+            materialize_indices=tuple(names.index(name) for name in contiguous_outputs),
+        )
+        return dict(zip(names, outputs))
+
+    def _forward_live(self, x, amp, detach_input, hooked):
+        """Read live children when hooks, aliases or replacements own execution."""
+        fp32_output = self._fp32_output
+        outputs = {}
+        remaining = self.names
+        modules = self._modules if not self.lora_features else {
+            name + ".0" if name in self.lora_features else name:
+            module[0] if name in self.lora_features else module
+            for name, module in self.named_children()
+        }
+        if not hooked:
+            unbiased = tuple(
+                name for name in remaining
+                if name != detach_input and not (amp and name == fp32_output)
+                and modules[name].bias is None
+            )
+            if unbiased:
+                outputs.update(zip(unbiased, project_linear(
+                    tuple(modules[name] for name in unbiased), x,
+                    prepared_input=x.to(torch.bfloat16) if amp else None,
+                )))
+            remaining = tuple(name for name in remaining if name not in outputs)
+        for name in remaining:
+            if hooked and name.endswith(".0") and name[:-2] in self.lora_features:
+                # Preserve the sequence and child hooks with one complete
+                # sequence call instead of separately invoking its stages.
+                outputs[name[:-2]] = self.get_submodule(name[:-2])(x)
+            else:
+                outputs[name] = project_linear(
+                    modules[name], x.detach() if name == detach_input else x,
+                    output_fp32=amp and name == fp32_output,
+                )
+        return outputs
+
+    def forward(self, x, *, contiguous_outputs=(), detach_input=None):
         storage_dtype = self.storage_dtype
         amp = (storage_dtype == torch.float32 and x.is_cuda
                and torch.is_autocast_enabled("cuda")
                and torch.get_autocast_dtype("cuda") == torch.bfloat16)
         if not self.pack:
-            outputs = {}
-            for name in self.base_names:
-                module = self._modules[name]
-                operand = x.detach() if name == detach_input else x
-                if amp and name == fp32_output:
-                    # This declaration requests FP32 arithmetic, not a BF16
-                    # result cast after native autocast has rounded it.
-                    with torch.autocast("cuda", enabled=False):
-                        outputs[name] = module(operand.float())
-                elif (self.specifications[name].bias and operand.ndim == 3
-                      and operand.is_cuda and not operand.is_contiguous()
-                      and operand.stride(-1) == 1
-                      and (operand.shape[0] == 1 or operand.shape[1] == 1
-                           or operand.stride(0) == operand.shape[1] * operand.stride(1))
-                      and (amp or (storage_dtype == operand.dtype == torch.bfloat16
-                                   and not torch.is_autocast_enabled("cuda")))):
-                    # A packed row view can feed native addmm directly. Native
-                    # linear on a strided 3D operand otherwise rounds its dot
-                    # product before adding bias. Retain the contiguous native
-                    # projection's bias epilogue and sole BF16 output rounding.
-                    if (not self.requires_contiguous_input and type(module) is nn.Linear
-                            and module.bias is not None
-                            and not torch.overrides.has_torch_function((operand, module.weight, module.bias))):
-                        matrix = operand.view(-1, operand.shape[-1])
-                        if is_in_torch_dispatch_mode(include_infra_modes=False):
-                            # Keep the contraction visible to user dispatch modes.
-                            result = torch.addmm(module.bias, matrix, module.weight.t())
-                        else:
-                            result = F.linear(matrix, module.weight, module.bias)
-                        outputs[name] = result.view(*operand.shape[:-1], result.shape[-1])
-                    else:
-                        # Preserve 3D child calls, hooks and replacement results.
-                        outputs[name] = module(operand)
-                else:
-                    outputs[name] = module(operand)
-            for name, base in self.lora_bases.items():
-                operand = x.detach() if name == detach_input else x
-                outputs[name] = outputs[base] + self._modules[name](operand)
-            return ({name: outputs[name] for name in self.output_names}
-                    if self.lora_bases else outputs)
-        # Main's BF16 training calls preserve each module's rounding and
-        # input-gradient accumulation; production FP32 AMP stays packed.
+            return self._forward_native(x, amp, detach_input)
         bf16 = (not self.training and storage_dtype == x.dtype == torch.bfloat16
                 and x.is_cuda and not torch.is_autocast_enabled("cuda"))
-        # Ordinary base calls check their own hooks in project_linear. Only
-        # packed execution and complete LoRA sequences bypass those calls.
-        # The owner's own hooks still run through its normal Module invocation.
-        # Flat groups can inspect their live children directly. Recurse if
-        # LoRA or a subsequently attached child introduces descendants.
         inspected = self._modules.values()
         if any(module is not None and module._modules for module in inspected):
             inspected = (module for module in self.modules() if module is not self)
         hooked = not _can_bypass_module_calls(inspected)
-        if (not hooked and x.ndim == 3 and x.numel() and (amp or bf16)
-                and is_hopper_device(x.device) and self._has_prepared_parameters()):
-            names = self._training_names if amp else self.names
-            widths = self._training_widths if amp else self.widths
-            packed = None if amp else self._inference_operands
-            params, layout = (), None
-            # BF16 inference already owns its operands. Backward layout and
-            # parameter lists are needed only by differentiable or AMP execution.
-            if amp or torch.is_grad_enabled():
-                params = self._execution_parameters[1 if amp else 0]
-                layout = self._execution_layouts[1 if amp else 0]
-                if detach_input is not None:
-                    layout = layout._replace(detach_index=names.index(detach_input))
-                # Aligned, unbiased training groups already own the required layout.
-                if amp and not self.bias_names and names == self.names and layout.pads == self.widths:
-                    packed = PackedLinearOperands(self._packed_weight, None, widths)
-            outputs = project_packed_linear(
-                x, params, layout, packed=packed,
-                materialize_indices=tuple(names.index(name) for name in contiguous_outputs),
-            )
+        # LoRA reads its live up-projection weights. Only the packed base
+        # projection depends on the original parameter storage.
+        grouped = (not hooked and x.ndim == 3 and x.numel() > 0 and (amp or bf16)
+                   and is_hopper_device(x.device))
+        if grouped and self._has_prepared_parameters():
+            outputs = self._forward_packed(x, amp, detach_input, contiguous_outputs)
+            if not self.lora_bases:
+                return outputs
         else:
-            outputs = {}
-            remaining = self.names
-            modules = self._modules if not self.lora_features else {
-                name + ".0" if name in self.lora_features else name:
-                module[0] if name in self.lora_features else module
-                for name, module in self.named_children()
-            }
-            prepared = x.to(torch.bfloat16) if amp else None
-            if not hooked:
-                shared = tuple(name for name in remaining if name not in (fp32_output if amp else None, detach_input))
-                unbiased = tuple(name for name in shared if name not in outputs
-                                 and modules[name].bias is None)
-                if unbiased:
-                    outputs.update(zip(unbiased, project_linear(
-                        tuple(modules[name] for name in unbiased), x,
-                        prepared_input=prepared,
-                    )))
-                remaining = tuple(name for name in remaining if name not in outputs)
-            for name in remaining:
-                if hooked and name.endswith(".0") and name[:-2] in self.lora_features:
-                    # Preserve the sequence and child hooks with one complete
-                    # sequence call instead of separately invoking its stages.
-                    outputs[name[:-2]] = self.get_submodule(name[:-2])(x)
-                else:
-                    outputs[name] = project_linear(
-                        modules[name], x.detach() if name == detach_input else x,
-                        output_fp32=amp and name == fp32_output,
-                    )
-            if self.lora_bases:
-                outputs = complete_lora_projections(outputs, self._modules, self.lora_bases, grouped=False)
-            return {name: outputs[name] for name in self.output_names}
-        outputs = dict(zip(names, outputs))
-        if not self.lora_bases:
-            return outputs
-        outputs = complete_lora_projections(outputs, self._modules, self.lora_bases)
+            outputs = self._forward_live(x, amp, detach_input, hooked)
+        if self.lora_bases:
+            outputs = complete_lora_projections(outputs, self._modules, self.lora_bases, grouped=grouped)
         return {name: outputs[name] for name in self.output_names}
 
 
@@ -713,12 +618,15 @@ def _biased_projection_kernel(
     X, Weight, Bias, Output,
     M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
     BK: tl.constexpr,
+    WAIT: tl.constexpr = False,
 ):
     """Add bias to the FP32 accumulator before the sole BF16 output rounding."""
     rows = tl.program_id(0).to(tl.int64) * 16 + tl.arange(0, 16)
-    cols = tl.program_id(1).to(tl.int64) * 32 + tl.arange(0, 32)
+    cols = tl.program_id(1).to(tl.int64) * 16 + tl.arange(0, 16)
     offsets = tl.arange(0, BK)
-    acc = tl.full((16, 32), 0, tl.float32)
+    acc = tl.full((16, 16), 0, tl.float32)
+    if WAIT:
+        tl.extra.cuda.gdc_wait()
     for block in range(tl.cdiv(K, BK)):
         keys = block * BK + offsets
         x = tl.load(
@@ -820,7 +728,7 @@ def _can_bypass_module_calls(modules):
     # arithmetic nor its call semantics. Live hooks still prevent bypass.
     return not (hooks._global_forward_hooks or hooks._global_forward_pre_hooks
                 or hooks._global_backward_hooks or hooks._global_backward_pre_hooks
-                or any(type(module) not in (nn.Linear, nn.Sequential, nn.Identity)
+                or any(type(module) not in (nn.Linear, FP32GradLinear, nn.Sequential, nn.Identity)
                        or module._forward_hooks or module._forward_pre_hooks
                        or module._backward_hooks or module._backward_pre_hooks
                        or "forward" in module.__dict__
@@ -829,309 +737,30 @@ def _can_bypass_module_calls(modules):
                        for module in modules if module is not None))
 
 
-if warpgroup_mma is not None:
-    _OVERLAP_TILE_LAYOUT: gl.constexpr = gl.NVMMASharedLayout(128, 16, rank=2)
-    _OVERLAP_WEIGHT_LAYOUT: gl.constexpr = gl.NVMMASharedLayout(128, 16, rank=3)
+def _uses_projection_amp(module, x):
+    return (module.training and torch.is_autocast_enabled("cuda")
+            and torch.get_autocast_dtype("cuda") == torch.bfloat16
+            and module.bias is None and x.is_cuda and x.dtype in (torch.float32, torch.bfloat16)
+            and module.weight.dtype == torch.float32)
 
 
-@gluon.jit
-def _linear_overlap_tma_kernel(
-    X, W, Y, B: gl.constexpr, N: gl.constexpr, K: gl.constexpr, WIDTH: gl.constexpr,
-    BK: gl.constexpr, STAGES: gl.constexpr, AHEAD: gl.constexpr, INTERLEAVE_GROUPS: gl.constexpr,
-):
-    ROWS: gl.constexpr = 8 if B <= 8 else 16
-    program = gl.program_id(0)
-    if INTERLEAVE_GROUPS > 1:
-        block = (program % INTERLEAVE_GROUPS) * (N // WIDTH // INTERLEAVE_GROUPS) + program // INTERLEAVE_GROUPS
-    else:
-        block = program
-    weights = gl.allocate_shared_memory(gl.bfloat16, (STAGES, 1, 64, BK), _OVERLAP_WEIGHT_LAYOUT)
-    activations = gl.allocate_shared_memory(gl.bfloat16, (STAGES, ROWS, BK), _OVERLAP_TILE_LAYOUT)
-    barriers = mbarrier.allocate_mbarrier(batch=STAGES)
-    tile_bytes: gl.constexpr = 2 * BK * (64 + ROWS)
-    for init in gl.static_range(STAGES):
-        barrier = barriers.index(init)
-        mbarrier.init(barrier, count=1)
-        mbarrier.expect(barrier, tile_bytes)
-        # The descriptor zero-fills the unused rows of the MMA operand.
-        if init < AHEAD:
-            tma.async_load(W, (block, 0, init * BK), barrier, weights.index(init))
-    ready = gl.inline_asm_elementwise(
-        "griddepcontrol.wait; mov.u32 $0, $1;", constraints="=r,r",
-        args=[gl.full((), 0, gl.int32, gl.BlockedLayout([1], [32], [4], [0]))],
-        dtype=gl.int32, is_pure=False, pack=1,
-    )
-    for warm in gl.static_range(STAGES):
-        if warm >= AHEAD:
-            tma.async_load(W, (block, 0, ready + warm * BK), barriers.index(warm), weights.index(warm))
-        tma.async_load(X, (0, ready + warm * BK), barriers.index(warm), activations.index(warm))
-    layout: gl.constexpr = gl.NVMMADistributedLayout([3, 0], [4, 1], [16, 8, 16])
-    total = gl.full((64, ROWS), 0., gl.float32, layout)
-    for step in range(K // BK):
-        slot = step % STAGES
-        barrier = barriers.index(slot)
-        mbarrier.wait(barrier, (step // STAGES) % 2)
-        w = weights.index(slot).reshape((64, BK))
-        total = warpgroup_mma(w, activations.index(slot).permute((1, 0)), total)
-        if step + STAGES < K // BK:
-            mbarrier.expect(barrier, tile_bytes)
-            tma.async_load(W, (block, 0, (step + STAGES) * BK), barrier, weights.index(slot))
-            tma.async_load(X, (0, ready + (step + STAGES) * BK), barrier, activations.index(slot))
-    row = gl.arange(0, ROWS, layout=gl.SliceLayout(0, layout))
-    column = gl.arange(0, 64, layout=gl.SliceLayout(1, layout))
-    column_id = block * WIDTH + column
-    valid_col = (column < WIDTH) & (column_id < N)
-    gl.store(Y + row[None, :] * N + column_id[:, None], total,
-             (row[None, :] < B) & valid_col[:, None])
-    for final in gl.static_range(STAGES):
-        mbarrier.invalidate(barriers.index(final))
+class FP32GradLinear(nn.Linear):
+    """Keep projection gradient precision independent of module hooks."""
 
-
-class _CudaGraphEdge(ctypes.Structure):
-    _fields_ = [
-        ("source_port", ctypes.c_ubyte),
-        ("destination_port", ctypes.c_ubyte),
-        ("dependency_type", ctypes.c_ubyte),
-        ("reserved", ctypes.c_ubyte * 5),
-    ]
-
-
-@lru_cache(maxsize=1)
-def _capture_dependency_functions():
-    if torch.version.cuda is None:
-        return None
-    major = torch.version.cuda.split(".")[0]
-    try:
-        runtime = ctypes.CDLL(f"libcudart.so.{major}")
-        capture_info = runtime.cudaStreamGetCaptureInfo_v3
-        update = runtime.cudaStreamUpdateCaptureDependencies_v2
-        node_type = runtime.cudaGraphNodeGetType
-    except (AttributeError, OSError):
-        return None
-    ptr = ctypes.c_void_p
-    integer = ctypes.c_int
-    pointer = ctypes.POINTER
-    size = ctypes.c_size_t
-    capture_info.argtypes = [
-        ptr, pointer(integer), pointer(ctypes.c_ulonglong), pointer(ptr),
-        pointer(pointer(ptr)), pointer(pointer(_CudaGraphEdge)), pointer(size),
-    ]
-    node_type.argtypes = [ptr, pointer(integer)]
-    update.argtypes = [ptr, pointer(ptr), pointer(_CudaGraphEdge), size, ctypes.c_uint]
-    return capture_info, node_type, update
-
-
-def _enable_projection_overlap():
-    functions = _capture_dependency_functions()
-    if functions is None:
-        return False
-    capture_info, node_type, update = functions
-    stream = torch.cuda.current_stream().cuda_stream
-    status = ctypes.c_int()
-    count = ctypes.c_size_t()
-    parents = ctypes.POINTER(ctypes.c_void_p)()
-    edges = ctypes.POINTER(_CudaGraphEdge)()
-    result = capture_info(
-        stream, ctypes.byref(status), None, None,
-        ctypes.byref(parents), ctypes.byref(edges), ctypes.byref(count),
-    )
-    if result:
-        raise RuntimeError(f"CUDA graph capture query failed with error {result}")
-    # Change only an ordinary dependency on a single kernel.
-    if status.value != 1 or count.value != 1 or not edges or any(bytes(edges[0])):
-        return False
-    kind = ctypes.c_int()
-    result = node_type(parents[0], ctypes.byref(kind))
-    if result:
-        raise RuntimeError(f"CUDA graph node query failed with error {result}")
-    if kind.value != 0:
-        return False
-    # CUDA's programmatic edge from the launch-completion port lets the
-    # projection prefetch weights. The GPU wait still protects activation reads.
-    parent = (ctypes.c_void_p * 1)(parents[0])
-    edge = (_CudaGraphEdge * 1)(_CudaGraphEdge(source_port=2, dependency_type=1))
-    result = update(stream, parent, edge, 1, 1)
-    if result:
-        raise RuntimeError(f"CUDA graph dependency update failed with error {result}")
-    return True
-
-
-class _CudaAccessPolicyWindow(ctypes.Structure):
-    _fields_ = [
-        ("base", ctypes.c_void_p), ("size", ctypes.c_size_t), ("hit_ratio", ctypes.c_float),
-        ("hit_property", ctypes.c_int), ("miss_property", ctypes.c_int),
-    ]
-
-
-class _CudaKernelNodeAttribute(ctypes.Union):
-    _fields_ = [("pad", ctypes.c_uint64 * 8), ("window", _CudaAccessPolicyWindow)]
-
-
-_CUDA_ACCESS_POLICY_WINDOW = 1
-_CUDA_ACCESS_PROPERTY_NORMAL = 0
-_CUDA_ACCESS_PROPERTY_STREAMING = 1
-
-
-@lru_cache(maxsize=1)
-def _set_kernel_node_attribute():
-    try:
-        runtime = ctypes.CDLL(f"libcudart.so.{torch.version.cuda.split('.')[0]}")
-        function = runtime.cudaGraphKernelNodeSetAttribute
-    except (AttributeError, OSError):
-        return None
-    function.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(_CudaKernelNodeAttribute)]
-    function.restype = ctypes.c_int
-    return function
-
-
-def _mark_overlap_weights_streaming(weight):
-    set_attribute = _set_kernel_node_attribute()
-    if set_attribute is None:
-        return False
-    capture_info, node_type, _ = _capture_dependency_functions()
-    status = ctypes.c_int()
-    count = ctypes.c_size_t()
-    nodes = ctypes.POINTER(ctypes.c_void_p)()
-    stream = torch.cuda.current_stream().cuda_stream
-    result = capture_info(stream, ctypes.byref(status), None, None, ctypes.byref(nodes), None, ctypes.byref(count))
-    if result or status.value != 1 or count.value != 1:
-        return False
-    kind = ctypes.c_int()
-    if node_type(nodes[0], ctypes.byref(kind)) or kind.value != 0:
-        return False
-    # These BF16 weights are streamed once per layer. Limit the hint to
-    # their address range so activations retain the default cache policy.
-    attribute = _CudaKernelNodeAttribute()
-    attribute.window = _CudaAccessPolicyWindow(
-        weight.data_ptr(), weight.nbytes, 1., _CUDA_ACCESS_PROPERTY_STREAMING, _CUDA_ACCESS_PROPERTY_NORMAL,
-    )
-    return set_attribute(nodes[0], _CUDA_ACCESS_POLICY_WINDOW, ctypes.byref(attribute)) == 0
-
-
-@gluon.jit
-def _linear_overlap_staged_kernel(
-    X, W, Bias, Y, B: gl.constexpr, N: gl.constexpr, K: gl.constexpr, WARPS: gl.constexpr,
-):
-    BK: gl.constexpr = 512
-    gl.static_assert((B > 0) & (B <= 16))
-    ROWS: gl.constexpr = 8 if B <= 8 else 16
-    global_layout: gl.constexpr = gl.BlockedLayout([1, 8], [2, 16], [WARPS, 1], [1, 0])
-    shared_layout: gl.constexpr = gl.SwizzledSharedLayout(8, 1, 8, [1, 0])
-    columns = gl.program_id(0) * 16
-    row = gl.arange(0, 16, layout=gl.SliceLayout(1, global_layout))
-    feature = gl.arange(0, BK, layout=gl.SliceLayout(0, global_layout))
-    x_row = gl.arange(0, ROWS, layout=gl.SliceLayout(1, global_layout))
-    w_row = columns + row
-    x_mask = (x_row < B)[:, None]
-    w_mask = (w_row < N)[:, None]
-    # Unused MMA rows/columns stay independent of every output that is stored.
-    x_ptr = X + x_row[:, None] * K + feature[None, :]
-    w_ptr = W + w_row[:, None] * K + feature[None, :]
-    weights = gl.allocate_shared_memory(gl.bfloat16, (2, 16, BK), shared_layout)
-    activations = gl.allocate_shared_memory(gl.bfloat16, (2, ROWS, BK), shared_layout)
-    async_copy.async_load(weights.index(0), w_ptr, mask=w_mask, cache_modifier=".cg")
-    async_copy.commit_group()
-    ready = gl.inline_asm_elementwise(
-        "griddepcontrol.wait; mov.u32 $0, $1;", constraints="=r,r",
-        args=[gl.full((), 0, gl.int32, gl.BlockedLayout([1], [32], [WARPS], [0]))],
-        dtype=gl.int32, is_pure=False, pack=1,
-    )
-    ready = gl.multiple_of(ready, BK)
-    async_copy.async_load(activations.index(0), x_ptr + ready, mask=x_mask, cache_modifier=".cg")
-    async_copy.commit_group()
-    async_copy.async_load(weights.index(1), w_ptr + BK + ready, mask=w_mask, cache_modifier=".cg")
-    async_copy.async_load(activations.index(1), x_ptr + BK + ready, mask=x_mask, cache_modifier=".cg")
-    async_copy.commit_group()
-
-    matrix: gl.constexpr = gl.NVMMADistributedLayout([2, 0], [1, WARPS], [16, 8])
-    operand_a: gl.constexpr = gl.DotOperandLayout(0, matrix, 2)
-    operand_b: gl.constexpr = gl.DotOperandLayout(1, matrix, 2)
-    result = gl.full((16, ROWS), 0., gl.float32, matrix)
-    for panel in range(K // BK - 1):
-        async_copy.wait_group(1)
-        gl.barrier()
-        slot = panel % 2
-        w = weights.index(slot).load(operand_a)
-        x = activations.index(slot).permute((1, 0)).load(operand_b)
-        result = mma_v2(w, x, result)
-        if panel + 2 < K // BK:
-            gl.barrier()
-            offset = (panel + 2) * BK + ready
-            async_copy.async_load(weights.index(slot), w_ptr + offset, mask=w_mask, cache_modifier=".cg")
-            async_copy.async_load(activations.index(slot), x_ptr + offset, mask=x_mask, cache_modifier=".cg")
-            async_copy.commit_group()
-
-    async_copy.wait_group(0)
-    gl.barrier()
-    final_slot: gl.constexpr = (K // BK - 1) % 2
-    w = weights.index(final_slot).load(operand_a)
-    x = activations.index(final_slot).permute((1, 0)).load(operand_b)
-    result = mma_v2(w, x, result)
-
-    out_col = columns + gl.arange(0, 16, layout=gl.SliceLayout(1, matrix))
-    out_row = gl.arange(0, ROWS, layout=gl.SliceLayout(0, matrix))
-    if Bias is not None:
-        result += gl.load(Bias + out_col, out_col < N, 0.).to(gl.float32)[:, None]
-    gl.store(Y + out_row[None, :] * N + out_col[:, None], result,
-             (out_row[None, :] < B) & (out_col[:, None] < N))
-
-
-def _linear_overlap_tma(x, weight, columns, stages, early_panels, interleave_groups):
-    if x.storage_offset() % 8:
-        return F.linear(x, weight)
-    rows, k = x.shape[0], x.shape[-1]
-    n = weight.shape[0]
-    blocks = n // columns
-    activations = TensorDescriptor.from_tensor(x.view(rows, k), [8 if rows <= 8 else 16, 256], _OVERLAP_TILE_LAYOUT)
-    weights = TensorDescriptor.from_tensor(
-        weight.view(blocks, columns, k), [1, 64, 256], _OVERLAP_WEIGHT_LAYOUT,
-    )
-    output = x.new_empty((*x.shape[:-1], n))
-    _linear_overlap_tma_kernel[(blocks,)](
-        activations, weights, output, rows, n, k, columns, 256, stages, early_panels,
-        interleave_groups, num_warps=4, launch_pdl=True,
-    )
-    return output
-
-
-@torch.library.custom_op("fla::linear_overlap_tma", mutates_args=())
-def _linear_overlap_tma_op(
-    x: torch.Tensor, weight: torch.Tensor, columns: int, stages: int, early_panels: int, interleave_groups: int,
-) -> torch.Tensor:
-    return _linear_overlap_tma(x, weight, columns, stages, early_panels, interleave_groups)
-
-
-@_linear_overlap_tma_op.register_fake
-def _linear_overlap_tma_op_fake(x, weight, columns, stages, early_panels, interleave_groups):
-    return x.new_empty((*x.shape[:-1], weight.shape[0]))
-
-
-def _linear_weight_overlap(x, operands, overlap):
-    weight, bias, widths = operands
-    if overlap.method == "tma":
-        launch = _linear_overlap_tma_op if torch.compiler.is_compiling() else _linear_overlap_tma
-        return launch(x, weight, overlap.columns, overlap.stages, overlap.early_panels, overlap.interleave_groups)
-    rows, k = x.shape[0], x.shape[-1]
-    width = host_cdiv(sum(widths), 8) * 8
-    output = x.new_empty((*x.shape[:-1], width))
-    if not _enable_projection_overlap():
-        return None
-    columns = host_cdiv(width, 16)
-    warps = 1 if rows <= 8 else 2
-    _linear_overlap_staged_kernel[(columns,)](
-        x, weight, bias, output, rows, width, k, warps, num_warps=warps,
-    )
-    _mark_overlap_weights_streaming(weight)
-    return output
+    def forward(self, input):
+        if _uses_projection_amp(self, input):
+            return _apply_training_projection(
+                _LinearProjection, input, None, None, (), None, False, self.weight,
+            )[0]
+        return super().forward(input)
 
 
 def _can_training_projection(module, x):
-    return not (not module.training or not torch.is_autocast_enabled("cuda")
-            or torch.get_autocast_dtype("cuda") != torch.bfloat16
-            or type(module) is not nn.Linear or module.bias is not None
-            or not x.is_cuda or x.dtype not in (torch.float32, torch.bfloat16)
-            or module.weight.dtype != torch.float32
-            or not _can_bypass_module_calls((module,)))
+    # A BF16 input must receive the same per-child gradient rounding
+    # with and without hooks. FP32 inputs can share the cast and sum.
+    return ((type(module) is nn.Linear or (type(module) is FP32GradLinear and x.dtype == torch.float32))
+            and _uses_projection_amp(module, x)
+            and _can_bypass_module_calls((module,)))
 
 
 def project_linear(modules, x, *, output_fp32=False, prepared_input=None):
@@ -1146,9 +775,8 @@ def project_linear(modules, x, *, output_fp32=False, prepared_input=None):
     modules = (modules,) if single else tuple(modules)
     # AOT deduplicates identical custom-autograd inputs. Keep tied Parameters
     # in their ordinary per-module calls so each projection owns its VJP.
-    if not single and modules and not output_fp32 and all(
-        _can_training_projection(module, x) for module in modules
-    ) and all(module.weight is not previous.weight
+    eligible = tuple(_can_training_projection(module, x) for module in modules)
+    if not single and modules and not output_fp32 and all(eligible) and all(module.weight is not previous.weight
               for index, module in enumerate(modules) for previous in modules[:index]):
         return _apply_training_projection(
             _LinearProjection, x, None, None, (), prepared_input, False,
@@ -1157,8 +785,8 @@ def project_linear(modules, x, *, output_fp32=False, prepared_input=None):
     outputs = tuple(
         _apply_training_projection(
             _LinearProjection, x, None, None, (), prepared_input, output_fp32, module.weight,
-        )[0] if _can_training_projection(module, x) else module(x)
-        for module in modules
+        )[0] if can_project else module(x)
+        for module, can_project in zip(modules, eligible)
     )
     return outputs[0] if single else outputs
 
@@ -1168,8 +796,6 @@ class _LinearProjection(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, layout, packed, materialize_indices, prepared_input, output_fp32, *params):
-        if not torch.compiler.is_compiling():
-            ctx.launcher_shape = eager_cuda_launchers.short_training_shape(x)
         needs = (ctx.needs_input_grad[0], ctx.needs_input_grad[4], *ctx.needs_input_grad[6:])
         if layout is None:
             xb = x.to(torch.bfloat16) if prepared_input is None else prepared_input
@@ -1190,10 +816,6 @@ class _LinearProjection(torch.autograd.Function):
         return outputs if ctx.cached else result
 
     @staticmethod
-    @eager_cuda_launchers.autograd_backward(
-        attributes=("layout", "shape", "needs", "prepared", "cached"),
-        shape_attribute="shape", eligible=lambda ctx: ctx.layout is not None and not ctx.cached,
-    )
     def backward(ctx, *grads):
         dx, prepared_grad, parameter_grads = _linear_projection_backward(ctx, grads)
         return dx, None, None, None, prepared_grad, None, *parameter_grads
@@ -1216,11 +838,13 @@ def _packed_projection_forward(x, layout, params, packed=None, materialize_indic
             rows, features = flat.shape
             width = host_cdiv(sum(packed.widths), 8) * 8
             result = torch.empty((rows, width), device=x.device, dtype=x.dtype)
-            wide_small = features >= 2048 and features % 512 == 0 and rows <= 16
-            key_tile = 512 if wide_small else (256 if features % 128 else 128)
-            _biased_projection_kernel[(host_cdiv(rows, 16), host_cdiv(width, 32))](
+            # One warp owns a 16x16 output tile, keeping single-token
+            # projections parallel across the output channels.
+            overlap = use_eager_pdl(x.device)
+            _biased_projection_kernel[(host_cdiv(rows, 16), host_cdiv(width, 16))](
                 flat, weight, packed.bias, result, rows, width, features,
-                BK=key_tile, num_warps=2 if wide_small else 4,
+                WAIT=overlap, launch_pdl=overlap,
+                BK=256, num_warps=1,
             )
             result = result.view(*x.shape[:-1], width)
         else:
@@ -1621,8 +1245,10 @@ def project_packed_linear(x, params=(), layout=None, *, packed=None, materialize
 def complete_lora_projections(outputs, modules, associations, *, grouped=True):
     """Finish declared adaptations, consuming private down-projection outputs."""
     pending = tuple(name for name in associations if name + ".0" in outputs)
-    operands = tuple((outputs[associations[name]], outputs[name + ".0"], modules[name][1].weight)
-                     for name in pending) if grouped and len(pending) == 2 else ()
+    operands = ()
+    if grouped and len(pending) == 2 and all(modules[name][1].bias is None for name in pending):
+        operands = tuple((outputs[associations[name]], outputs[name + ".0"], modules[name][1].weight)
+                         for name in pending)
     if operands and all(base.is_cuda and base.dtype == down.dtype == torch.bfloat16
                         and weight.shape == (base.shape[-1], down.shape[-1])
                         for base, down, weight in operands):
@@ -1747,14 +1373,12 @@ def _lora_up_backward(gq, gk, xq, xk, wq, wk, needs):
 class _GroupedLoRAUp(torch.autograd.Function):
 
     @staticmethod
-    @eager_cuda_launchers.autograd_forward(materialize=False)
     def forward(ctx, xq, xk, wq, wk, bq, bk):
         ctx.set_materialize_grads(False)
         ctx.save_for_backward(xq, xk, wq, wk)
         return _lora_up_forward(xq, xk, wq, wk, bq, bk)
 
     @staticmethod
-    @eager_cuda_launchers.autograd_backward(attributes=('needs_input_grad',))
     def backward(ctx, gq, gk):
         xq, xk, wq, wk = ctx.saved_tensors
         # Higher-order differentiation needs a differentiable contraction graph.

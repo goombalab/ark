@@ -1,11 +1,4 @@
-"""Shared copy/gather stage for prefill cache metadata.
-
-No prompt/batch dispatch: CUDA inference and autograd share the forward
-kernel. Inputs and outputs may be strided, but output storage must not overlap
-other outputs or the inputs. The cache constructs disjoint owned buffers.
-The GPU adjoint combines copy, last-row, and gather derivatives; only CPU
-execution uses the tensor reference. Integer positions have no gradients.
-"""
+"""CUDA metadata operations used by cache packing and its higher derivatives."""
 
 import torch, triton
 import triton.language as tl
@@ -113,59 +106,6 @@ def _launch_metadata(
         retained_empty,
         enable_fp_fusion=False,
         debug=debug_enabled(),
-    )
-
-
-def write_prefill_metadata(
-    log_cum,
-    key_idx,
-    log_out,
-    last_out,
-    logk_out,
-    qpos,
-    pos,
-    *,
-    retained_empty=False,
-    packed_indices=False,
-):
-    if not log_cum.is_cuda:
-        return _write_metadata_autograd(
-            log_cum, key_idx, log_out, last_out, logk_out, qpos, pos
-        )
-    differentiable = torch.is_grad_enabled() and any(
-        x.requires_grad for x in (log_cum, log_out, last_out, logk_out)
-    )
-    t, s = log_cum.shape[1], key_idx.shape[1]
-    if differentiable and t:
-        out, last, packed, query_pos, position = torch.ops.ark.prefill_metadata_fwd(
-            log_cum, key_idx, retained_empty, packed_indices
-        )
-        log_out[:, :t].copy_(out)
-        last_out.copy_(last)
-        if s:
-            logk_out[:, :s].copy_(packed)
-        if qpos.shape == query_pos.shape:
-            qpos.copy_(query_pos)
-        else:
-            qpos.fill_(t - 1)
-        pos.copy_(position)
-        return
-    if differentiable:
-        # There are no source rows or source derivatives. Preserve the
-        # destination zero_ operation's autograd semantics for an empty input.
-        last_out.zero_()
-        qpos.fill_(-1)
-        pos.zero_()
-        return
-    _launch_metadata(
-        log_cum,
-        key_idx,
-        log_out,
-        last_out,
-        logk_out,
-        qpos,
-        pos,
-        retained_empty=retained_empty,
     )
 
 
@@ -430,24 +370,3 @@ torch.library.register_autograd(
     _metadata_double_backward,
     setup_context=_metadata_bwd_setup,
 )
-
-
-def _write_metadata_autograd(log_cum, key_idx, log_out, last_out, logk_out, qpos, pos):
-    t_pre = log_cum.shape[1]
-    t_dense = key_idx.shape[1]
-    if t_pre > 0:
-        log_out[:, :t_pre].copy_(log_cum)
-        last_out.copy_(log_cum[:, -1, :])
-    else:
-        last_out.zero_()
-    if t_dense > 0 and t_pre > 0:
-        h_kv = key_idx.shape[2]
-        g = log_cum.shape[2] // h_kv
-        hq = torch.arange(h_kv, device=key_idx.device) * g
-        values = log_cum[:, :, hq]
-        idx = key_idx.clamp_min(0)
-        logk_out[:, :t_dense].copy_(
-            values.gather(1, idx).masked_fill(key_idx < 0, 0.0).to(torch.float32)
-        )
-    qpos.fill_(t_pre - 1)
-    pos.fill_(t_pre)

@@ -29,7 +29,7 @@ from typing import Tuple
 
 from fla.ops.utils.op import logsigmoid_triton
 from fla.ops.ark.routing import logit_threshold
-from fla.ops.ark.auxiliary.positive_feature_log_dot import _is_h100
+from fla.utils import is_hopper_device
 from fla.utils import host_cdiv, host_next_power_of_2
 
 import torch
@@ -211,8 +211,7 @@ def _raise_unsupported_geometry(
     raise ValueError(
         "fused aux loss geometry exceeds the resource-safe Triton envelope: "
         f"dtype={dtype}, num_aux_queries={num_aux_queries}, G={groups}, "
-        f"ROWS={rows}, D={attention_dim}, D_lin={feature_dim}; "
-        "use AuxLoss.compute_alignment_eager for a reference computation"
+        f"ROWS={rows}, D={attention_dim}, D_lin={feature_dim}"
     )
 
 
@@ -829,7 +828,7 @@ def _launch_fused_aux_v2_fwd(
     if (
         log_input and q.dtype == torch.bfloat16 and D in (64, 128)
         and 4 <= Qn <= 16 and B * Hkv * G <= 64 and T >= 512
-        and _is_h100(q.device)
+        and is_hopper_device(q.device)
     ):
         # D64's wider head/batch grids benefit from four sampled rows per
         # program; the smallest grids use two to expose enough parallelism.
@@ -1001,24 +1000,6 @@ def _launch_fused_aux_v2_bwd(
 # ---------------------------------------------------------------------------
 
 
-@torch.library.custom_op("ark::fused_aux_v2_fwd", mutates_args=())
-def _fused_aux_v2_fwd_op(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    q_lin: torch.Tensor,
-    k_lin_g: torch.Tensor,
-    logf_cumsum: torch.Tensor,
-    router_logits: torch.Tensor,
-    idx: torch.Tensor,
-    linear_scale: float,
-    router_threshold: float,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    return _launch_fused_aux_v2_fwd(
-        q, k, q_lin, k_lin_g, logf_cumsum, router_logits, idx,
-        linear_scale, router_threshold,
-    )
-
-
 def _alignment_fake(q, k, idx, *, aggregate=False):
     batch = q.shape[0]
     heads = k.shape[2]
@@ -1029,11 +1010,6 @@ def _alignment_fake(q, k, idx, *, aggregate=False):
     if aggregate:
         return loss, *stats, budget, torch.empty_like(budget)
     return loss, *stats, budget
-
-
-@_fused_aux_v2_fwd_op.register_fake
-def _fused_aux_v2_fwd_fake(q, k, q_lin, k_lin_g, logf_cumsum, router_logits, idx, linear_scale, router_threshold):
-    return _alignment_fake(q, k, idx)
 
 
 @torch.library.custom_op("ark::fused_aux_v2_bwd", mutates_args=())
@@ -1062,27 +1038,23 @@ def _fused_aux_v2_bwd_op(
     return dq, dk, dql, dkl, df, drs
 
 
+def _alignment_backward_fake(inputs, router_logits, input_grads, router_dtype):
+    grads = tuple(
+        x.new_empty(x.shape if input_grads else (0,) * x.ndim, dtype=torch.float32)
+        for x in inputs
+    )
+    return *grads, router_logits.new_empty(router_logits.shape, dtype=router_dtype)
+
+
 @_fused_aux_v2_bwd_op.register_fake
 def _fused_aux_v2_bwd_fake(
     q, k, q_lin, k_lin_g, logf_cumsum, router_logits, idx,
     lse_att, lse_lin, lse_mix, sq, grad_kl, grad_linear_sum, linear_scale,
     input_grads=True,
 ):
-    B, T, Hq, D = q.shape
-    Hkv = k.shape[2]
-    G = Hq // Hkv
-    Dl = q_lin.shape[-1]
-    f32 = torch.float32
-    result = (
-        q.new_empty((B, T, Hq, D), dtype=f32),
-        q.new_empty((B, T, Hkv, D), dtype=f32),
-        q.new_empty((B, T, Hq, Dl), dtype=f32),
-        q.new_empty((B, T, Hkv, G, Dl), dtype=f32),
-        logf_cumsum.new_empty(logf_cumsum.shape, dtype=f32),
-        q.new_empty((B, T, Hkv), dtype=f32),
+    return _alignment_backward_fake(
+        (q, k, q_lin, k_lin_g, logf_cumsum), router_logits, input_grads, torch.float32,
     )
-
-    return tuple(t if input_grads or i == 5 else t.new_empty((0,)*t.ndim) for i, t in enumerate(result))
 
 
 def _alignment_setup(ctx, inputs, output):
@@ -1104,83 +1076,33 @@ def _budget_logit_gradient(router_logits, grad_linear_sum):
     return (upstream * tail / denominator).to(router_logits.dtype)
 
 
-def _fused_aux_v2_backward(
-    ctx, grad_kl, grad_lse_att, grad_lse_lin, grad_lse_mix, grad_sq, grad_linear_sum,
-):
-    if grad_kl is None and grad_linear_sum is None:
-        return (None,) * 9
-    (
-        q, k, q_lin, k_lin_g, logf_cumsum, router_logits, idx,
-        lse_att, lse_lin, lse_mix, sq,
-    ) = ctx.saved_tensors
-    B = router_logits.shape[0]
+def _alignment_backward(ctx, grad_kl, _att, _lin, _mix, _sq, grad_linear_sum):
+    # Log features supply one logits tensor in place of the two linear operands.
+    *inputs, router, idx, att, lin, mix, sq = ctx.saved_tensors
+    log_input = len(inputs) == 4
+    needs = ctx.needs_input_grad[:len(inputs)]
     if grad_kl is None:
-        drz = _budget_logit_gradient(router_logits, grad_linear_sum)
-        return (
-            None, None, None, None, None, drz, None, None, None
-        )
-    input_grads = any(ctx.needs_input_grad[:5])
-    gls = grad_linear_sum
-    if gls is None:
-        gls = torch.zeros((B,), device=grad_kl.device, dtype=torch.float32)
-    dq, dk, dql, dkl, df, drs = torch.ops.ark.fused_aux_v2_bwd(
-        q, k, q_lin, k_lin_g, logf_cumsum, router_logits, idx,
-        lse_att, lse_lin, lse_mix, sq, grad_kl, gls, ctx.linear_scale,
-        input_grads,
-    )
-    router_logit_grad = drs.to(router_logits.dtype)
-    return (
-        dq.to(q.dtype) if input_grads else None,
-        dk.to(k.dtype) if input_grads else None,
-        dql.to(q_lin.dtype) if input_grads else None,
-        dkl.to(k_lin_g.dtype) if input_grads else None,
-        df.to(logf_cumsum.dtype) if input_grads else None,
-        router_logit_grad,
-        None,  # idx
-        None,  # linear_scale
-        None,  # router_threshold
-    )
+        if grad_linear_sum is None:
+            return (None,) * (len(inputs) + 4)
+        # Only the log schema materializes zeros for unused feature gradients.
+        grads = tuple(torch.zeros_like(x) if log_input and need else None
+                      for x, need in zip(inputs, needs))
+        return *grads, _budget_logit_gradient(router, grad_linear_sum), None, None, None
 
-
-torch.library.register_autograd(
-    "ark::fused_aux_v2_fwd", _fused_aux_v2_backward, setup_context=_alignment_setup
-)
+    if grad_linear_sum is None:
+        grad_linear_sum = grad_kl.new_zeros((router.shape[0],), dtype=torch.float32)
+    backward = torch.ops.ark.fused_aux_log_v2_bwd if log_input else torch.ops.ark.fused_aux_v2_bwd
+    input_grads = any(needs)
+    *grads, dr = backward(
+        *inputs, router, idx, att, lin, mix, sq, grad_kl, grad_linear_sum, ctx.linear_scale, input_grads,
+    )
+    result = tuple(g.to(x.dtype) if input_grads else None for x, g in zip(inputs, grads))
+    return *result, dr.to(router.dtype), None, None, None
 
 
 # ---------------------------------------------------------------------------
 # v2 stable log-feature custom ops
 # ---------------------------------------------------------------------------
-
-
-@torch.library.custom_op("ark::fused_aux_log_v2_fwd", mutates_args=())
-def _fused_aux_log_v2_fwd_op(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    linear_logits: torch.Tensor,
-    logf_cumsum: torch.Tensor,
-    router_logits: torch.Tensor,
-    idx: torch.Tensor,
-    linear_scale: float,
-    router_threshold: float,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    # The log-input kernel does not access the raw linear operands.
-    return _launch_fused_aux_v2_fwd(
-        q,
-        k,
-        None,
-        None,
-        logf_cumsum,
-        router_logits,
-        idx,
-        linear_scale,
-        router_threshold,
-        linear_logits=linear_logits,
-    )
-
-
-@_fused_aux_log_v2_fwd_op.register_fake
-def _fused_aux_log_v2_fwd_fake(q, k, linear_logits, logf_cumsum, router_logits, idx, linear_scale, router_threshold):
-    return _alignment_fake(q, k, idx)
 
 
 def _fused_aux_log_v2_bwd_op(
@@ -1230,101 +1152,13 @@ torch.library.impl("ark::fused_aux_log_v2_bwd", "default", _fused_aux_log_v2_bwd
 
 @torch.library.register_fake("ark::fused_aux_log_v2_bwd")
 def _fused_aux_log_v2_bwd_fake(
-    q,
-    k,
-    linear_logits,
-    logf_cumsum,
-    router_logits,
-    idx,
-    lse_att,
-    lse_lin,
-    lse_mix,
-    sq,
-    grad_kl,
-    grad_linear_sum,
-    linear_scale,
+    q, k, linear_logits, logf_cumsum, router_logits, idx,
+    lse_att, lse_lin, lse_mix, sq, grad_kl, grad_linear_sum, linear_scale,
     input_grads=True,
 ):
-    f32 = torch.float32
-    result = (
-        q.new_empty(q.shape, dtype=f32),
-        k.new_empty(k.shape, dtype=f32),
-        linear_logits.new_empty(linear_logits.shape, dtype=f32),
-        logf_cumsum.new_empty(logf_cumsum.shape, dtype=f32),
-        router_logits.new_empty(router_logits.shape),
+    return _alignment_backward_fake(
+        (q, k, linear_logits, logf_cumsum), router_logits, input_grads, router_logits.dtype,
     )
-
-    return tuple(t if input_grads or i == 4 else t.new_empty((0,)*t.ndim) for i, t in enumerate(result))
-
-
-def _fused_aux_log_v2_backward(
-    ctx, grad_kl, grad_lse_att, grad_lse_lin, grad_lse_mix, grad_sq, grad_linear_sum,
-):
-    if grad_kl is None and grad_linear_sum is None:
-        return (None,) * 8
-    (
-        q,
-        k,
-        linear_logits,
-        logf_cumsum,
-        router_logits,
-        idx,
-        lse_att,
-        lse_lin,
-        lse_mix,
-        sq,
-    ) = ctx.saved_tensors
-    B = router_logits.shape[0]
-    if grad_kl is None:
-        # The budget depends only on logits. Preserve materialized zero
-        # gradients for the unused differentiable inputs of the log operator.
-        dz = _budget_logit_gradient(router_logits, grad_linear_sum)
-        zeros = tuple(torch.zeros_like(x) if need else None for x, need in
-                      zip((q, k, linear_logits, logf_cumsum), ctx.needs_input_grad[:4]))
-        return (*zeros, dz, None, None, None)
-    input_grads = any(ctx.needs_input_grad[:4])
-    gls = grad_linear_sum
-    if gls is None:
-        gls = torch.zeros((B,), device=grad_kl.device, dtype=torch.float32)
-    dq, dk, dlinear_logits, df, drs = torch.ops.ark.fused_aux_log_v2_bwd(
-        q,
-        k,
-        linear_logits,
-        logf_cumsum,
-        router_logits,
-        idx,
-        lse_att,
-        lse_lin,
-        lse_mix,
-        sq,
-        grad_kl,
-        gls,
-        ctx.linear_scale,
-        input_grads,
-    )
-    router_logit_grad = drs.to(router_logits.dtype)
-    return (
-        dq.to(q.dtype) if input_grads else None,
-        dk.to(k.dtype) if input_grads else None,
-        dlinear_logits.to(linear_logits.dtype) if input_grads else None,
-        df.to(logf_cumsum.dtype) if input_grads else None,
-        router_logit_grad,
-        None,
-        None,
-        None,
-    )
-
-
-torch.library.register_autograd(
-    "ark::fused_aux_log_v2_fwd",
-    _fused_aux_log_v2_backward,
-    setup_context=_alignment_setup,
-)
-
-
-# ---------------------------------------------------------------------------
-# v2 public entry point
-# ---------------------------------------------------------------------------
 
 
 @triton.jit(do_not_specialize=["TOKENS"])
@@ -1351,55 +1185,51 @@ def _finalize_alignment(outputs, q, k):
     return mean, *stats, sums, counts
 
 
-def _register_aggregate(name, forward, backward):
+def _register_alignment(name, *, log_input, aggregate):
+    """Register the same alignment calculation with its four public tensor contracts."""
+    features = "Tensor linear_logits" if log_input else "Tensor q_lin, Tensor k_lin_g"
+    outputs = ", ".join(["Tensor"] * (7 if aggregate else 6))
+    schema = (
+        f"(Tensor q, Tensor k, {features}, Tensor logf_cumsum, Tensor router_logits, "
+        f"Tensor idx, float linear_scale, float router_threshold) -> ({outputs})"
+    )
+
+    def forward(q, k, *args):
+        if log_input:
+            logits, *common = args
+            return _launch_fused_aux_v2_fwd(q, k, None, None, *common, linear_logits=logits, aggregate=aggregate)
+        return _launch_fused_aux_v2_fwd(q, k, *args, aggregate=aggregate)
+
     def fake(q, k, *args):
-        return _alignment_fake(q, k, args[-3], aggregate=True)
+        return _alignment_fake(q, k, args[-3], aggregate=aggregate)
 
     def mean_backward(ctx, grad, ga, gl, gm, gs, gb, gc):
         rows = None if grad is None else (grad / math.prod(ctx.kl_shape)).expand(ctx.kl_shape)
-        return backward(ctx, rows, ga, gl, gm, gs, gb)
+        return _alignment_backward(ctx, rows, ga, gl, gm, gs, gb)
 
-    torch.library.define(name, torch.library.infer_schema(forward, mutates_args=()),
-                         tags=(torch.Tag.pt2_compliant_tag,))
-    torch.library.impl(name, "default", forward)
-    torch.library.register_fake(name, fake)
-    torch.library.register_autograd(name, mean_backward, setup_context=_alignment_setup)
-
-
-def _fused_aux_v2_aggregate(q: torch.Tensor,
-    k: torch.Tensor,
-    q_lin: torch.Tensor,
-    k_lin_g: torch.Tensor,
-    logf_cumsum: torch.Tensor,
-    router_logits: torch.Tensor,
-    idx: torch.Tensor,
-    linear_scale: float,
-    router_threshold: float,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    return _launch_fused_aux_v2_fwd(
-        q, k, q_lin, k_lin_g, logf_cumsum, router_logits, idx, linear_scale, router_threshold,
-        aggregate=True,
-    )
+    if aggregate:
+        # Keep the per-layer training call on the dispatcher without Python output wrapping.
+        torch.library.define(name, schema, tags=(torch.Tag.pt2_compliant_tag,))
+        torch.library.impl(name, "default", forward)
+        torch.library.register_fake(name, fake)
+        torch.library.register_autograd(name, mean_backward, setup_context=_alignment_setup)
+    else:
+        op = torch.library.custom_op(name, forward, mutates_args=(), schema=schema)
+        op.register_fake(fake)
+        op.register_autograd(_alignment_backward, setup_context=_alignment_setup)
+        return op
 
 
-def _fused_aux_log_v2_aggregate(q: torch.Tensor,
-    k: torch.Tensor,
-    linear_logits: torch.Tensor,
-    logf_cumsum: torch.Tensor,
-    router_logits: torch.Tensor,
-    idx: torch.Tensor,
-    linear_scale: float,
-    router_threshold: float,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    return _launch_fused_aux_v2_fwd(
-        q, k, None, None, logf_cumsum, router_logits, idx, linear_scale, router_threshold,
-        linear_logits=linear_logits,
-        aggregate=True,
-    )
+_fused_aux_v2_fwd_op = _register_alignment("ark::fused_aux_v2_fwd", log_input=False, aggregate=False)
+_fused_aux_log_v2_fwd_op = _register_alignment("ark::fused_aux_log_v2_fwd", log_input=True, aggregate=False)
+_register_alignment("ark::fused_aux_v2_aggregate", log_input=False, aggregate=True)
+_register_alignment("ark::fused_aux_log_v2_aggregate", log_input=True, aggregate=True)
 
 
-_register_aggregate("ark::fused_aux_v2_aggregate", _fused_aux_v2_aggregate, _fused_aux_v2_backward)
-_register_aggregate("ark::fused_aux_log_v2_aggregate", _fused_aux_log_v2_aggregate, _fused_aux_log_v2_backward)
+def _alignment_outputs(outputs, return_token_count):
+    if return_token_count:
+        return outputs[0], outputs[5], outputs[6]
+    return outputs[0].mean(), outputs[5]
 
 
 def materialized_feature_alignment_and_budget(
@@ -1463,9 +1293,7 @@ def materialized_feature_alignment_and_budget(
     outputs = op(
         q, k, q_lin, k_lin_g, logf_cumsum, router_logits, idx, float(linear_scale), float(router_threshold),
     )
-    if return_token_count:
-        return outputs[0], outputs[5], outputs[6]
-    return outputs[0].mean(), outputs[5]
+    return _alignment_outputs(outputs, return_token_count)
 
 
 def log_feature_alignment_and_budget_from_preactivations(
@@ -1546,9 +1374,7 @@ def log_feature_alignment_and_budget_from_preactivations(
         float(linear_scale),
         float(router_threshold),
     )
-    if return_token_count:
-        return outputs[0], outputs[5], outputs[6]
-    return outputs[0].mean(), outputs[5]
+    return _alignment_outputs(outputs, return_token_count)
 
 
 __all__ = [

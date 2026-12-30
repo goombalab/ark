@@ -151,3 +151,25 @@ def test_compiled_logits_loss_scalar_precision(compiled, dtype, smoothing, scale
     assert actual_grad.dtype == baseline_grad.dtype == x.dtype
     precision_policy.assert_close(actual, reference, baseline=baseline, kind="forward")
     precision_policy.assert_close(actual_grad, reference_grad, baseline=baseline_grad, kind="backward")
+
+
+def test_logits_to_keep_preserves_full_training_loss_and_gradients(fixed_samples, precision_policy):
+    torch.manual_seed(325)
+    model = make_model(fused=False).train()
+    ids = torch.randint(0, 128, (1, 17), device="cuda")
+
+    def run(keep):
+        model.zero_grad(set_to_none=True)
+        model.model.budget_lambda.fill_(.1)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            output = model(input_ids=ids, labels=ids, logits_to_keep=keep, return_dict=True)
+        output.loss.backward()
+        grads = {name: p.grad for name, p in model.named_parameters()}
+        return output.logits.detach(), output.loss.detach(), grads
+
+    logits, loss, grads = run(0)
+    last, limited_loss, limited_grads = run(1)
+    assert logits.shape == (1, 17, 128)
+    torch.testing.assert_close(last, logits[:, -1:], rtol=0, atol=0)
+    torch.testing.assert_close(limited_loss, loss, rtol=0, atol=0)
+    torch.testing.assert_close(limited_grads, grads, rtol=0, atol=0)

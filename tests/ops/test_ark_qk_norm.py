@@ -119,7 +119,7 @@ def test_fp32_normalization_extreme_forward_backward(rms, width, mode, precision
     for x, w, b in zip(reference_inputs, weights, biases):
         z = x if rms else x - x.mean(-1, keepdim=True)
         ys.append(z * torch.rsqrt(z.square().mean(-1, keepdim=True) + 1e-6) * w + b)
-    logs = [torch.where(y >= 0, torch.log1p(y.clamp_min(0)), y) for y in ys[:2]]
+    logs = [torch.where(y > 0, torch.log1p(y.clamp_min(0)), y) for y in ys[:2]]
     expected = (*ys, *logs)
     gradients = [torch.randn_like(y) for y in actual]
     ag = torch.autograd.grad(
@@ -161,6 +161,7 @@ def test_qk_norm_tile_selection_preserves_bitwise_outputs_and_gradients(dtype, l
         *(m.weight for m in modules),
         *(m.bias for m in modules),
         torch.float32,
+        False,  # is_decode
     )
     out = qk_norm(inputs, modules, feature_map=feature_map)
     for actual, expected in zip(out, ref):
@@ -201,7 +202,7 @@ def test_qk_norm_forward_and_gradients_match_independent_oracle(dtype, width, le
         logs = []
         for y in ys[:2]:
             z = y if ideal else y.float()
-            logs.append(z if feature_map == "log_exp" else torch.where(z >= 0, torch.log1p(z.clamp_min(0)), z))
+            logs.append(z if feature_map == "log_exp" else torch.where(z > 0, torch.log1p(z.clamp_min(0)), z))
         return ((*ys, *logs) if feature_map else tuple(ys)), (a, b, *weights)
 
     oracle, op = ref(True)
@@ -612,7 +613,7 @@ def test_qk_norm_shared_inputs_preserve_gradients_across_execution_modes(mode, d
             for y in ys[:2]:
                 z = y if ideal else y.float()
                 logs.append(z if feature_map == "log_exp" else
-                            torch.where(z >= 0, torch.log1p(z.clamp_min(0)), z))
+                            torch.where(z > 0, torch.log1p(z.clamp_min(0)), z))
             if feature_map == "raw_1plus_elu":
                 raw = []
                 for y in ys[:2]:

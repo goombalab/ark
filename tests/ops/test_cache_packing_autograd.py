@@ -3,11 +3,8 @@
 import pytest
 import torch
 
-from fla.ops.ark.packed_forgetting_attention.pack_kv import _compress_kv_eager, _may_overlap, compress_kv_into
-from fla.ops.ark.packed_forgetting_attention.prefill_metadata import (
-    _write_metadata_autograd,
-    write_prefill_metadata,
-)
+from fla.ops.ark.packed_forgetting_attention.pack_kv import _may_overlap, compress_kv_into
+from tests.ops.ark_packing_reference import _write_metadata_autograd, pack_reference, write_prefill_metadata
 from fla.ops.ark.packed_forgetting_attention.cache_packing import pack_prefill_cache
 
 # GPU cache adjoints preserve storage, tails, index ownership, and gradients.
@@ -140,7 +137,7 @@ def test_cache_pack_gpu_first_and_second_derivatives(dtype, shape, which):
     ].requires_grad_()
     mask = torch.rand(b, t, h, device="cuda") > 0.4
     results = []
-    for fn in [_compress_kv_eager, compress_kv_into]:
+    for fn in [pack_reference, compress_kv_into]:
         ko = torch.empty(b, cap, h, d * 2, device="cuda", dtype=dtype)[..., ::2]
         vo = torch.empty(b, cap, h, dv * 2, device="cuda", dtype=dtype)[..., ::2]
         idx = torch.empty(b, cap, h, device="cuda", dtype=torch.int64)
@@ -301,12 +298,14 @@ def test_real_payload_types_and_conversion_use_kernel(
         torch.empty(1, 2, device="cuda", dtype=torch.int64),
     ]
     expected = [torch.empty_like(x) for x in outputs]
-    _compress_kv_eager(k, v, mask, *expected)
+    pack_reference(k, v, mask, *expected)
 
     def forbidden(*args, **kwargs):
         raise AssertionError("unexpected eager fallback")
 
-    monkeypatch.setattr(mod, "_compress_kv_eager", forbidden)
+    monkeypatch.setattr(torch.Tensor, "cumsum", forbidden)
+    monkeypatch.setattr(torch.Tensor, "scatter_reduce_", forbidden)
+    monkeypatch.setattr(torch.Tensor, "gather", forbidden)
     mod.compress_kv_into(k, v, mask, *outputs)
     for actual, want in zip(outputs, expected):
         torch.testing.assert_close(actual, want, atol=0, rtol=0)
@@ -329,7 +328,9 @@ def test_interleaved_disjoint_buffers_are_not_alias_fallback(monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError("unexpected eager fallback")
 
-    monkeypatch.setattr(mod, "_compress_kv_eager", forbidden)
+    monkeypatch.setattr(torch.Tensor, "cumsum", forbidden)
+    monkeypatch.setattr(torch.Tensor, "scatter_reduce_", forbidden)
+    monkeypatch.setattr(torch.Tensor, "gather", forbidden)
     idx = torch.empty(1, 17, 2, device="cuda", dtype=torch.int64)
     nv = torch.empty(1, 2, device="cuda", dtype=torch.int32)
     mod.compress_kv_into(k, v, m, ko, vo, idx, nv)

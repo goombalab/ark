@@ -2,6 +2,7 @@
 
 import pytest
 import torch
+from tests.ops.ark_packing_reference import pack_reference
 
 from fla.ops.ark.packed_forgetting_attention.pack_kv import _pack_kv_bwd_op, fused_pack_kv
 
@@ -80,16 +81,13 @@ def run_case(B, T, H, D, Dv, density, dtype, execution=None):
         dK, dV = torch.autograd.grad(loss, (Kg, Vg))
         return Kc, Vc, key_idx, n_valid, dK, dV
 
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr("fla.ops.ark.packed_forgetting_attention.pack_kv._can_fuse_pack", lambda *tensors: False)
-        ref = run(lambda k, v, m: compress_kv(k, v, m))
-        new = run(fused_pack_kv, production=True)
-        for nm, a, b in zip(
-            ("Kc", "Vc", "key_idx", "n_valid", "dK", "dV"), ref, new
-        ):
-            check_equal(f"{tag} {nm}", a, b)
-        patch.undo()
-        routed = run(lambda k, v, m: compress_kv(k, v, m))
+    ref = run(pack_reference)
+    new = run(fused_pack_kv, production=True)
+    for nm, a, b in zip(
+        ("Kc", "Vc", "key_idx", "n_valid", "dK", "dV"), ref, new
+    ):
+        check_equal(f"{tag} {nm}", a, b)
+    routed = run(lambda k, v, m: compress_kv(k, v, m))
 
     for nm, a, b in zip(
         ("Kc", "Vc", "key_idx", "n_valid", "dK", "dV"), ref, routed
@@ -120,7 +118,6 @@ _COMPILED_SHAPES = ((2, 128, 2, 64, 64), (4, 2048, 2, 128, 64))
 
 def run_compiled_case(B, T, H, D, Dv, density, dtype):
     from fla.ops.ark.packed_forgetting_attention.pack_kv import fused_pack_kv
-    from fla.ops.ark.packed_forgetting_attention.pack_kv import compress_kv
 
     tag = f"compile[B={B} T={T} H={H} d={density} {str(dtype).split('.')[-1]}]"
     torch.manual_seed(
@@ -137,12 +134,10 @@ def run_compiled_case(B, T, H, D, Dv, density, dtype):
         Kc, Vc, _, _ = fn(Kg, Vg, isexp)
         return (Kc * r1).sum() + (Vc * r2).sum()
 
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr("fla.ops.ark.packed_forgetting_attention.pack_kv._can_fuse_pack", lambda *tensors: False)
-        Kg = K.detach().clone().requires_grad_(True)
-        Vg = V.detach().clone().requires_grad_(True)
-        loss_of(lambda k, v, m: compress_kv(k, v, m), Kg, Vg).backward()
-        ref_dK, ref_dV = Kg.grad, Vg.grad
+    Kg = K.detach().clone().requires_grad_(True)
+    Vg = V.detach().clone().requires_grad_(True)
+    loss_of(pack_reference, Kg, Vg).backward()
+    ref_dK, ref_dV = Kg.grad, Vg.grad
 
 
     # compiled fused path (reproduces the --training.compile training backward)
@@ -226,3 +221,37 @@ def test_counts_unpack_writes_all_rows(shape, retention, dtype):
         for a,e in zip(actual,expected):
             # Reindexing has an exact contract under both precision policies.
             torch.testing.assert_close(a,e,atol=0,rtol=0)
+
+
+def test_packing_requires_cuda():
+    from fla.ops.ark.packed_forgetting_attention.pack_kv import compress_kv, compress_kv_into
+
+    k = torch.zeros(1, 4, 1, 3)
+    mask = torch.ones(k.shape[:3], dtype=torch.bool)
+    idx = torch.empty_like(mask, dtype=torch.long)
+    counts = torch.empty(1, 1, dtype=torch.int32)
+    with pytest.raises(ValueError, match="same CUDA device"):
+        compress_kv(k, k, mask)
+    with pytest.raises(ValueError, match="same CUDA device"):
+        compress_kv_into(k, k, mask, k.clone(), k.clone(), idx, counts)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("length,density", [(0, 0.), (65, 0.), (513, .25), (65, 1.)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_shrink_preserves_dense_counts_and_gradients(length, density, dtype):
+    from fla.ops.ark.packed_forgetting_attention.pack_kv import compress_kv
+
+    torch.manual_seed(37)
+    k, v = [torch.randn(2, length, 3, d, device="cuda", dtype=dtype, requires_grad=True) for d in (7, 11)]
+    mask = torch.rand(k.shape[:3], device="cuda") < density
+    actual = compress_kv(k, v, mask, shrink=True, return_causal_counts=True)
+    expected = pack_reference(k, v, mask, shrink=True, return_causal_counts=True)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    grads = tuple(torch.randn_like(x) for x in actual[:2])
+    dk, dv = torch.autograd.grad(actual[:2], (k, v), grads)
+    if actual[0].size(1):
+        ref = torch.autograd.grad(expected[:2], (k, v), grads)
+    else:
+        ref = torch.zeros_like(k), torch.zeros_like(v)
+    torch.testing.assert_close((dk, dv), ref, rtol=0, atol=0)

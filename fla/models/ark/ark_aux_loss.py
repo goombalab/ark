@@ -50,7 +50,7 @@ have finite range and resolution. No absent-mass floor is introduced.
 
 from __future__ import annotations
 
-from typing import NamedTuple, Optional
+from typing import Optional
 
 import torch
 import torch.nn as nn
@@ -71,16 +71,6 @@ def compute_aux_budget_loss_from_frac(
         target_budget = 1.0
     deficit = float(target_budget) - linear_frac
     return deficit.clamp_min(0.0).pow(2)
-
-
-class LogFeatureAuxInput(NamedTuple):
-    q: torch.Tensor
-    k: torch.Tensor
-    q_preactivation: torch.Tensor
-    k_preactivation: torch.Tensor
-    log_decay: torch.Tensor
-    router_logits: torch.Tensor
-    sampled_queries: torch.Tensor
 
 
 class AuxLoss(nn.Module):
@@ -183,20 +173,6 @@ class AuxLoss(nn.Module):
             **common,
         )
 
-    def forward_log_feature_batch(self, inputs, *, linear_scale):
-        """Compute independent layer losses in one batched auxiliary operator."""
-        batch = inputs[0].q.shape[0]
-        q, k, q_pre, k_pre, decay, logits, indices = (
-            torch.cat(parts, dim=0) for parts in zip(*inputs)
-        )
-        alignment, linear, count = self.compute_alignment_fused(
-            q=q, k=k, q_feature=None, k_feature=None,
-            q_feature_preactivation=q_pre, k_feature_preactivation=k_pre,
-            logf_cumsum=decay, router_logits=logits, idx_override=indices,
-            linear_scale=linear_scale, return_token_count=True,
-        )
-        return alignment, linear.reshape(len(inputs), batch).sum(0), count.reshape(len(inputs), batch).sum(0)
-
     def forward(
         self,
         *,
@@ -210,7 +186,7 @@ class AuxLoss(nn.Module):
         q_feature_preactivation: Optional[torch.Tensor] = None,
         k_feature_preactivation: Optional[torch.Tensor] = None,
         idx_override: Optional[torch.Tensor] = None,
-        aux_loss_state: AuxLossForward | None = None,
+        aux_batch=None,
     ) -> dict[str, torch.Tensor] | None:
         if self.detach_inputs_for_aux_loss:
             # Preserve the exact forward values and dtypes while cutting every
@@ -232,11 +208,9 @@ class AuxLoss(nn.Module):
                 if k_feature_preactivation is None
                 else k_feature_preactivation.detach()
             )
-        if aux_loss_state is not None:
-            aux_loss_state.defer(LogFeatureAuxInput(
-                q, k, q_feature_preactivation, k_feature_preactivation,
-                logf_cumsum, router_logits, idx_override,
-            ))
+        if aux_batch is not None:
+            aux_batch.append((q, k, q_feature_preactivation, k_feature_preactivation,
+                              logf_cumsum, router_logits, idx_override))
             return None
         alignment_loss, linear_sum, token_count = self.compute_alignment_fused(
             q=q,
@@ -259,10 +233,6 @@ class AuxLoss(nn.Module):
         }
 
 
-_DEFAULT_AUX_ALIGNMENT = AuxLoss.compute_alignment_fused
-_DEFAULT_AUX_FORWARD = AuxLoss.forward
-
-
 @torch.library.custom_op("ark::snapshot_budget_coefficient", mutates_args=())
 def _snapshot_budget_coefficient(value: torch.Tensor) -> torch.Tensor:
     # The model updates the source buffer later in forward. Keep this snapshot
@@ -275,22 +245,56 @@ def _snapshot_budget_coefficient_fake(value):
     return torch.empty_like(value)
 
 
-def aggregate_aux_losses(model, layer_outputs, *, flush_and_update_lambda=True):
+# Bound the temporary concatenations. Small eager layers otherwise spend more
+# time submitting independent reductions than computing the auxiliary loss.
+_MAX_BATCHED_AUX_TOKENS = 1 << 17
+_AUX_ALIGNMENT = AuxLoss.compute_alignment_fused
+_AUX_FORWARD = AuxLoss.forward
+
+
+def can_batch_aux(model, tokens):
+    if torch.compiler.is_compiling() or model.gradient_checkpointing or len(model.layers) < 2:
+        return False
+    if tokens * len(model.layers) > _MAX_BATCHED_AUX_TOKENS:
+        return False
+    # Keep layer-local results observable for hooks and customized objectives.
+    if AuxLoss.compute_alignment_fused is not _AUX_ALIGNMENT or AuxLoss.forward is not _AUX_FORWARD:
+        return False
+    hooks = nn.modules.module
+    if hooks._global_forward_hooks or hooks._global_forward_pre_hooks:
+        return False
+    scale = getattr(model.layers[0].attn, "linear_scale", None)
+    for block in model.layers:
+        attn = block.attn
+        aux = getattr(attn, "aux_loss", None)
+        if (type(aux) is not AuxLoss or not attn.training or not aux.detach_inputs_for_aux_loss
+                or aux.feature_map not in _LOG_FEATURE_CODES or aux.feature_map != model.config.feature_map
+                or aux.router_threshold != model.config.router_threshold or attn.linear_scale != scale
+                or "compute_alignment_fused" in vars(aux)
+                or any(m._forward_hooks or m._forward_pre_hooks or "forward" in vars(m)
+                       for m in (block, attn, aux))):
+            return False
+    return True
+
+
+def aggregate_aux_losses(model, layer_outputs, *, flush_and_update_lambda=True, aux_batch=None):
     """Reduce per-layer losses while keeping routing counts separate by example."""
-    if not layer_outputs:
+    if aux_batch is not None:
+        attn = model.layers[0].attn
+        q, k, q_pre, k_pre, decay, logits, indices = (torch.cat(xs) for xs in zip(*aux_batch))
+        alignment_term, linear_sum, token_count = attn.aux_loss.compute_alignment_fused(
+            q=q, k=k, q_feature=None, k_feature=None, q_feature_preactivation=q_pre,
+            k_feature_preactivation=k_pre, logf_cumsum=decay, router_logits=logits,
+            idx_override=indices, linear_scale=attn.linear_scale, return_token_count=True,
+        )
+        linear_sum = linear_sum.view(len(aux_batch), -1).sum(0)
+        token_count = token_count.view(len(aux_batch), -1).sum(0)
+    elif layer_outputs:
+        alignment_term = torch.stack([output.alignment for output in layer_outputs]).sum() / len(model.layers)
+        linear_sum = torch.stack([output.linear_sum for output in layer_outputs]).sum(dim=0)
+        token_count = torch.stack([output.token_count for output in layer_outputs]).sum(dim=0)
+    else:
         return None
-
-    alignment_term = torch.stack([output.alignment for output in layer_outputs]).sum() / len(model.layers)
-    linear_sum = torch.stack([output.linear_sum for output in layer_outputs]).sum(dim=0)
-    token_count = torch.stack([output.token_count for output in layer_outputs]).sum(dim=0)
-    return _finish_aux_losses(
-        model, alignment_term, linear_sum, token_count,
-        flush_and_update_lambda=flush_and_update_lambda,
-    )
-
-
-def _finish_aux_losses(model, alignment_term, linear_sum, token_count, *, flush_and_update_lambda):
-    """Combine alignment and the mean per-example routing penalty."""
     linear_frac = linear_sum / token_count.clamp_min(1.0)
     # Keep the coefficient used by this microbatch even if the buffer updates.
     budget_value = model.budget_lambda.to(linear_frac.dtype)
@@ -302,67 +306,3 @@ def _finish_aux_losses(model, alignment_term, linear_sum, token_count, *, flush_
     raw_aux_loss = model.config.alignment_weight * alignment_term + budget_coefficient * budget_term
     model._record_aux_budget(linear_frac, budget_term, flush_and_update_lambda=flush_and_update_lambda)
     return raw_aux_loss
-
-
-class AuxLossForward:
-    """Own the auxiliary-loss inputs and aggregation for one model forward."""
-
-    def __init__(self, model, hidden_states, *, attention_mask, use_cache, output_attentions):
-        from fla.layers.ark import Ark
-
-        self._model = model
-        self._layer_outputs = []
-        self._deferred_inputs: list[LogFeatureAuxInput] | None = None
-        self.sampled_queries = None
-        if model.training and attention_mask is None:
-            self.sampled_queries = torch.randint(
-                0, hidden_states.shape[1],
-                (len(model.layers), hidden_states.shape[0], model.config.num_aux_queries),
-                device=hidden_states.device,
-            )
-
-        if (self.sampled_queries is not None and not use_cache and not model.gradient_checkpointing
-                and not output_attentions and not torch.compiler.is_compiling()
-                and model.config.feature_map in _LOG_FEATURE_CODES
-                and model.config.detach_inputs_for_aux_loss and len(model.layers) >= 8
-                and hidden_states.shape[0] * hidden_states.shape[1] * len(model.layers) <= 131072
-                and AuxLoss.compute_alignment_fused is _DEFAULT_AUX_ALIGNMENT
-                and AuxLoss.forward is _DEFAULT_AUX_FORWARD
-                and all(
-                    type(layer.attn) is Ark and type(layer.attn.aux_loss) is AuxLoss
-                    and layer.attn.aux_loss.feature_map == model.config.feature_map
-                    and layer.attn.aux_loss.router_threshold == model.config.router_threshold
-                    and layer.attn.aux_loss.detach_inputs_for_aux_loss
-                    and layer.attn.linear_scale == model.layers[0].attn.linear_scale
-                    and not layer.attn.aux_loss._forward_hooks and not layer.attn.aux_loss._forward_pre_hooks
-                    and not layer._forward_hooks and not layer._forward_pre_hooks
-                    and not layer.attn._forward_hooks and not layer.attn._forward_pre_hooks
-                    for layer in model.layers
-                )):
-            self._deferred_inputs = []
-
-    @property
-    def layer_kwargs(self):
-        return {} if self._deferred_inputs is None else {"aux_loss_state": self}
-
-    def defer(self, inputs: LogFeatureAuxInput):
-        self._deferred_inputs.append(inputs)
-
-    def record(self, layer_output):
-        if layer_output.alignment is not None:
-            self._layer_outputs.append(layer_output)
-
-    def finish(self, *, flush_and_update_lambda):
-        if self._deferred_inputs is None:
-            return aggregate_aux_losses(
-                self._model, self._layer_outputs, flush_and_update_lambda=flush_and_update_lambda,
-            )
-
-        first = self._model.layers[0].attn
-        totals = first.aux_loss.forward_log_feature_batch(
-            self._deferred_inputs, linear_scale=first.linear_scale,
-        )
-        self._deferred_inputs.clear()
-        return _finish_aux_losses(
-            self._model, *totals, flush_and_update_lambda=flush_and_update_lambda,
-        )

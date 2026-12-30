@@ -4,18 +4,15 @@ One forward sequence serves training and inference. Autograd owns shared
 backward preparation where its outputs permit it; inference retains no VJP
 workspace. Cache initialization and optional attention matrices are explicit.
 """
-from contextlib import nullcontext
 from typing import Dict, NamedTuple, Optional, Tuple
 
 import torch
 from torch.utils._python_dispatch import is_in_torch_dispatch_mode
 from fla.ops.utils.decay import log_decay, log_decay_prefix
-from fla.ops.utils import eager_cuda_launchers
 from fla.utils import is_hopper_device
 from .routing import routing_masks_from_logits
-from .qk_normalization import normalize_ark, normalize_for_cache_append
+from .qk_normalization import normalize_ark
 from .packed_forgetting_attention.pack_kv import (
-    _can_fuse_pack,
     _launch_fused_unpack_kv,
     compress_kv,
 )
@@ -25,33 +22,9 @@ from .log_state_recurrence import fused_decode_step_logstate, normalized_ark_log
 from .materialize import materialize_mixture_attention
 
 
-EAGER_TRAINING_SHAPE = eager_cuda_launchers.TrainingShape(chunk_size=64, short_bounds=(5, 8))
-
-
 @torch.compiler.assume_constant_result
 def _inference_mode_enabled() -> bool:
     return torch.is_inference_mode_enabled()
-
-
-def enable_eager_cuda_launchers(
-    hidden_states, config, *, training, use_cache, output_attentions, gradient_checkpointing,
-):
-    if (
-        not torch.compiler.is_compiling()
-        and training
-        and torch.is_grad_enabled()
-        and not use_cache
-        and not output_attentions
-        and not gradient_checkpointing
-        and config.feature_map == "1+elu"
-        and (config.num_heads, config.num_kv_heads, config.head_qk_dim) == (20, 4, 128)
-        and hidden_states.shape[-1] == 2560
-        and EAGER_TRAINING_SHAPE.matches(hidden_states)
-        and torch.is_autocast_enabled("cuda")
-        and torch.get_autocast_dtype("cuda") == torch.bfloat16
-    ):
-        return eager_cuda_launchers.scope(hidden_states, EAGER_TRAINING_SHAPE)
-    return nullcontext()
 
 
 class GradientNeeds(NamedTuple):
@@ -363,8 +336,6 @@ def _prepare_attention_prefill(
             is_softmax=is_softmax,
             causal_counts=causal_counts,
         )
-        if not layer.use_nope:
-            layer_state.certify_retained_decode_prefix()
         cached = layer_state.get_prefill_attn_inputs()
         attn_inputs = _PrefillAttentionInputs(
             k=cached.k,
@@ -394,7 +365,7 @@ def can_fuse_decode_postprocessing(layer, hidden_states):
     )
 
 
-def _decode(layer, hidden_states, projected, layer_state, *, retain_preactivations, load_output_weights_early=False):
+def _decode(layer, hidden_states, projected, layer_state, *, retain_preactivations):
     fused = (
         not layer.use_nope
         and can_fuse_decode_postprocessing(layer, hidden_states)
@@ -435,23 +406,9 @@ def _decode(layer, hidden_states, projected, layer_state, *, retain_preactivatio
         and log_mass.dtype == log_scratch.dtype
         and log_mass.is_contiguous() and log_scratch.is_contiguous()
     )
-    coefficient_args = {}
-    if (
-        overlap and not torch.compiler.is_compiling() and torch.cuda.is_current_stream_capturing()
-        and layer.feature_map == "1+elu"
-        and log_mass.dtype == log_scratch.dtype == torch.float32
-        and projected.decay_logits.shape == projected.router_logits.shape == (batch, 1, kv_heads)
-    ):
-        coefficient_args = dict(old_log_mass=log_mass, updated_log_mass=log_scratch, pair_query=True)
-    normalized = normalize_for_cache_append(
-        layer, projected, pair_qk=not coefficient_args, **coefficient_args,
-    ) if overlap else None
-    append_waits_for_norm = normalized is not None
-    decode_coefficients = None if normalized is None else normalized.decode_coefficients
-    if normalized is None:
-        normalized = normalize_ark(
-            layer, projected, is_decode=True, retain_preactivations=retain_preactivations,
-        )
+    normalized = normalize_ark(
+        layer, projected, is_decode=True, retain_preactivations=retain_preactivations,
+    )
     check_capacity = layer.layer_idx == 0
     if fused:
         layer_state.step(
@@ -461,9 +418,8 @@ def _decode(layer, hidden_states, projected, layer_state, *, retain_preactivatio
             decay_out=logf, softmax_mask_out=soft[:, 0, :],
             linear_mask_out=linear,
             normalizer=layer.gate_logit_normalizer, threshold=layer.router_threshold,
-            copy_log_snapshot=overlap and decode_coefficients is None,
+            copy_log_snapshot=overlap,
             release_scan=overlap,
-            wait_for_norm=append_waits_for_norm,
             check_capacity=check_capacity,
         )
         router_logits = projected.router_logits
@@ -493,11 +449,8 @@ def _decode(layer, hidden_states, projected, layer_state, *, retain_preactivatio
         log_mass_scratch=state_buffers.log_mass_scratch,
         _retained_cache_is_causal=layer_state.retained_decode_prefix_is_causal,
         _retained_has_decay=not layer.use_nope,
-        _retained_norm_bound=layer_state.retained_decode_bound,
         _snapshot_ready=overlap,
         _append_released=overlap,
-        load_output_weights_early=load_output_weights_early,
-        _recurrent_coefficients=decode_coefficients,
     )
     return output
 
@@ -512,7 +465,7 @@ def _prefill(
     prefill_q_pos_start: Optional[torch.Tensor] = None,
     *,
     logf_cumsum: torch.Tensor,
-    aux_loss_state=None,
+    aux_batch=None,
 ) -> tuple[
     torch.Tensor,
     Optional[torch.Tensor],
@@ -539,14 +492,13 @@ def _prefill(
             q_feature_preactivation=q_pre,
             k_feature_preactivation=k_pre,
             idx_override=idx_override,
-            **({} if aux_loss_state is None else {"aux_loss_state": aux_loss_state}),
+            **({"aux_batch": aux_batch} if aux_batch is not None else {}),
         )
 
     can_pack_inside_attention = (
         not use_cache and not output_attentions
         and torch.is_grad_enabled() and not torch.compiler.is_compiling()
         and not is_in_torch_dispatch_mode()
-        and _can_fuse_pack(features.k, features.v, features.is_softmax)
     )
     if can_pack_inside_attention:
         q_log, k_log = features.recurrent_features
@@ -591,7 +543,7 @@ class ArkAttentionOutput(NamedTuple):
 def ark_attention(
     layer, hidden_states, projected, *, is_decode, layer_state=None,
     use_cache=False, output_attentions=False, aux_idx_all=None,
-    prefill_q_pos_start=None, aux_loss_state=None, load_output_weights_early=False,
+    prefill_q_pos_start=None, aux_batch=None,
 ) -> ArkAttentionOutput:
     """Prepare and execute Ark attention from already-projected inputs.
 
@@ -601,7 +553,7 @@ def ark_attention(
     if is_decode:
         return ArkAttentionOutput(_decode(
             layer, hidden_states, projected, layer_state,
-            retain_preactivations=output_attentions, load_output_weights_early=load_output_weights_early,
+            retain_preactivations=output_attentions,
         ), None, None)
     logf, prefix = log_decay_prefix(
         projected.decay_logits, layer.gate_logit_normalizer,
@@ -620,6 +572,5 @@ def ark_attention(
     features = _prepare_features(projected, normalized, logf, router_logits, soft, linear)
     return ArkAttentionOutput(*_prefill(
         layer, features, layer_state, use_cache, output_attentions,
-        aux_idx_all, prefill_q_pos_start, logf_cumsum=prefix,
-        aux_loss_state=aux_loss_state,
+        aux_idx_all, prefill_q_pos_start, logf_cumsum=prefix, aux_batch=aux_batch,
     ))

@@ -26,9 +26,8 @@ from torch.distributed import DeviceMesh
 from torch.distributed.tensor import Replicate, Shard, distribute_module
 from torch.distributed.tensor.parallel import ParallelStyle
 
-from fla.ops.utils import eager_cuda_launchers
 from fla.modules.norm_grad import finalize_norm_grads
-from fla.utils import get_multiprocessor_count, input_guard, is_hopper_device, is_nvidia
+from fla.utils import get_multiprocessor_count, input_guard, is_hopper_device, is_nvidia, use_eager_pdl
 
 # Hoist device property query out of torch.compile/fullgraph path.
 # Assumes one visible GPU class (true for your current setup).
@@ -283,8 +282,12 @@ def layer_norm_fwd_kernel1(
     HAS_RESIDUAL: tl.constexpr,
     STORE_RESIDUAL_OUT: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
-    HAS_BIAS: tl.constexpr
+    HAS_BIAS: tl.constexpr,
+    RELEASE: tl.constexpr = False,
 ):
+    # Let a dependent projection start its setup while this row normalizes.
+    if RELEASE:
+        tl.extra.cuda.gdc_launch_dependents()
     i_t = tl.program_id(0).to(tl.int64)
     i_g = i_t % G
 
@@ -673,6 +676,8 @@ def layer_norm_fwd(
             IS_RMS_NORM=is_rms_norm,
             HAS_RESIDUAL=residual is not None,
             STORE_RESIDUAL_OUT=res_out is not None,
+            RELEASE=(is_rms_norm and residual is None and use_eager_pdl(x.device)
+                     and T <= torch.cuda.get_device_properties(x.device).multi_processor_count),
             HAS_WEIGHT=weight is not None,
             HAS_BIAS=bias is not None,
         )
@@ -805,10 +810,6 @@ def layer_norm_bwd(
 class LayerNormFunction(torch.autograd.Function):
 
     @staticmethod
-    @eager_cuda_launchers.autograd_forward(
-        attributes=("eps", "is_rms_norm", "num_groups", "has_residual", "prenorm", "x_dtype"),
-        shape_attribute="x_shape_og",
-    )
     @input_guard
     def forward(
         ctx,
@@ -863,10 +864,6 @@ class LayerNormFunction(torch.autograd.Function):
         return y if not prenorm else (y, res_out.reshape(x_shape_og))
 
     @staticmethod
-    @eager_cuda_launchers.autograd_backward(
-        attributes=("x_shape_og", "eps", "is_rms_norm", "num_groups", "has_residual", "prenorm", "x_dtype"),
-        shape_attribute="x_shape_og", flat_rows=(0, 4),
-    )
     @input_guard
     def backward(ctx, dy, *args):
         x, weight, bias, mean, rstd = ctx.saved_tensors
