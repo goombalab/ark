@@ -2032,7 +2032,7 @@ def _initialize_partial_gradients(
                      0., (k[:, None] < nv) & (v[None, :] < DV))
 
 
-def _backward_schedule(T_q, T_k, D, D_v, G, dtypes, device, hopper, wide_hopper, direct_dq):
+def _backward_schedule(T_q, T_k, D, D_v, G, dtypes, device, hopper, prepared_query_block, direct_dq):
     """Choose tiles and query/key partitions once, in order of precedence."""
     short = T_q <= 64 and T_k <= 64
     bf16 = all(dtype == torch.bfloat16 for dtype in dtypes)
@@ -2044,7 +2044,7 @@ def _backward_schedule(T_q, T_k, D, D_v, G, dtypes, device, hopper, wide_hopper,
     )
     if hopper:
         key_block = 64 if direct_dq and T_k <= 64 else hopper.BLOCK_K
-        tile = (32 if wide_hopper else hopper.BLOCK_Q, key_block, 8, 1)
+        tile = (prepared_query_block, key_block, 8, 1)
         return tile, G * hopper.QUERY_PARTS, hopper.KEY_PARTS, tuned, long_d64
     if long_d64:
         return (64, 64, 4, 1), G * 12, 32, tuned, long_d64
@@ -2173,7 +2173,6 @@ def _launch_packed_attention_backward(
         grad_log_norm = grad_log_norm.contiguous()
     hopper = None
     tile = _hopper_query_tile(Q, K, V, has_decay=has_logf, joint=prepared is not None)
-    wide_hopper = tile == 32
     prepared_query_block = tile or 128
     if (
         tile and (prepared is None or (
@@ -2223,7 +2222,7 @@ def _launch_packed_attention_backward(
     BLOCK_DV = max(16, host_next_power_of_2(D_v))
 
     tile_config, query_splits, key_parts, tuned_bf16, long_h100_d64 = _backward_schedule(
-        T_q, T_k, D, D_v, G, (Q.dtype, K.dtype, V.dtype), device, hopper, wide_hopper, direct_dq,
+        T_q, T_k, D, D_v, G, (Q.dtype, K.dtype, V.dtype), device, hopper, prepared_query_block, direct_dq,
     )
     share_kv_parts = T_q >= 4096 and (D >= 128 or T_q >= 8192)
     kv_parts = 1 if share_kv_parts else query_splits

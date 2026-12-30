@@ -391,7 +391,7 @@ def _grouped_retained_scan(
 
 
 
-@triton.jit(do_not_specialize=["SPLITS"])
+@triton.jit
 def _grouped_recurrent_update_readout(
     q_log,                 # [B,HQ,K]
     k_log,                 # [B,H,K]
@@ -427,10 +427,9 @@ def _grouped_recurrent_update_readout(
     G: tl.constexpr,
     BK: tl.constexpr,
     BV: tl.constexpr,
-    SPLITS,
-    split_counts, HK: tl.constexpr, ADAPTIVE: tl.constexpr, MERGE_TILE: tl.constexpr,
+    SPLITS: tl.constexpr,
+    split_counts, HK: tl.constexpr, MERGE_TILE: tl.constexpr,
     INPLACE: tl.constexpr = False, WAIT_FOR_SCAN: tl.constexpr = False,
-    SINGLE_MERGE_GROUP: tl.constexpr = False,
 ):
     pid_v = tl.program_id(0).to(tl.int64)
     bh = tl.program_id(1).to(tl.int64)
@@ -543,7 +542,7 @@ def _grouped_recurrent_update_readout(
     attention_mass = tl.zeros((Q,), tl.float32)
     attention_acc = tl.zeros((Q, BV), tl.float32)
     attention_valid = tl.full((Q,), True, tl.int1)
-    if ADAPTIVE:
+    if split_counts is not None:
         qcounts = tl.load(split_counts+b*HK+hq//(HQ//HK),valid_query,0)
         split_end = tl.max(qcounts,0)
     else:
@@ -553,10 +552,7 @@ def _grouped_recurrent_update_readout(
     # merge raises register pressure throughout this fused kernel even when its
     # extra lanes are masked. Stream these small budgets one partial at a time;
     # keep wider reductions for larger budgets and imbalanced long histories.
-    if SINGLE_MERGE_GROUP:
-        tl.static_assert(not ADAPTIVE)
-    merge_end = MERGE_TILE if SINGLE_MERGE_GROUP else split_end
-    for base in range(0, merge_end, MERGE_TILE):
+    for base in range(0, split_end, MERGE_TILE):
         ss = base+tl.arange(0,MERGE_TILE)
         active = valid_query[None,:] & (ss[:,None]<qcounts[None,:])
         sm = tl.load(m_part+ss[:,None]*s_m_part_s+pid_bhq[None,:]*s_m_part_bhq+pid_v*s_m_part_nv,active,-float('inf'))

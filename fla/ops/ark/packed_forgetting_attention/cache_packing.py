@@ -1,16 +1,8 @@
 """Shared retained-KV scatter and cache-metadata producer, with a GPU VJP."""
 
 import torch
-from .pack_kv import _may_overlap, _overlapping_layout, _pack_kv_bwd_op, pack_retained_kv
+from .pack_kv import _may_overlap, _pack_kv_bwd_op, _validate_destinations, pack_retained_kv
 from .prefill_metadata import _metadata_bwd_op
-
-
-
-def _validate_destinations(outputs):
-    if any(_overlapping_layout(x) for x in outputs) or any(
-        _may_overlap(x, y) for i, x in enumerate(outputs) for y in outputs[i + 1:]
-    ):
-        raise ValueError("prefill cache destinations must be disjoint")
 
 
 @torch.library.custom_op("ark::validate_prefill_destinations", mutates_args=())
@@ -23,22 +15,6 @@ def _validate_prefill_destinations(outputs: list[torch.Tensor]) -> torch.Tensor:
 @_validate_prefill_destinations.register_fake
 def _validate_prefill_destinations_fake(outputs):
     return torch.empty((), dtype=torch.bool, device="cpu")
-
-
-@torch.library.custom_op("ark::pack_prefill_cache_into", mutates_args=("outputs",))
-def _pack_prefill_cache_into(
-    k: torch.Tensor, v: torch.Tensor, mask: torch.Tensor, log: torch.Tensor,
-    outputs: list[torch.Tensor], retained_empty: bool,
-) -> None:
-    pack_prefill_cache(
-        k, v, mask, log, *outputs[:9], retained_empty=retained_empty,
-        causal_counts=outputs[9] if len(outputs) == 10 else None,
-    )
-
-
-@_pack_prefill_cache_into.register_fake
-def _pack_prefill_cache_into_fake(k, v, mask, log, outputs, retained_empty):
-    return None
 
 
 class _Pack(torch.autograd.Function):
@@ -104,11 +80,6 @@ def pack_prefill_cache(
 ):
     if not k.is_cuda or any(x.device != k.device for x in (v, mask, log, kc, vc, index, counts, lo, last, lk, qp, pos)):
         raise ValueError("Prefill packing requires all tensors on the same CUDA device")
-    if torch.compiler.is_compiling() and not torch.is_grad_enabled():
-        _pack_prefill_cache_inference(
-            k, v, mask, log, kc, vc, index, counts, lo, last, lk, qp, pos,
-            retained_empty, causal_counts)
-        return
     b, t, h, _ = k.shape
     if (
         v.shape[:3] != (b, t, h)
@@ -137,7 +108,10 @@ def pack_prefill_cache(
     )
     if torch.compiler.is_compiling():
         if not differentiable:
-            _pack_prefill_cache_into(k, v, mask, log, list(outputs), retained_empty)
+            _pack_prefill_cache_inference(
+                k, v, mask, log, kc, vc, index, counts, lo, last, lk, qp, pos,
+                retained_empty, causal_counts,
+            )
             return
         torch._assert_async(_validate_prefill_destinations(list(outputs)),
                             "prefill cache destinations must be disjoint")

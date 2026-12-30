@@ -67,7 +67,8 @@ class GatedMLP(nn.Module):
         gate, y = project_linear((self.gate_proj, self.up_proj), x)
 
         # The fused operator reads weights directly, bypassing custom forwards and hooks.
-        if self.fuse_swiglu and _can_bypass_module_calls((self.down_proj,)):
+        if (self.fuse_swiglu and type(self.down_proj) in (nn.Linear, FP32GradLinear)
+                and _can_bypass_module_calls((self.down_proj,))):
             return self.swiglu_linear(gate, y, self.down_proj.weight, self.down_proj.bias)
         else:
             return self.down_proj(swiglu(gate, y))

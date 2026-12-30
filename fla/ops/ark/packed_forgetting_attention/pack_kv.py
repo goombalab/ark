@@ -247,20 +247,18 @@ def pack_retained_kv_into(
 
 
 @torch.compiler.disable(reason="Storage-overlap inspection has no traceable PyTorch operator")
-def _packing_has_overlap(K, V, mask, Kc, Vc, key_idx, n_valid, *, outputs_only=False):
-    outputs = (Kc, Vc, key_idx, n_valid)
-    inputs = (K, V, mask)
-    aliased = not outputs_only and any(_may_overlap(x, y) for x in inputs for y in outputs)
-    aliased |= any(_may_overlap(x, y) for i, x in enumerate(outputs) for y in outputs[i+1:])
-    return aliased or any(_overlapping_layout(x) for x in outputs)
+def _validate_destinations(outputs):
+    if any(_overlapping_layout(x) for x in outputs) or any(
+        _may_overlap(x, y) for i, x in enumerate(outputs) for y in outputs[i + 1:]
+    ):
+        raise ValueError("KV packing destinations must be disjoint and non-overlapping")
 
 
 def _pack_retained_kv_into_checked(K, V, mask, Kc, Vc, key_idx, n_valid, retained_empty=False):
     """Shared layout/alias checks and packing for eager and opaque dispatch."""
-    if _packing_has_overlap(K, V, mask, Kc, Vc, key_idx, n_valid):
-        if _packing_has_overlap(K, V, mask, Kc, Vc, key_idx, n_valid, outputs_only=True):
-            raise ValueError("KV packing destinations must be disjoint and non-overlapping")
-        outputs = (Kc, Vc, key_idx, n_valid)
+    outputs = (Kc, Vc, key_idx, n_valid)
+    _validate_destinations(outputs)
+    if any(_may_overlap(x, y) for x in (K, V, mask) for y in outputs):
         staged = tuple(torch.empty_like(x) for x in outputs)
         pack_retained_kv(K, V, mask, *staged, retained_empty)
         for destination, source in zip(outputs, staged):
@@ -732,8 +730,7 @@ def compress_kv_into(
     m = isexp.bool()
     outputs = (Kc, Vc, key_idx, n_valid)
     if torch.is_grad_enabled() and any(x.requires_grad for x in (K, V, Kc, Vc)):
-        if _packing_has_overlap(K, V, m, *outputs, outputs_only=True):
-            raise ValueError("KV packing destinations must be disjoint and non-overlapping")
+        _validate_destinations(outputs)
         # Functional packing keeps the registered backward. copy_ preserves
         # gradients to destination views and untouched parts of their owners.
         packed = fused_pack_kv(K, V, m, retained_empty=retained_empty, capacity=Tk)

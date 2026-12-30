@@ -291,8 +291,8 @@ class Ark(nn.Module):
         aux_idx_all: Optional[torch.Tensor] = None,
         attention_max_elements: Optional[int] = None,
         norm_workspace=None,
-        aux_batch=None,
         prefill_q_pos_start: Optional[torch.Tensor] = None,
+        aux_batch=None,
         **kwargs: Unpack[Dict],
     ) -> Tuple[
         torch.Tensor,

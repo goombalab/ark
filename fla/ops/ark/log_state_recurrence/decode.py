@@ -689,8 +689,6 @@ def fused_decode_step_logstate(
         BV=plan.BV,
         SPLITS=0 if plan.adaptive else plan.per_head_splits,
         MERGE_TILE=merge_tile,
-        ADAPTIVE=plan.adaptive,
-        SINGLE_MERGE_GROUP=not plan.adaptive and plan.per_head_splits <= merge_tile,
         INPLACE=inplace_state,
         WAIT_FOR_SCAN=dependent_launch,
         launch_pdl=dependent_launch,

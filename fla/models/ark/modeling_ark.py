@@ -141,6 +141,7 @@ class ArkBlock(nn.Module):
         aux_idx_all: Optional[torch.Tensor] = None,
         norm_workspace=None,
         prefill_q_pos_start: Optional[torch.Tensor] = None,
+        aux_batch=None,
         **kwargs: Unpack[Dict]
     ) -> ArkBlockOutput:
         residual = hidden_states
@@ -157,6 +158,7 @@ class ArkBlock(nn.Module):
             aux_idx_all=aux_idx_all,
             norm_workspace=norm_workspace,
             prefill_q_pos_start=prefill_q_pos_start,
+            aux_batch=aux_batch,
             **kwargs
         )
 
