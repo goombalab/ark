@@ -2072,6 +2072,10 @@ def _backward_schedule(T_q, T_k, D, D_v, G, dtypes, device, hopper, wide_hopper,
 
     if short:
         return tile, G, 1 if tuned else host_cdiv(T_k, tile[1]), tuned, long_d64
+    # Give each key tile a single owner per query partition. This avoids
+    # a serial key loop for wide heads and balances the causal work.
+    if tuned and D > 64 and T_q >= 4096:
+        return tile, G * 4, max(1, host_cdiv(T_k, tile[1])), tuned, long_d64
     if tuned and T_q > 4096:
         parts = 12
     elif D >= 128 and T_q >= 4096:

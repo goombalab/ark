@@ -13,7 +13,7 @@ import triton
 import triton.language as tl
 
 from fla.modules.norm_grad import finalize_norm_grads
-from fla.utils import get_multiprocessor_count, input_guard
+from fla.utils import get_multiprocessor_count, input_guard, use_eager_pdl
 
 # Hoist device property query out of torch.compile/fullgraph path.
 # Assumes one visible GPU class (true for your current setup).
@@ -141,7 +141,10 @@ def layer_norm_gated_fwd_kernel1(
     HAS_BIAS: tl.constexpr,
     G_HEADS: tl.constexpr = 0,
     G_BATCH_STRIDE: tl.constexpr = 0,
+    WAIT: tl.constexpr = False,
 ):
+    if WAIT:
+        tl.extra.cuda.gdc_wait()
     i_t = tl.program_id(0)
     x += i_t * D
     y += i_t * D
@@ -1328,12 +1331,14 @@ def _projected_gate_forward(x, g, w, b, activation, eps, needs_grad):
         bt = 1
         nw = _gated_norm_row_warps(T, D)
     if T:
-        if shape[1] == 1 and not g.is_contiguous():
+        if shape[1] == 1:
+            overlap = use_eager_pdl(x.device)
             layer_norm_gated_fwd_kernel1[(T,)](
                 x, g, y, w, b, None, None, None, r, eps, D,
                 triton.next_power_of_2(D), ACTIVATION=activation,
                 IS_RMS_NORM=True, G_HEADS=g.shape[-2],
-                G_BATCH_STRIDE=g.stride(0), num_warps=_gated_norm_row_warps(T, D),
+                G_BATCH_STRIDE=g.stride(0), num_warps=1 if D <= 128 else _gated_norm_row_warps(T, D),
+                WAIT=overlap, launch_pdl=overlap,
             )
         else:
             layer_norm_gated_fwd_kernel[(triton.cdiv(T, bt),)](

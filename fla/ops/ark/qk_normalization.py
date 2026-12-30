@@ -16,7 +16,7 @@ from fla.modules.layernorm import RMSNorm, layer_norm_bwd
 from fla.modules.layernorm import _grouped_log_feature_grad_kernel as _log_norm_grad_kernel
 
 from fla.ops.ark.projections import ArkProjectionOutputs
-from fla.utils import host_cdiv, host_next_power_of_2
+from fla.utils import host_cdiv, host_next_power_of_2, use_eager_pdl
 
 if TYPE_CHECKING:
     from fla.layers.ark import Ark
@@ -215,7 +215,10 @@ def _qk_norm_forward_kernel(
     BT: tl.constexpr,
     FEATURE_MAP: tl.constexpr,
     DECODE: tl.constexpr,
+    RELEASE_APPEND: tl.constexpr = False,
 ):
+    if RELEASE_APPEND:
+        tl.extra.cuda.gdc_launch_dependents()
     s = tl.program_id(0)
     n0 = tl.cdiv(T0, BT)
     n1 = tl.cdiv(T1, BT)
@@ -369,6 +372,7 @@ def _qk_norm_forward(eps, rms, tile, warps, feature_map, args, *, need_stats, re
             tile,
             feature_map or "none",
             is_decode,
+            RELEASE_APPEND=is_decode and use_eager_pdl(xs[0].device),
             num_warps=warps,
             num_stages=1,
         )

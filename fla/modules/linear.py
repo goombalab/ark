@@ -22,7 +22,7 @@ import triton.language as tl
 
 from fla.ops.utils.matmul import matmul_fp32_bf16, matmul_tile
 from fla.ops.utils.pack import pack_tensors_kernel
-from fla.utils import host_cdiv, is_hopper_device
+from fla.utils import host_cdiv, is_hopper_device, use_eager_pdl
 
 
 # %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
@@ -430,16 +430,18 @@ class Linear(nn.Module):
         if any(module is not None and module._modules for module in inspected):
             inspected = (module for module in self.modules() if module is not self)
         hooked = not _can_bypass_module_calls(inspected)
-        packed = (not hooked and x.ndim == 3 and x.numel() > 0 and (amp or bf16)
-                  and is_hopper_device(x.device) and self._has_prepared_parameters())
-        if packed:
+        # LoRA reads its live up-projection weights. Only the packed base
+        # projection depends on the original parameter storage.
+        grouped = (not hooked and x.ndim == 3 and x.numel() > 0 and (amp or bf16)
+                   and is_hopper_device(x.device))
+        if grouped and self._has_prepared_parameters():
             outputs = self._forward_packed(x, amp, detach_input, contiguous_outputs)
             if not self.lora_bases:
                 return outputs
         else:
             outputs = self._forward_live(x, amp, detach_input, hooked)
         if self.lora_bases:
-            outputs = complete_lora_projections(outputs, self._modules, self.lora_bases, grouped=packed)
+            outputs = complete_lora_projections(outputs, self._modules, self.lora_bases, grouped=grouped)
         return {name: outputs[name] for name in self.output_names}
 
 
@@ -616,12 +618,15 @@ def _biased_projection_kernel(
     X, Weight, Bias, Output,
     M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
     BK: tl.constexpr,
+    WAIT: tl.constexpr = False,
 ):
     """Add bias to the FP32 accumulator before the sole BF16 output rounding."""
     rows = tl.program_id(0).to(tl.int64) * 16 + tl.arange(0, 16)
-    cols = tl.program_id(1).to(tl.int64) * 32 + tl.arange(0, 32)
+    cols = tl.program_id(1).to(tl.int64) * 16 + tl.arange(0, 16)
     offsets = tl.arange(0, BK)
-    acc = tl.full((16, 32), 0, tl.float32)
+    acc = tl.full((16, 16), 0, tl.float32)
+    if WAIT:
+        tl.extra.cuda.gdc_wait()
     for block in range(tl.cdiv(K, BK)):
         keys = block * BK + offsets
         x = tl.load(
@@ -833,11 +838,13 @@ def _packed_projection_forward(x, layout, params, packed=None, materialize_indic
             rows, features = flat.shape
             width = host_cdiv(sum(packed.widths), 8) * 8
             result = torch.empty((rows, width), device=x.device, dtype=x.dtype)
-            wide_small = features >= 2048 and features % 512 == 0 and rows <= 16
-            key_tile = 512 if wide_small else (256 if features % 128 else 128)
-            _biased_projection_kernel[(host_cdiv(rows, 16), host_cdiv(width, 32))](
+            # One warp owns a 16x16 output tile, keeping single-token
+            # projections parallel across the output channels.
+            overlap = use_eager_pdl(x.device)
+            _biased_projection_kernel[(host_cdiv(rows, 16), host_cdiv(width, 16))](
                 flat, weight, packed.bias, result, rows, width, features,
-                BK=key_tile, num_warps=2 if wide_small else 4,
+                WAIT=overlap, launch_pdl=overlap,
+                BK=256, num_warps=1,
             )
             result = result.view(*x.shape[:-1], width)
         else:
@@ -1238,8 +1245,10 @@ def project_packed_linear(x, params=(), layout=None, *, packed=None, materialize
 def complete_lora_projections(outputs, modules, associations, *, grouped=True):
     """Finish declared adaptations, consuming private down-projection outputs."""
     pending = tuple(name for name in associations if name + ".0" in outputs)
-    operands = tuple((outputs[associations[name]], outputs[name + ".0"], modules[name][1].weight)
-                     for name in pending) if grouped and len(pending) == 2 else ()
+    operands = ()
+    if grouped and len(pending) == 2 and all(modules[name][1].bias is None for name in pending):
+        operands = tuple((outputs[associations[name]], outputs[name + ".0"], modules[name][1].weight)
+                         for name in pending)
     if operands and all(base.is_cuda and base.dtype == down.dtype == torch.bfloat16
                         and weight.shape == (base.shape[-1], down.shape[-1])
                         for base, down, weight in operands):

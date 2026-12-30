@@ -186,7 +186,8 @@ class AuxLoss(nn.Module):
         q_feature_preactivation: Optional[torch.Tensor] = None,
         k_feature_preactivation: Optional[torch.Tensor] = None,
         idx_override: Optional[torch.Tensor] = None,
-    ) -> dict[str, torch.Tensor]:
+        aux_batch=None,
+    ) -> dict[str, torch.Tensor] | None:
         if self.detach_inputs_for_aux_loss:
             # Preserve the exact forward values and dtypes while cutting every
             # non-router auxiliary path. EXP/1+ELU use preactivations; ReLU
@@ -207,6 +208,10 @@ class AuxLoss(nn.Module):
                 if k_feature_preactivation is None
                 else k_feature_preactivation.detach()
             )
+        if aux_batch is not None:
+            aux_batch.append((q, k, q_feature_preactivation, k_feature_preactivation,
+                              logf_cumsum, router_logits, idx_override))
+            return None
         alignment_loss, linear_sum, token_count = self.compute_alignment_fused(
             q=q,
             k=k,
@@ -240,14 +245,56 @@ def _snapshot_budget_coefficient_fake(value):
     return torch.empty_like(value)
 
 
-def aggregate_aux_losses(model, layer_outputs, *, flush_and_update_lambda=True):
-    """Reduce per-layer losses while keeping routing counts separate by example."""
-    if not layer_outputs:
-        return None
+# Bound the temporary concatenations. Small eager layers otherwise spend more
+# time submitting independent reductions than computing the auxiliary loss.
+_MAX_BATCHED_AUX_TOKENS = 1 << 17
+_AUX_ALIGNMENT = AuxLoss.compute_alignment_fused
+_AUX_FORWARD = AuxLoss.forward
 
-    alignment_term = torch.stack([output.alignment for output in layer_outputs]).sum() / len(model.layers)
-    linear_sum = torch.stack([output.linear_sum for output in layer_outputs]).sum(dim=0)
-    token_count = torch.stack([output.token_count for output in layer_outputs]).sum(dim=0)
+
+def can_batch_aux(model, tokens):
+    if torch.compiler.is_compiling() or model.gradient_checkpointing or len(model.layers) < 2:
+        return False
+    if tokens * len(model.layers) > _MAX_BATCHED_AUX_TOKENS:
+        return False
+    # Keep layer-local results observable for hooks and customized objectives.
+    if AuxLoss.compute_alignment_fused is not _AUX_ALIGNMENT or AuxLoss.forward is not _AUX_FORWARD:
+        return False
+    hooks = nn.modules.module
+    if hooks._global_forward_hooks or hooks._global_forward_pre_hooks:
+        return False
+    scale = getattr(model.layers[0].attn, "linear_scale", None)
+    for block in model.layers:
+        attn = block.attn
+        aux = getattr(attn, "aux_loss", None)
+        if (type(aux) is not AuxLoss or not attn.training or not aux.detach_inputs_for_aux_loss
+                or aux.feature_map not in _LOG_FEATURE_CODES or aux.feature_map != model.config.feature_map
+                or aux.router_threshold != model.config.router_threshold or attn.linear_scale != scale
+                or "compute_alignment_fused" in vars(aux)
+                or any(m._forward_hooks or m._forward_pre_hooks or "forward" in vars(m)
+                       for m in (block, attn, aux))):
+            return False
+    return True
+
+
+def aggregate_aux_losses(model, layer_outputs, *, flush_and_update_lambda=True, aux_batch=None):
+    """Reduce per-layer losses while keeping routing counts separate by example."""
+    if aux_batch is not None:
+        attn = model.layers[0].attn
+        q, k, q_pre, k_pre, decay, logits, indices = (torch.cat(xs) for xs in zip(*aux_batch))
+        alignment_term, linear_sum, token_count = attn.aux_loss.compute_alignment_fused(
+            q=q, k=k, q_feature=None, k_feature=None, q_feature_preactivation=q_pre,
+            k_feature_preactivation=k_pre, logf_cumsum=decay, router_logits=logits,
+            idx_override=indices, linear_scale=attn.linear_scale, return_token_count=True,
+        )
+        linear_sum = linear_sum.view(len(aux_batch), -1).sum(0)
+        token_count = token_count.view(len(aux_batch), -1).sum(0)
+    elif layer_outputs:
+        alignment_term = torch.stack([output.alignment for output in layer_outputs]).sum() / len(model.layers)
+        linear_sum = torch.stack([output.linear_sum for output in layer_outputs]).sum(dim=0)
+        token_count = torch.stack([output.token_count for output in layer_outputs]).sum(dim=0)
+    else:
+        return None
     linear_frac = linear_sum / token_count.clamp_min(1.0)
     # Keep the coefficient used by this microbatch even if the buffer updates.
     budget_value = model.budget_lambda.to(linear_frac.dtype)

@@ -102,13 +102,13 @@ def _scan_schedule(
 ):
     """Return token tile, stages, warps, split budget/head, and partition cap.
 
-    A compact scan fits all four splits into a single merge group.
+    A compact scan fits all eight splits into a single merge group.
     Capacity thresholds are 1K/4K/16K/32K allocated positions, not retention.
     BF16 probability/value contraction uses the shared tensor-core scan.
     Long histories use the common capacity/parallelism schedule.
     """
     if compact_stages is not None:
-        return 128, compact_stages, 4, 4, False
+        return 128, compact_stages, 4, 8, False
     grid = batch * kv_heads
     # Budget one power-of-two wave of CTAs. Grid thresholds are fractions
     # of that wave so different SM counts use the same occupancy policy.
@@ -177,7 +177,9 @@ def _recurrent_schedule(batch, state_heads, query_heads, key_dim, value_dim, cap
         return 16, 32, 4
     tiles = batch * state_heads * host_cdiv(value_dim, 64)
     if tiles <= 128:
-        return min(64, key_dim), 32, 4
+        # Cover the whole feature vector in one pass. Bound the state
+        # tile to 2048 elements to keep register pressure in check.
+        return key_dim, min(32, 2048 // key_dim), 4
     large_grid = 768 if groups <= 4 else 640
     if tiles < large_grid:
         # Wider query groups spill with a 64-row tile at narrow feature widths.
@@ -688,10 +690,8 @@ def fused_decode_step_logstate(
         SPLITS=0 if plan.adaptive else plan.per_head_splits,
         MERGE_TILE=merge_tile,
         ADAPTIVE=plan.adaptive,
-        SINGLE_MERGE_GROUP=split_values and not plan.adaptive and plan.per_head_splits <= merge_tile,
+        SINGLE_MERGE_GROUP=not plan.adaptive and plan.per_head_splits <= merge_tile,
         INPLACE=inplace_state,
-        INITIALIZE_FROM_FIRST=split_values,
-        SHARE_BLEND_STATISTICS=split_values,
         WAIT_FOR_SCAN=dependent_launch,
         launch_pdl=dependent_launch,
         split_counts=split_counts,

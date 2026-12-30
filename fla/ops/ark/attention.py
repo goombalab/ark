@@ -465,6 +465,7 @@ def _prefill(
     prefill_q_pos_start: Optional[torch.Tensor] = None,
     *,
     logf_cumsum: torch.Tensor,
+    aux_batch=None,
 ) -> tuple[
     torch.Tensor,
     Optional[torch.Tensor],
@@ -491,6 +492,7 @@ def _prefill(
             q_feature_preactivation=q_pre,
             k_feature_preactivation=k_pre,
             idx_override=idx_override,
+            **({"aux_batch": aux_batch} if aux_batch is not None else {}),
         )
 
     can_pack_inside_attention = (
@@ -541,7 +543,7 @@ class ArkAttentionOutput(NamedTuple):
 def ark_attention(
     layer, hidden_states, projected, *, is_decode, layer_state=None,
     use_cache=False, output_attentions=False, aux_idx_all=None,
-    prefill_q_pos_start=None,
+    prefill_q_pos_start=None, aux_batch=None,
 ) -> ArkAttentionOutput:
     """Prepare and execute Ark attention from already-projected inputs.
 
@@ -570,5 +572,5 @@ def ark_attention(
     features = _prepare_features(projected, normalized, logf, router_logits, soft, linear)
     return ArkAttentionOutput(*_prefill(
         layer, features, layer_state, use_cache, output_attentions,
-        aux_idx_all, prefill_q_pos_start, logf_cumsum=prefix,
+        aux_idx_all, prefill_q_pos_start, logf_cumsum=prefix, aux_batch=aux_batch,
     ))

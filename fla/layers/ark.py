@@ -291,6 +291,7 @@ class Ark(nn.Module):
         aux_idx_all: Optional[torch.Tensor] = None,
         attention_max_elements: Optional[int] = None,
         norm_workspace=None,
+        aux_batch=None,
         prefill_q_pos_start: Optional[torch.Tensor] = None,
         **kwargs: Unpack[Dict],
     ) -> Tuple[
@@ -329,7 +330,7 @@ class Ark(nn.Module):
             self, hidden_states, projected, is_decode=is_decode,
             layer_state=layer_state, use_cache=use_cache,
             output_attentions=output_attentions, aux_idx_all=aux_idx_all,
-            prefill_q_pos_start=prefill_q_pos_start,
+            prefill_q_pos_start=prefill_q_pos_start, aux_batch=aux_batch,
         )
         output = result.output
         gate = None

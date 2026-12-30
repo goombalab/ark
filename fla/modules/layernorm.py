@@ -27,7 +27,7 @@ from torch.distributed.tensor import Replicate, Shard, distribute_module
 from torch.distributed.tensor.parallel import ParallelStyle
 
 from fla.modules.norm_grad import finalize_norm_grads
-from fla.utils import get_multiprocessor_count, input_guard, is_hopper_device, is_nvidia
+from fla.utils import get_multiprocessor_count, input_guard, is_hopper_device, is_nvidia, use_eager_pdl
 
 # Hoist device property query out of torch.compile/fullgraph path.
 # Assumes one visible GPU class (true for your current setup).
@@ -282,8 +282,12 @@ def layer_norm_fwd_kernel1(
     HAS_RESIDUAL: tl.constexpr,
     STORE_RESIDUAL_OUT: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
-    HAS_BIAS: tl.constexpr
+    HAS_BIAS: tl.constexpr,
+    RELEASE: tl.constexpr = False,
 ):
+    # Let a dependent projection start its setup while this row normalizes.
+    if RELEASE:
+        tl.extra.cuda.gdc_launch_dependents()
     i_t = tl.program_id(0).to(tl.int64)
     i_g = i_t % G
 
@@ -672,6 +676,8 @@ def layer_norm_fwd(
             IS_RMS_NORM=is_rms_norm,
             HAS_RESIDUAL=residual is not None,
             STORE_RESIDUAL_OUT=res_out is not None,
+            RELEASE=(is_rms_norm and residual is None and use_eager_pdl(x.device)
+                     and T <= torch.cuda.get_device_properties(x.device).multi_processor_count),
             HAS_WEIGHT=weight is not None,
             HAS_BIAS=bias is not None,
         )

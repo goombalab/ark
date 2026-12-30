@@ -190,8 +190,6 @@ def _static_cache_step_kernel(
     snapshot_src=None, snapshot_dst=None,
     RELEASE_SCAN: tl.constexpr = False,
 ):
-    if RELEASE_SCAN:
-        tl.extra.cuda.gdc_launch_dependents()
     b = tl.program_id(0).to(tl.int64)
     h = tl.program_id(1) * HEAD_TILE + tl.arange(0, HEAD_TILE).to(tl.int64)
     live_head = h < H_kv
@@ -264,6 +262,11 @@ def _static_cache_step_kernel(
     d_offs = tl.arange(0, BLOCK_D)
     k_new_base = b * k_s0 + h * k_s1
     k_buf_base = ((b * max_len + safe_slot) * H_kv + h) * D
+    if RELEASE_SCAN:
+        # Cache bookkeeping is independent of normalization. Wait before reading K
+        # and before releasing the scan, which consumes normalized Q.
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
     k_vals = tl.load(
         k_new_ptr + k_new_base[:, None] + d_offs[None, :] * k_s2,
         mask=(d_offs[None, :] < D) & write_kv[:, None],
@@ -484,6 +487,7 @@ def _launch_cache_step(
         FUSE_POST=fused,
         snapshot_src=snapshot_src, snapshot_dst=snapshot_dst,
         RELEASE_SCAN=release_scan,
+        launch_pdl=release_scan,
         **options,
     )
 

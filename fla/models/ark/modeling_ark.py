@@ -17,7 +17,7 @@ from transformers.utils import logging
 from fla.layers.ark import Ark
 from fla.models.ark.configuration_ark import ArkConfig
 from fla.models.ark.ark_cache import StaticArkCache
-from fla.models.ark.ark_aux_loss import aggregate_aux_losses
+from fla.models.ark.ark_aux_loss import aggregate_aux_losses, can_batch_aux
 from fla.modules import FusedCrossEntropyLoss, FusedLinearCrossEntropyLoss
 from fla.modules import GatedMLP as GLAMLP
 from fla.modules import RMSNorm
@@ -489,6 +489,7 @@ class ArkModel(ArkPreTrainedModel):
         all_hidden_states = () if output_hidden_states else None
         all_attns = () if output_attentions else None
         aux_outputs = []
+        aux_batch = None
         aux_idx_all = None
         if self.training and attention_mask is None:
             aux_idx_all = torch.randint(
@@ -496,6 +497,11 @@ class ArkModel(ArkPreTrainedModel):
                 (len(self.layers), hidden_states.shape[0], self.config.num_aux_queries),
                 device=hidden_states.device,
             )
+
+            tokens = hidden_states.shape[0] * hidden_states.shape[1]
+            if not use_cache and not output_attentions and can_batch_aux(self, tokens):
+                aux_batch = []
+                kwargs["aux_batch"] = aux_batch
 
         is_decode = bool(use_cache and past_key_values.has_prefill)
         # Immutable, per-forward offsets: routes and packed indices stay local
@@ -543,7 +549,7 @@ class ArkModel(ArkPreTrainedModel):
                 all_attns += (layer_outputs.attentions,)
 
         accumulated_aux_loss = aggregate_aux_losses(
-            self, aux_outputs, flush_and_update_lambda=flush_and_update_lambda,
+            self, aux_outputs, flush_and_update_lambda=flush_and_update_lambda, aux_batch=aux_batch,
         )
         hidden_states = (
             self.norm(hidden_states, workspace=norm_workspace)

@@ -430,8 +430,6 @@ def _grouped_recurrent_update_readout(
     SPLITS,
     split_counts, HK: tl.constexpr, ADAPTIVE: tl.constexpr, MERGE_TILE: tl.constexpr,
     INPLACE: tl.constexpr = False, WAIT_FOR_SCAN: tl.constexpr = False,
-    INITIALIZE_FROM_FIRST: tl.constexpr = False,
-    SHARE_BLEND_STATISTICS: tl.constexpr = False,
     SINGLE_MERGE_GROUP: tl.constexpr = False,
 ):
     pid_v = tl.program_id(0).to(tl.int64)
@@ -459,95 +457,84 @@ def _grouped_recurrent_update_readout(
     accumulators = tl.zeros((Q, BV), tl.float32)
     lower_mean = tl.full((BV,), float("inf"), tl.float32)
     upper_mean = tl.full((BV,), -float("inf"), tl.float32)
-    # Evaluate log coefficients in a one-dimensional layout before broadcasting
-    # into the mean/readout tile. This avoids repeating libdevice math in the
-    # value lanes. Bound the live coefficient vector independently of K.
-    LOG_BLOCK: tl.constexpr = min(128, triton.next_power_of_2(K))
-    for log_block in range(tl.cdiv(K, LOG_BLOCK)):
-        all_k = log_block * LOG_BLOCK + tl.arange(0, LOG_BLOCK)
-        valid_k = all_k < K
-        old_log_all = tl.load(state_log + b*s_state_log_b + h*s_state_log_h + all_k*s_state_log_k,
-                              valid_k, other=-float("inf")).to(tl.float32)
-        key_log_all = tl.load(k_log + b*s_k_log_b + h*s_k_log_h + all_k*s_k_log_k,
-                              valid_k, other=-float("inf")).to(tl.float32)
-        probability_all, both_all, dominant_all, updated_log_all = recurrent_decode_coefficients(
-            old_log_all, key_log_all, gate_value, route, valid_k,
+    # Compute coefficients once per key tile, then broadcast over values.
+    for block in range(tl.cdiv(K, BK)):
+        o_k = block * BK + tl.arange(0, BK)
+        m_k = o_k < K
+        old_log = tl.load(state_log + b*s_state_log_b + h*s_state_log_h + o_k*s_state_log_k,
+                          m_k, other=-float("inf")).to(tl.float32)
+        key_log = tl.load(k_log + b*s_k_log_b + h*s_k_log_h + o_k*s_k_log_k,
+                          m_k, other=-float("inf")).to(tl.float32)
+        small_probability, both_present, old_is_dominant, updated_log = recurrent_decode_coefficients(
+            old_log, key_log, gate_value, route, m_k,
         )
-        for block_k in range(tl.cdiv(LOG_BLOCK, BK)):
-            o_k = log_block * LOG_BLOCK + block_k * BK + tl.arange(0, BK)
-            m_k = o_k < K
-            m_kv = m_k[:,None] & m_v[None,:]
-            old_mean = tl.load(
-                state_mean
-                + b * s_state_mean_b
-                + h * s_state_mean_h
-                + o_k[:, None] * s_state_mean_k
-                + o_v[None, :] * s_state_mean_v,
-                mask=m_kv,
-                other=0.0,
-            ).to(tl.float32)
-            gather_k = tl.minimum(block_k * BK + tl.arange(0, BK), LOG_BLOCK-1)
-            small_probability = tl.gather(probability_all, gather_k, 0)
-            both_present = tl.gather(both_all, gather_k, 0) & m_k
-            old_is_dominant = tl.gather(dominant_all, gather_k, 0)
-            updated_log = tl.gather(updated_log_all, gather_k, 0)
-            dominant_mean = tl.where(
-                old_is_dominant[:, None], old_mean, v_value[None, :]
-            )
-            other_is_old = old_is_dominant ^ both_present
-            other_mean = tl.where(other_is_old[:, None], old_mean, v_value[None, :])
-            # Choose the sole present branch before mixing. Neutralize
-            # unused operands so absent/retained inputs cannot poison the mean.
-            weight = small_probability[:, None]
-            updated_mean = dominant_mean * (1.0 - weight) + other_mean * weight
-            state_present = (
-                (updated_log > -float("inf"))
-                & (updated_log < float("inf"))
-            )
-            updated_mean = tl.where(state_present[:, None], updated_mean, 0.0)
-
-            # Retained-only rows keep their existing mean unless decay makes
-            # the state absent (reset/overflow), which must store canonical zero.
-            write_mean = m_kv
-            if INPLACE:
-                # For ordinary nonpositive decay, retained-only means are
-                # unchanged (including already-absent canonical zero rows).
-                # Below -2**102, adding decay near FP32's limit may overflow
-                # log mass; keep those stores to canonicalize newly absent rows.
-                write_mean = m_kv & (route | ~(gate_value > -(2. ** 102)) | ~(gate_value <= 0.))
-            tl.store(final_mean + b*s_final_mean_b + h*s_final_mean_h
-                     + o_k[:,None]*s_final_mean_k + o_v[None,:]*s_final_mean_v,
-                     updated_mean, mask=write_mean)
-            if pid_v == 0:
-                tl.store(final_log + b*s_final_log_b + h*s_final_log_h + o_k*s_final_log_k,
-                         updated_log,mask=m_k)
-            mean = updated_mean
-            # A positive weighted average cannot leave the range of its
-            # operands. Clamp rounding drift even when all rows are equal.
-            lower_mean = tl.minimum(lower_mean, tl.min(tl.where(m_kv, mean, float("inf")), 0))
-            upper_mean = tl.maximum(upper_mean, tl.max(tl.where(m_kv, mean, -float("inf")), 0))
-            ql = tl.load(q_log + b*s_q_log_b + (h*G+oq[:,None])*s_q_log_h + o_k[None,:]*s_q_log_k,
-                         mask=(oq[:,None]<G)&m_k[None,:],other=-float("inf")).to(tl.float32)
-            present = (oq[:,None]<G)&m_k[None,:] & (ql>-float("inf")) & (ql<float("inf")) & state_present[None,:]
-            leaf = tl.where(present,updated_log[None,:]+ql,-float("inf"))
-            bm = tl.max(leaf,1)
-            any_present = tl.max(present.to(tl.int32),1) != 0
-            safe = tl.where(any_present,bm,0.)
-            w = tl.where(present,libdevice.exp(leaf-safe[:,None]),0.)
-            block_mass = tl.sum(w,1)
-            block_acc = tl.dot(w, mean, input_precision="ieee")
-            have = masses > 0.
-            present = bm > -float("inf")
-            nm = tl.maximum(tl.where(have,maxes,-float("inf")),tl.where(present,bm,-float("inf")))
-            safe_nm = tl.where(have | present, nm, 0.)
-            prev = tl.where(have,libdevice.exp(maxes-safe_nm),0.)
-            curr = tl.where(present,libdevice.exp(bm-safe_nm),0.)
-            masses = masses*prev + block_mass*curr
-            accumulators = accumulators*prev[:,None] + block_acc*curr[:,None]
-            maxes = nm
+        m_kv = m_k[:,None] & m_v[None,:]
+        old_mean = tl.load(
+            state_mean
+            + b * s_state_mean_b
+            + h * s_state_mean_h
+            + o_k[:, None] * s_state_mean_k
+            + o_v[None, :] * s_state_mean_v,
+            mask=m_kv,
+            other=0.0,
+        ).to(tl.float32)
+        dominant_mean = tl.where(
+            old_is_dominant[:, None], old_mean, v_value[None, :]
+        )
+        other_is_old = old_is_dominant ^ both_present
+        other_mean = tl.where(other_is_old[:, None], old_mean, v_value[None, :])
+        # Choose the sole present branch before mixing. Neutralize
+        # unused operands so absent/retained inputs cannot poison the mean.
+        weight = small_probability[:, None]
+        updated_mean = dominant_mean * (1.0 - weight) + other_mean * weight
+        state_present = (
+            (updated_log > -float("inf"))
+            & (updated_log < float("inf"))
+        )
+        updated_mean = tl.where(state_present[:, None], updated_mean, 0.0)
+        # Retained-only rows keep their existing mean unless decay makes
+        # the state absent (reset/overflow), which must store canonical zero.
+        write_mean = m_kv
+        if INPLACE:
+            # For ordinary nonpositive decay, retained-only means are
+            # unchanged (including already-absent canonical zero rows).
+            # Below -2**102, adding decay near FP32's limit may overflow
+            # log mass; keep those stores to canonicalize newly absent rows.
+            write_mean = m_kv & (route | ~(gate_value > -(2. ** 102)) | ~(gate_value <= 0.))
+        tl.store(final_mean + b*s_final_mean_b + h*s_final_mean_h
+                 + o_k[:,None]*s_final_mean_k + o_v[None,:]*s_final_mean_v,
+                 updated_mean, mask=write_mean)
+        if pid_v == 0:
+            tl.store(final_log + b*s_final_log_b + h*s_final_log_h + o_k*s_final_log_k,
+                     updated_log,mask=m_k)
+        mean = updated_mean
+        # A positive weighted average cannot leave the range of its
+        # operands. Clamp rounding drift even when all rows are equal.
+        lower_mean = tl.minimum(lower_mean, tl.min(tl.where(m_kv, mean, float("inf")), 0))
+        upper_mean = tl.maximum(upper_mean, tl.max(tl.where(m_kv, mean, -float("inf")), 0))
+        ql = tl.load(q_log + b*s_q_log_b + (h*G+oq[:,None])*s_q_log_h + o_k[None,:]*s_q_log_k,
+                     mask=(oq[:,None]<G)&m_k[None,:],other=-float("inf")).to(tl.float32)
+        present = (oq[:,None]<G)&m_k[None,:] & (ql>-float("inf")) & (ql<float("inf")) & state_present[None,:]
+        leaf = tl.where(present,updated_log[None,:]+ql,-float("inf"))
+        bm = tl.max(leaf,1)
+        any_present = tl.max(present.to(tl.int32),1) != 0
+        safe = tl.where(any_present,bm,0.)
+        w = tl.where(present,libdevice.exp(leaf-safe[:,None]),0.)
+        block_mass = tl.sum(w,1)
+        block_acc = tl.dot(w, mean, input_precision="ieee")
+        have = masses > 0.
+        present = bm > -float("inf")
+        nm = tl.maximum(tl.where(have,maxes,-float("inf")),tl.where(present,bm,-float("inf")))
+        safe_nm = tl.where(have | present, nm, 0.)
+        prev = tl.where(have,libdevice.exp(maxes-safe_nm),0.)
+        curr = tl.where(present,libdevice.exp(bm-safe_nm),0.)
+        masses = masses*prev + block_mass*curr
+        accumulators = accumulators*prev[:,None] + block_acc*curr[:,None]
+        maxes = nm
     maxes += tl.full((), log_linear_scale, tl.float32)
     if WAIT_FOR_SCAN:
         tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
     # Merge all query rows together instead of extracting and reducing each row.
     hq = h * G + oq
     valid_query = oq < G
@@ -580,10 +567,7 @@ def _grouped_recurrent_update_readout(
                      active[:,:,None]&m_v[None,None,:],0.)
         attention_valid &= tl.min((empty|present).to(tl.int32),0)!=0
         group_max = tl.max(tl.where(present,sm,-float('inf')),0)
-        if SHARE_BLEND_STATISTICS:
-            group_present = group_max > -float('inf')
-        else:
-            group_present = tl.max(present.to(tl.int32),0)!=0
+        group_present = group_max > -float('inf')
         group_safe = tl.where(group_present,group_max,0.)
         weights = tl.where(present,libdevice.exp(sm-group_safe[None,:]),0.)
         # Keep product rounding before the reduction. Contracting these into
@@ -595,7 +579,7 @@ def _grouped_recurrent_update_readout(
             dtype=tl.float32, is_pure=True, pack=1)
         group_mass = tl.sum(mass_terms,0)
         group_acc = tl.sum(sa*weights[:,:,None],0)
-        if INITIALIZE_FROM_FIRST and base == 0:
+        if base == 0:
             attention_mass = group_mass + 0.
             attention_acc = group_acc + 0.
             attention_max = group_max
@@ -620,16 +604,12 @@ def _grouped_recurrent_update_readout(
     linear_mean = tl.where(has_linear[:, None], mean, 0.)
     both = has_attention & has_linear
     mx = tl.where(both,tl.maximum(maxes,attention_max),0.)
-    if SHARE_BLEND_STATISTICS:
-        # One branch already has the shared maximum, so its exp is exactly one.
-        lower = tl.where(both, tl.minimum(maxes, attention_max), 0.)
-        correction = libdevice.exp((lower - mx) * 0.5)
-        linear_has_max = maxes >= attention_max
-        linear_exp = tl.where(linear_has_max, 1., correction)
-        retained_exp = tl.where(linear_has_max, correction, 1.)
-    else:
-        linear_exp = libdevice.exp((tl.where(both,maxes,0.)-mx)*0.5)
-        retained_exp = libdevice.exp((tl.where(both,attention_max,0.)-mx)*0.5)
+    # One branch already has the shared maximum, so its exp is exactly one.
+    lower = tl.where(both, tl.minimum(maxes, attention_max), 0.)
+    correction = libdevice.exp((lower - mx) * 0.5)
+    linear_has_max = maxes >= attention_max
+    linear_exp = tl.where(linear_has_max, 1., correction)
+    retained_exp = tl.where(linear_has_max, correction, 1.)
     # Keep both scaled masses normal even when the final probability is subnormal.
     linear_exp *= 2. ** 12
     retained_exp *= 2. ** 12
