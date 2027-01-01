@@ -279,3 +279,23 @@ def test_conflicting_packing_destinations_rejected_before_write(grad, internal):
         compress_kv_into(k, k, mask, ko, vo, idx, counts)
     for x in (ko, vo, idx, counts):
         assert (x == 7).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_packing_rejects_false_empty_claim_without_debug():
+    import os
+    import subprocess
+    import sys
+
+    # A CUDA device assertion invalidates the context. Isolate this negative test.
+    result = subprocess.run([sys.executable, "-c", """
+import torch
+from fla.ops.ark.packed_forgetting_attention.pack_kv import fused_pack_kv
+x = torch.ones(1, 17, 1, 16, device="cuda")
+mask = torch.zeros(x.shape[:3], device="cuda", dtype=torch.bool)
+mask[:, -1] = True
+fused_pack_kv(x, x, mask, retained_empty=True)
+torch.cuda.synchronize()
+"""], env=dict(os.environ, DEBUG_MODE="0", TRITON_DEBUG="0"), capture_output=True, text=True)
+    assert result.returncode != 0, "packing silently discarded a retained token"
+    assert "retained-empty" in result.stderr, result.stderr

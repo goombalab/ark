@@ -20,6 +20,14 @@ from triton.language.extra import libdevice
 from fla.utils import host_cdiv
 
 
+@triton.jit
+def _safe_mean_interpolation(dominant, other, probability):
+    # Halve before subtracting so opposite finite extremes cannot overflow.
+    # The smaller branch has probability at most 1/2.
+    half_difference = other * 0.5 - dominant * 0.5
+    return tl.fma(probability * 2., half_difference, dominant)
+
+
 # Move the subnormal FP32 range into the normal range for tensor cores.
 _MASS_SCALE = tl.constexpr(2.0 ** 32)
 # Leave room for the scaled mass and summation of a full readout row.
@@ -328,7 +336,7 @@ def matrix_readout_kernel(Gate, Scores, Offset, P, E, L, V, O, OL, AM, AL, Blend
                         has_a[:, None] & (v[None, :] < DV), 0.).to(tl.float32)
             dominant = tl.where((lm >= al)[:, None], result, a)
             other = tl.where((lm >= al)[:, None], a, result)
-            mix = dominant + (ratio / (1. + ratio))[:, None] * (other - dominant)
+            mix = _safe_mean_interpolation(dominant, other, (ratio / (1. + ratio))[:, None])
             result = tl.where(has_l[:, None], mix, a)
         tl.store(Blend + qo[:, None] * DV + v[None, :], result, v[None, :] < DV)
 

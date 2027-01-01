@@ -1,7 +1,7 @@
 """Shared retained-KV scatter and cache-metadata producer, with a GPU VJP."""
 
 import torch
-from .pack_kv import _may_overlap, _pack_kv_bwd_op, _validate_destinations, pack_retained_kv
+from .pack_kv import _pack_kv_bwd_op, _validate_destinations, pack_retained_kv
 from .prefill_metadata import _metadata_bwd_op
 
 
@@ -119,9 +119,8 @@ def pack_prefill_cache(
     # Inductor cannot mis-rebase nonzero layer offsets into empty slices.
     kc, vc, index = (out[:, :t] for out in (kc, vc, index))
     outputs = (kc, vc, index, *outputs[3:])
-    if not torch.compiler.is_compiling():
-        _validate_destinations(outputs)
-    if differentiable or any(_may_overlap(x, y) for x in inputs for y in outputs):
+    overlaps = not torch.compiler.is_compiling() and _validate_destinations(outputs, inputs)
+    if differentiable or overlaps:
         packed = _Pack.apply(k, v, mask, log, qp.shape[1] if qp.ndim == 2 else 0, retained_empty, 0 if causal_counts is None else causal_counts.shape[-1])
         for dst, src in zip(outputs, packed):
             if dst.ndim >= 3:

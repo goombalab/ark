@@ -539,3 +539,122 @@ def test_qkv_graph_replay_updates_inputs_and_weights(precision_policy):
         for got, want in zip((*captured_outputs, *captured_grads), (*eager_outputs, *eager_grads)):
             torch.testing.assert_close(got.double(), want.double(), rtol=0, atol=0)
             assert torch.equal(got, want)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("name", ["q_norm_lin", "k_norm_lin", "q_norm_attn", "k_norm_attn"])
+@torch.inference_mode()
+def test_ark_qk_normalization_forward_hook(name):
+    torch.manual_seed(923)
+    layer = _layer(qk_norm=True, feature_map="1+elu").eval()
+    x = torch.randn(1, 64, 64, device="cuda", dtype=torch.bfloat16)
+    module = getattr(layer, name)
+    calls = []
+
+    def zero_output(mod, args, output):
+        calls.append(mod)
+        return torch.zeros_like(output)
+
+    handle = module.register_forward_hook(zero_output)
+    try:
+        actual = layer(x)[0]
+    finally:
+        handle.remove()
+    assert calls == [module]
+    module.weight.zero_()
+    if module.bias is not None:
+        module.bias.zero_()
+    torch.testing.assert_close(actual, layer(x)[0], rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("name", ["q_norm_lin", "k_norm_lin", "q_norm_attn", "k_norm_attn"])
+@pytest.mark.parametrize("kind", ["pre", "global", "backward", "backward_pre", "override"])
+def test_ark_qk_module_contract(name, kind, monkeypatch):
+    layer = _layer(qk_norm=True, feature_map="1+elu")
+    module = getattr(layer, name)
+    x = torch.randn(1, 16, 64, device="cuda", dtype=torch.bfloat16)
+    projected = project_ark(layer, x)
+    inputs = (projected.q_feature_preactivation, projected.k_feature_preactivation,
+              projected.q, projected.k)
+    index = ("q_norm_lin", "k_norm_lin", "q_norm_attn", "k_norm_attn").index(name)
+    calls = []
+
+    def zero(tensor):
+        calls.append(name)
+        return torch.zeros_like(tensor)
+
+    handle = None
+    if kind == "pre":
+        handle = module.register_forward_pre_hook(lambda m, args: (zero(args[0]),))
+    elif kind == "global":
+        handle = torch.nn.modules.module.register_module_forward_hook(
+            lambda m, args, out: zero(out) if m is module else None
+        )
+    elif kind == "backward":
+        handle = module.register_full_backward_hook(lambda m, gi, go: (zero(gi[0]),))
+    elif kind == "backward_pre":
+        handle = module.register_full_backward_pre_hook(lambda m, go: (zero(go[0]),))
+    else:
+        monkeypatch.setattr(module, "forward", zero)
+    try:
+        features = normalize_ark(layer, projected, is_decode=False)
+        result = (*features.recurrent_features, features.q, features.k)[index]
+        if kind.startswith("backward"):
+            result, = torch.autograd.grad(result.sum(), inputs[index])
+    finally:
+        if handle is not None:
+            handle.remove()
+    assert calls == [name]
+    torch.testing.assert_close(result, torch.zeros_like(result), rtol=0, atol=0)
+
+
+def test_ark_qk_replaced_modules_and_global_pre_hook():
+    layer = _tiny_layer(qk_norm=True, feature_map="exp")
+    names = ("q_norm_lin", "k_norm_lin", "q_norm_attn", "k_norm_attn")
+    for name in names:
+        setattr(layer, name, torch.nn.Identity())
+    x = torch.ones(1, 2, 4, 4)
+    k = x[:, :, :2]
+    projected = projections.ArkProjectionOutputs(x, k, k, x, k, k, k, None)
+    calls = []
+
+    def replace_input(module, args):
+        calls.append(module)
+        return (args[0] * 2,)
+
+    handle = torch.nn.modules.module.register_module_forward_pre_hook(replace_input)
+    try:
+        features = normalize_ark(layer, projected, is_decode=False)
+    finally:
+        handle.remove()
+    assert calls == [getattr(layer, name) for name in names]
+    for output, source in zip((*features.recurrent_features, features.q, features.k), (x, k, x, k)):
+        torch.testing.assert_close(output, source * 2, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("norm", ["rmsnorm", "layernorm"])
+@pytest.mark.parametrize("decode", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@torch.inference_mode()
+def test_ark_passive_qk_hook_preserves_normalization(norm, decode, dtype):
+    torch.manual_seed(23)
+    layer = _layer(qk_norm=True, feature_map="1+elu", qk_norm_type=norm).eval().to(dtype)
+    x = torch.randn(2, 1 if decode else 512, 64, device="cuda", dtype=dtype)
+    projected = project_ark(layer, x)
+    if dtype == torch.float32:
+        projected.q_feature_preactivation[..., ::2] = 1e20
+
+    def run():
+        features = normalize_ark(layer, projected, is_decode=decode, retain_preactivations=True)
+        return (features.q, features.k, *features.recurrent_features,
+                features.q_feature_preactivation, features.k_feature_preactivation)
+
+    expected = run()
+    calls = []
+    with layer.q_norm_lin.register_forward_hook(lambda m, args, y: calls.append(y)):
+        actual = run()
+    assert len(calls) == 1
+    torch.testing.assert_close(calls[0], expected[4], atol=0, rtol=0)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)

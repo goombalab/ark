@@ -316,3 +316,74 @@ if __name__ == '__main__':
         _invalid_child(*sys.argv[2:])
     else:
         raise ValueError(f"Unknown validation child: {sys.argv[1]}")
+
+
+@pytest.mark.parametrize("layout", ["outputs", "shifted", "cross", "input", "expanded_mean", "expanded_log"])
+@pytest.mark.parametrize("compiled", [False, True])
+def test_decode_rejects_overlapping_destinations(layout, compiled):
+    from fla.ops.ark.log_state_recurrence.decode import prepare_log_decode_state
+    from fla.ops.ark.state import LogArkState
+
+    shape = (1, 2, 4, 8)
+    storage = torch.zeros(65)
+    initial = LogArkState(storage[:-1].view(shape), torch.zeros(shape[:-1]))
+    value = torch.zeros(shape)
+    mean, log = torch.empty(shape), torch.empty(shape[:-1])
+    if layout == "outputs":
+        log = mean[..., 0]
+    elif layout == "shifted":
+        mean = storage[1:].view(shape)
+    elif layout == "cross":
+        log = initial.mean[..., 1]
+    elif layout == "input":
+        mean = value
+    elif layout == "expanded_mean":
+        mean = mean[..., :1].expand_as(mean)
+    else:
+        log = log[..., :1].expand_as(log)
+
+    def prepare(mean, log):
+        return prepare_log_decode_state(
+            initial, LogArkState(mean, log), inplace_state=False,
+            log_mass_scratch=None, inputs=(value,), expected_shape=shape,
+        ).destination
+
+    if compiled:
+        prepare = torch.compile(prepare, fullgraph=True, backend="eager")
+    with pytest.raises((ValueError, RuntimeError), match="overlap"):
+        prepare(mean, log)
+
+
+def test_decode_accepts_disjoint_output_views():
+    from fla.ops.ark.log_state_recurrence.decode import prepare_log_decode_state
+    from fla.ops.ark.state import LogArkState
+
+    arena = torch.empty(2, 4, 2)
+    initial = LogArkState(arena[:, :, 0].view(1, 1, 2, 4), torch.zeros(1, 1, 2))
+    final = LogArkState(arena[:, :, 1].view(1, 1, 2, 4), torch.empty(1, 1, 2))
+    state = prepare_log_decode_state(
+        initial, final, inplace_state=False, log_mass_scratch=None,
+        inputs=(), expected_shape=initial.mean.shape,
+    )
+    assert state.destination.mean is final.mean
+    assert state.destination.log_mass is final.log_mass
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("target", ["same", "shifted", "scratch"])
+def test_decode_rejects_dlpack_overlap(target):
+    from fla.ops.ark.log_state_recurrence.decode import prepare_log_decode_state
+    from fla.ops.ark.state import LogArkState
+
+    storage = torch.zeros(65, device="cuda")
+    mean = storage[:-1].view(1, 2, 4, 8)
+    log = torch.zeros(mean.shape[:-1], device="cuda")
+    inplace = target == "scratch"
+    start = int(target == "shifted")
+    alias = torch.from_dlpack(storage[start:start + mean.numel()]).view_as(mean)
+    with pytest.raises(ValueError, match="overlap"):
+        prepare_log_decode_state(
+            LogArkState(mean, log), None if inplace else LogArkState(alias, log.clone()),
+            inplace_state=inplace, log_mass_scratch=torch.from_dlpack(log) if inplace else None,
+            inputs=(), expected_shape=mean.shape,
+        )

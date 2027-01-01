@@ -17,6 +17,7 @@ from triton.tools.tensor_descriptor import TensorDescriptor
 from .decode_kernels import _grouped_retained_scan, _grouped_recurrent_update_readout
 from fla.ops.ark.log_state_recurrence.validation import _validate_decode_inputs, _validate_decode_outputs, decode_validation_enabled
 from fla.ops.ark.state import LogArkState
+from fla.ops.ark.storage import overlapping_layout, overlapping_pair
 from fla.utils import host_cdiv, host_next_power_of_2, is_tma_supported
 
 
@@ -203,18 +204,21 @@ class PreparedLogDecodeState(NamedTuple):
 
 def _check_log_decode_aliases(inputs, mean, log, scratch, mean_out, log_out):
     if scratch is not None:
-        overlaps = torch._C._overlaps
-        if overlaps(mean, log):
+        pair = overlapping_pair((scratch, mean, log), inputs)
+        if pair is None:
+            return
+        if pair[0] == 0:
+            raise ValueError("log_mass_scratch must not overlap decode inputs")
+        if pair[1] < 3:
             raise ValueError("in-place mean and log-mass must not overlap")
-        for tensor in (*inputs, mean, log):
-            if overlaps(scratch, tensor):
-                raise ValueError("log_mass_scratch must not overlap decode inputs")
-        for tensor in inputs:
-            if overlaps(mean, tensor) or overlaps(log, tensor):
-                raise ValueError("in-place state must not overlap other decode inputs")
+        raise ValueError("in-place state must not overlap other decode inputs")
     elif mean_out is not None:
-        if mean_out.data_ptr() == mean.data_ptr() or log_out.data_ptr() == log.data_ptr():
-            raise ValueError("log decode requires distinct input and output state buffers")
+        sources = (*inputs, mean, log)
+        if any(t.device != mean.device for t in (*sources, mean_out, log_out)):
+            raise ValueError("decode inputs and state buffers must share one device")
+        if (overlapping_layout(mean_out) or overlapping_layout(log_out)
+                or overlapping_pair((mean_out, log_out), sources) is not None):
+            raise ValueError("decode output buffers must not overlap each other or decode inputs")
 
 
 @torch.library.custom_op("ark::validate_log_decode_aliases", mutates_args=())

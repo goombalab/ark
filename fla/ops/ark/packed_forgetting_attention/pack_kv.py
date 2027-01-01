@@ -5,7 +5,6 @@ Allocating and in-place CUDA packing share the integer scan and scatter
 below. The allocating op provides autograd, and the in-place op checks
 destination aliasing before writing to cache storage.
 """
-import math
 from typing import Tuple
 
 import torch
@@ -14,6 +13,7 @@ import triton
 import triton.language as tl
 
 from fla.debug_utils import debug_enabled
+from fla.ops.ark.storage import may_overlap as _may_overlap, overlapping_layout as _overlapping_layout, overlapping_pair
 from fla.utils import host_cdiv, host_next_power_of_2
 
 # Shared CUDA packing and destination checks
@@ -193,46 +193,7 @@ def pack_retained_kv(K,V,mask,Kc,Vc,key_idx,n_valid,retained_empty=False,metadat
         K,V,mask,ranks,totals,Kc,Vc,key_idx,n_valid,t,tk,h,d,dv,chunks,bt,
         *K.stride(),*V.stride(),*mask.stride(),*Kc.stride(),*Vc.stride(),
         *key_idx.stride(),*n_valid.stride(),16,max(1,min(128,host_next_power_of_2(d))),
-        max(1,min(128,host_next_power_of_2(dv))),retained_empty,num_warps=4,debug=debug_enabled(),**meta)
-
-
-def _overlapping_layout(x):
-    # A sufficient non-overlap proof, including slices of larger cache buffers.
-    extent = 1
-    for stride, size in sorted(zip(x.stride(), x.shape)):
-        if size <= 1:
-            continue
-        if stride < extent:
-            return True
-        extent += (size - 1) * stride
-    return False
-
-
-def _may_overlap(x, y):
-    """Prove disjoint byte ranges even when views share an allocation."""
-    if not torch._C._is_alias_of(x, y) or not x.numel() or not y.numel():
-        return False
-    def bounds(t):
-        lo = hi = t.storage_offset()
-        for size, stride in zip(t.shape, t.stride()):
-            extent = (size - 1) * stride
-            lo += min(0, extent)
-            hi += max(0, extent)
-        return lo * t.element_size(), (hi + 1) * t.element_size()
-    xlo, xhi = bounds(x)
-    ylo, yhi = bounds(y)
-    if xlo >= yhi or ylo >= xhi:
-        return False
-    # Interleaved views (e.g. even and odd columns) can have overlapping
-    # bounding ranges but disjoint byte residues modulo their common stride.
-    step = math.gcd(*(stride * tensor.element_size()
-                      for tensor in (x, y)
-                      for size, stride in zip(tensor.shape, tensor.stride()) if size > 1))
-    if step >= max(x.element_size(), y.element_size()):
-        delta = (xlo - ylo) % step
-        if delta >= y.element_size() and delta + x.element_size() <= step:
-            return False
-    return True
+        max(1,min(128,host_next_power_of_2(dv))),retained_empty,num_warps=4,debug=retained_empty or debug_enabled(),**meta)
 
 
 @torch.library.custom_op("ark::pack_retained_kv_into", mutates_args=("Kc", "Vc", "key_idx", "n_valid"))
@@ -247,18 +208,18 @@ def pack_retained_kv_into(
 
 
 @torch.compiler.disable(reason="Storage-overlap inspection has no traceable PyTorch operator")
-def _validate_destinations(outputs):
-    if any(_overlapping_layout(x) for x in outputs) or any(
-        _may_overlap(x, y) for i, x in enumerate(outputs) for y in outputs[i + 1:]
-    ):
+def _validate_destinations(outputs, inputs=()):
+    """Reject conflicting destinations and report any input alias."""
+    pair = overlapping_pair(outputs, inputs)
+    if any(_overlapping_layout(x) for x in outputs) or (pair is not None and pair[1] < len(outputs)):
         raise ValueError("KV packing destinations must be disjoint and non-overlapping")
+    return pair is not None
 
 
 def _pack_retained_kv_into_checked(K, V, mask, Kc, Vc, key_idx, n_valid, retained_empty=False):
     """Shared layout/alias checks and packing for eager and opaque dispatch."""
     outputs = (Kc, Vc, key_idx, n_valid)
-    _validate_destinations(outputs)
-    if any(_may_overlap(x, y) for x in (K, V, mask) for y in outputs):
+    if _validate_destinations(outputs, (K, V, mask)):
         staged = tuple(torch.empty_like(x) for x in outputs)
         pack_retained_kv(K, V, mask, *staged, retained_empty)
         for destination, source in zip(outputs, staged):

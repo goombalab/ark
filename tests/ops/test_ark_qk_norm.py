@@ -637,3 +637,60 @@ def test_qk_norm_shared_inputs_preserve_gradients_across_execution_modes(mode, d
             for value, ref, base in zip(values, refs, bases):
                 precision_policy.assert_close(value.double(), ref.double(),
                                               baseline=base.double(), kind=kind)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("cls", [RMSNorm, LayerNorm])
+@torch.inference_mode()
+def test_decode_normalization_large_fp32(cls):
+    modules = tuple(cls(16, eps=1e-6).cuda() for _ in range(4))
+    x = torch.full((1, 1, 2, 16), 1e20, device="cuda")
+    x[..., 1::2] *= -1
+    values = qk_norm((x,) * 4, modules, feature_map="log_1plus_elu", is_decode=True)
+    # Alternating signs give a zero mean and an RMS equal to the magnitude.
+    for y in values[:4]:
+        torch.testing.assert_close(y, x.sign(), atol=0, rtol=0)
+    for log in values[4:]:
+        torch.testing.assert_close(log, torch.where(x > 0, x.new_tensor(2.).log(), -1.), atol=0, rtol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("decode", [False, True])
+@pytest.mark.parametrize("cls", [RMSNorm, LayerNorm])
+def test_bf16_qk_norm_large_magnitude(cls, decode, precision_policy):
+    x = torch.full((1, 1, 2, 16), 1e20, device="cuda", dtype=torch.bfloat16)
+    x[..., 1::2].neg_()
+    _check_balanced_norm(x, cls, decode, precision_policy)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_fp32_decode_layer_norm_adjacent_values(precision_policy):
+    x = torch.full((1, 1, 2, 16), 1e20, device="cuda", dtype=torch.float32)
+    x[..., 1::2] = torch.nextafter(x[..., 1::2], torch.zeros_like(x[..., 1::2]))
+    _check_balanced_norm(x, LayerNorm, True, precision_policy)
+
+
+def _check_balanced_norm(x, cls, decode, precision_policy):
+    modules = [cls(16, eps=1e-6, bias=True).cuda() for _ in range(4)]
+    inputs = [x.clone().requires_grad_() for _ in modules]
+    actual = qk_norm(inputs, modules, is_decode=decode)
+    baseline, leaves = norm_reference(inputs, modules)
+    # Two equally frequent values. Subtract before halving to avoid rounding
+    # their midpoint back onto one of the inputs. Epsilon is below one ULP.
+    half_range = (x[..., :1].float() - x[..., 1:2].float()) * 0.5
+    expected = torch.ones_like(x, dtype=torch.float32)
+    expected[..., 1::2].neg_()
+    for y, low in zip(actual, baseline):
+        assert y.dtype == low.dtype == x.dtype
+        precision_policy.assert_close(y.float(), expected, baseline=low.float(), kind="forward")
+
+    # This cotangent is orthogonal to both the constant and normalized rows.
+    grad = x.new_tensor([1, 1, -1, -1]).repeat(4).expand_as(x).contiguous()
+    params = (*inputs, *(m.weight for m in modules), *(m.bias for m in modules))
+    grads = torch.autograd.grad(actual, params, [grad] * 4)
+    lows = torch.autograd.grad(baseline, leaves, [grad] * 4)
+    g = grad.float()
+    refs = [g / half_range, (g * expected).sum((0, 1, 2)), g.sum((0, 1, 2))]
+    for i, (value, low) in enumerate(zip(grads, lows)):
+        assert value.dtype == low.dtype
+        precision_policy.assert_close(value.float(), refs[i // 4], baseline=low.float(), kind="backward")

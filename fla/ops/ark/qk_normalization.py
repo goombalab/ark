@@ -12,7 +12,8 @@ import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
-from fla.modules.layernorm import RMSNorm, layer_norm_bwd
+from fla.modules.layernorm import LayerNorm, RMSNorm, layer_norm_bwd
+from fla.modules.linear import _can_bypass_module_calls
 from fla.modules.layernorm import _grouped_log_feature_grad_kernel as _log_norm_grad_kernel
 
 from fla.ops.ark.projections import ArkProjectionOutputs
@@ -25,6 +26,8 @@ if TYPE_CHECKING:
 # With |x| <= 1e18 / D, the unscaled sum of D squares is at most 1e36 / D,
 # leaving headroom below the FP32 maximum.
 _UNSCALED_NORM_LIMIT = tl.constexpr(1.0e18)
+# Scale the largest finite input below 2**48 without rounding its significand.
+_NORM_DOWNSCALE = tl.constexpr(2.0 ** -80)
 
 
 class ArkNormalizedFeatures(NamedTuple):
@@ -33,6 +36,24 @@ class ArkNormalizedFeatures(NamedTuple):
     recurrent_features: Tuple[torch.Tensor, torch.Tensor]
     q_feature_preactivation: Optional[torch.Tensor]
     k_feature_preactivation: Optional[torch.Tensor]
+
+
+class _ArkNormStream:
+    """Run the grouped kernel's normalization tile inside a PyTorch module call."""
+
+    def forward(self, x, *, feature_map=None, is_decode=False):
+        return _normalize_streams((x,), (self,), feature_map, True, torch.float32, is_decode)[0]
+
+
+class ArkRMSNorm(_ArkNormStream, RMSNorm):
+    pass
+
+
+class ArkLayerNorm(_ArkNormStream, LayerNorm):
+    pass
+
+
+_ARK_NORMS = (ArkRMSNorm, ArkLayerNorm)
 
 
 def normalize_ark(
@@ -56,14 +77,25 @@ def normalize_ark(
     if layer.qk_norm:
         inputs = (q_pre, k_pre, q, k)
         modules = (layer.q_norm_lin, layer.k_norm_lin, layer.q_norm_attn, layer.k_norm_attn)
-        values = qk_norm(
-            inputs, modules, is_decode=is_decode,
-            feature_map={"exp": "log_exp", "1+elu": "log_1plus_elu", "relu": "log_relu"}[layer.feature_map],
-            return_linear=is_decode or retain_preactivations or layer.training or torch.is_grad_enabled(),
-            log_dtype=torch.bfloat16 if bf16_logs else torch.float32,
-        )
-        q_pre, k_pre, q, k = values[:4]
-        recurrent_features = values[4:]
+        log_map = {"exp": "log_exp", "1+elu": "log_1plus_elu", "relu": "log_relu"}[layer.feature_map]
+        if _can_bypass_module_calls(modules, supported_types=_ARK_NORMS):
+            values = qk_norm(
+                inputs, modules, is_decode=is_decode,
+                feature_map=log_map,
+                return_linear=is_decode or retain_preactivations or layer.training or torch.is_grad_enabled(),
+                log_dtype=torch.bfloat16 if bf16_logs else torch.float32,
+            )
+            q_pre, k_pre, q, k = values[:4]
+            recurrent_features = values[4:]
+        else:
+            # PyTorch owns hook ordering, replacement values and backward hooks.
+            streams = []
+            for i, (module, x) in enumerate(zip(modules, inputs)):
+                if type(module) in _ARK_NORMS and "forward" not in vars(module):
+                    streams.append(module(x, feature_map=log_map if i < 2 else None, is_decode=is_decode))
+                else:
+                    streams.append(module(x))
+            q_pre, k_pre, q, k = streams
     if recurrent_features is None:
         recurrent_features = (layer.log_feature_fn(q_pre), layer.log_feature_fn(k_pre))
         if bf16_logs:
@@ -121,12 +153,22 @@ def _qk_norm_forward_tile(
     x = tl.load(
         X + (r // HEADS)[:, None].to(tl.int64) * TOKEN_STRIDE + (r % HEADS)[:, None] * D + c[None, :], (r[:, None] < T) & (c[None, :] < D), other=0
     ).to(tl.float32)
-    if X.dtype.element_ty == tl.float32 and not DECODE:
+    fp32_decode: tl.constexpr = X.dtype.element_ty == tl.float32 and DECODE
+    scaled: tl.constexpr = X.dtype.element_ty == tl.bfloat16 or fp32_decode
+    if scaled:
+        peak = tl.max(tl.abs(x), 1)
+        factor = tl.where(peak > _UNSCALED_NORM_LIMIT / D, _NORM_DOWNSCALE, 1.0)
+        x = x * factor[:, None]
+    elif X.dtype.element_ty == tl.float32:
         x = x.to(tl.float64)
     if RMS:
         mean = tl.full((BT,), 0, tl.float32)
         center = x
     else:
+        if fp32_decode:
+            # Average differences so a large common offset cannot erase the mean residual.
+            origin = tl.gather(x, tl.full((BT, 1), 0, tl.int32), axis=1)
+            x = tl.where(c[None, :] < D, x - origin, 0.)
         # Specify the FP32 mean division independently of optional statistics
         # stores; otherwise reciprocal multiplication can fold into centering.
         total = _row_sum_tile(x, BT, BD) if FEATURE_MAP == "log_relu" else tl.sum(x, 1)
@@ -137,6 +179,10 @@ def _qk_norm_forward_tile(
         var = _row_square_sum_tile(center, BT, BD) / D
     else:
         var = tl.sum(center * center, 1) / D
+    if scaled:
+        # A constant row still needs its original inverse standard deviation.
+        stat_factor = factor if RMS else tl.where(var == 0., 1., factor)
+        EPS = EPS * stat_factor * stat_factor
     if X.dtype.element_ty == tl.float32 and not DECODE:
         # Keep the FP32 reference budget at singleton/near-zero outputs.
         rs = 1.0 / libdevice.sqrt_rn(var + EPS.to(tl.float64))
@@ -145,9 +191,13 @@ def _qk_norm_forward_tile(
     else:
         rs = 1 / tl.sqrt(var + EPS)
     if not RMS and M is not None:
+        if fp32_decode:
+            mean += tl.reshape(origin, (BT,))
+        if scaled:
+            mean = mean / factor
         tl.store(M + r, mean, r < T)
     if R is not None:
-        tl.store(R + r, rs, r < T)
+        tl.store(R + r, rs * stat_factor if scaled else rs, r < T)
     y = center * rs[:, None]
     if W is not None:
         y = y * tl.load(W + c, c < D, other=0).to(tl.float32)
@@ -169,10 +219,18 @@ def _qk_norm_forward_tile(
             log = tl.where((z == z) & (tl.abs(z) != float("inf")), log, float("nan"))
         else:
             pos = z >= 0
-            log = tl.where(pos, libdevice.log1p(tl.where(pos, z, 0.0)), z)
+            log = tl.where(pos, libdevice.log1p(tl.abs(z)), z)
         tl.store(
             L + r[:, None] * D + c[None, :], log, (r[:, None] < T) & (c[None, :] < D)
         )
+
+
+@triton.jit(do_not_specialize=["T"])
+def _norm_stream_kernel(X, W, B, Y, L, M, R, T, D: tl.constexpr, H: tl.constexpr,
+                        stride: tl.constexpr, eps, rms: tl.constexpr, feature: tl.constexpr,
+                        tile: tl.constexpr, decode: tl.constexpr):
+    _qk_norm_forward_tile(X, W, B, Y, L, M, R, T, D, H, stride, eps, rms, feature,
+                          tile, triton.next_power_of_2(D), tl.program_id(0), decode)
 
 
 @triton.jit(do_not_specialize=["T0", "T1", "T2", "T3"])
@@ -316,7 +374,8 @@ def _token_stride(x):
 
 
 def _qk_norm_forward(eps, rms, tile, warps, feature_map, args, *, need_stats, return_linear, log_dtype=torch.float32, is_decode=False):
-    xs, ws, bs = args[:4], args[4:8], args[8:12]
+    n = len(eps)
+    xs, ws, bs = args[:n], args[n:2*n], args[2*n:3*n]
     def supported(x):
         return (x.ndim == 4 and x.stride(-1) == 1 and x.stride(-2) == x.shape[-1]
                 and (x.shape[0] == 1 or x.stride(0) == x.shape[1] * _token_stride(x)))
@@ -354,7 +413,12 @@ def _qk_norm_forward(eps, rms, tile, warps, feature_map, args, *, need_stats, re
         for i, t in enumerate(ts)
     )
     rs = tuple(torch.empty(t, device=xs[0].device) if need_stats else None for t in ts)
-    if max(ts):
+    if max(ts) and n == 1:
+        _norm_stream_kernel[(host_cdiv(ts[0], tile),)](
+            xs[0], ws[0], bs[0], ys[0], ls[0], ms[0], rs[0], ts[0], ds[0],
+            hs[0], ss[0], eps[0], rms[0], feature_map or "none", tile, is_decode, num_warps=warps,
+        )
+    elif max(ts):
         _qk_norm_forward_kernel[(sum(host_cdiv(t, tile) for t in ts),)](
             *xs,
             *ws,
@@ -603,16 +667,17 @@ class _QKNorm(torch.autograd.Function):
     @staticmethod
     def backward(ctx, *grads):
         args = ctx.saved_tensors
-        xs, ws, bs, ms, rs = (args[i : i + 4] for i in range(0, 20, 4))
-        ys = args[20:22]
+        n = len(ctx.eps)
+        xs, ws, bs, ms, rs = (args[i:i + n] for i in range(0, 5 * n, n))
+        ys = args[5 * n:]
         dxs = []
         dws = []
         dbs = []
         for i, x in enumerate(xs):
             need_x = ctx.needs_input_grad[5 + i]
-            need_w = ctx.needs_input_grad[9 + i]
-            need_b = ctx.needs_input_grad[13 + i]
-            has_log_grad = ctx.feature_map and i < 2 and grads[4 + i] is not None
+            need_w = ctx.needs_input_grad[5 + n + i]
+            need_b = ctx.needs_input_grad[5 + 2 * n + i]
+            has_log_grad = ctx.feature_map and i < 2 and grads[n + i] is not None
             if (grads[i] is None and not has_log_grad) or not (need_x or need_w or need_b):
                 dxs.append(None)
                 dws.append(None)
@@ -620,13 +685,13 @@ class _QKNorm(torch.autograd.Function):
                 continue
             dy = None if grads[i] is None else grads[i].contiguous()
             log_dy = None
-            if ctx.feature_map and i < 2 and grads[4 + i] is not None:
+            if ctx.feature_map and i < 2 and grads[n + i] is not None:
                 if ctx.feature_map == "log_exp":
                     # Internal cotangents remain FP32 until normalization's VJP.
-                    dl = grads[4 + i].float().contiguous()
+                    dl = grads[n + i].float().contiguous()
                     dy = dl if dy is None else dy.float() + dl
                 else:
-                    log_dy = grads[4 + i].contiguous()
+                    log_dy = grads[n + i].contiguous()
             d = x.shape[-1]
             if x.dtype == torch.float32 or d == 1 or (ctx.feature_map and i < 2):
                 x = x.contiguous()
@@ -718,14 +783,17 @@ def qk_norm(inputs, modules, *, feature_map=None, return_linear=True, log_dtype=
     if feature_map not in (None, "log_1plus_elu", "log_exp", "log_relu"):
         raise ValueError(f"Unsupported Q/K feature map: {feature_map!r}")
     assert len(inputs) == len(modules) == 4
-    # Preserve the measured launch policy previously selected by Ark's layer.
-    q = inputs[2]
+    return _normalize_streams(inputs, modules, feature_map, return_linear, log_dtype, is_decode)
+
+
+def _normalize_streams(inputs, modules, feature_map, return_linear, log_dtype, is_decode):
+    q = inputs[2] if len(inputs) == 4 else inputs[0]
     small_wide = q.shape[-1] == 128 and q.numel() // 128 <= 1280
     tile = 4 if small_wide else 32
     warps = 2 if small_wide else 4
     if q.dtype == torch.bfloat16:
         if q.shape[-1] == 128 and not small_wide:
-            tile, warps = 8, 4
+            tile, warps = 8, 2
         elif q.shape[-1] == 64 and q.numel() // 64 <= 4096:
             tile, warps = 16, 4
     eps = tuple(m.eps for m in modules)
