@@ -721,14 +721,16 @@ def _apply_training_projection(function, *args):
     return function.apply(*args)
 
 
-def _can_bypass_module_calls(modules):
-    """Whether direct projection execution preserves Module call semantics."""
+def _can_bypass_module_calls(modules, *, supported_types=None):
+    """Whether a fused operation preserves Module call semantics."""
+    if supported_types is None:
+        supported_types = (nn.Linear, FP32GradLinear, nn.Sequential, nn.Identity)
     hooks = nn.modules.module
     # A hook-free Identity attached below a projection changes neither its
     # arithmetic nor its call semantics. Live hooks still prevent bypass.
     return not (hooks._global_forward_hooks or hooks._global_forward_pre_hooks
                 or hooks._global_backward_hooks or hooks._global_backward_pre_hooks
-                or any(type(module) not in (nn.Linear, FP32GradLinear, nn.Sequential, nn.Identity)
+                or any(type(module) not in supported_types
                        or module._forward_hooks or module._forward_pre_hooks
                        or module._backward_hooks or module._backward_pre_hooks
                        or "forward" in module.__dict__

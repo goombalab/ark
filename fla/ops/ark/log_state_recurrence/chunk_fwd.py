@@ -20,6 +20,7 @@ from triton.language.extra import libdevice
 
 from fla.ops.ark.state import LogArkState
 from fla.utils import host_cdiv
+from .chunk_o import _log_scores, _safe_mean_interpolation, chunk_log_state_fwd_o
 from .chunk_summary import chunk_log_state_fwd_kernel_summary
 from .prefill_types import PrefillResult, PrefillWorkspaces
 from .validation import _validate_log_feature_inputs
@@ -187,7 +188,7 @@ def vector_state_scan_kernel(Mean, Log, Decay, Out, OutLog, Final, FinalLog, Can
         old_larger = old >= new_log
         dominate = tl.where(old_larger[:,None],state,new)
         other = tl.where(old_larger[:,None],new,state)
-        mix = dominate + prob[:,None]*(other-dominate)
+        mix = _safe_mean_interpolation(dominate, other, prob[:, None])
         mix = tl.where((hp&~np)[:,None],state,mix)
         mix = tl.where((np&~hp)[:,None],new,mix)
         state = tl.where((hp|np)[:,None],mix,0.)
@@ -422,8 +423,6 @@ def chunk_log_state_gla_fwd(
         final_mean_internal, final_log_mass_internal, canonical_flag, T, HS, D, V,
         chunk_size, 4, 64, 1, num_warps=2,
     )
-
-    from .chunk_o import _log_scores, chunk_log_state_fwd_o
 
     prepared_scores = _log_scores(q_log, k_log, route, raw_gate, decay_epoch, chunk_size)
     scores, _ = prepared_scores

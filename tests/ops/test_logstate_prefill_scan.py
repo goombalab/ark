@@ -484,3 +484,32 @@ def test_parallel_decay_matches_reference_and_reset_epochs(dtype, precision_poli
     expected_decay = expected[:, :, -1].float().masked_fill(resets.any(2), -torch.inf)
     precision_policy.assert_close(actual_decay.cpu(), expected_decay, kind="log")
     torch.testing.assert_close(actual_decay.cpu(), expected_decay, atol=0, rtol=1e-6)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("merge", ["attention", "state"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("sign", [-1, 1])
+@torch.inference_mode()
+def test_prefill_opposite_extreme_means(merge, dtype, sign, precision_policy):
+    # Query 1 sees a retained key at 0 and a linear key at 1. Each has
+    # unit mass. The second chunk adds one equally weighted linear key.
+    q = torch.zeros((1, 128, 1, 16), device="cuda", dtype=dtype)
+    gate = torch.zeros(q.shape[:-1], device=q.device, dtype=torch.float32)
+    route = torch.zeros_like(gate, dtype=torch.bool)
+    route[:, 1] = route[:, 64] = True
+    attention = torch.full_like(q, -sign * 2.0**127)
+    value = attention.clone()
+    value[:, 1] = -attention[:, 1]
+    attention_log = (~route).float().cumsum(1).log()
+    output, state = normalized_ark_log_feature_prefill(
+        q, q, value, gate, route, attention, attention_log,
+        scale=1 / q.shape[-1], output_final_state=True,
+    )
+    # Weight before adding so the FP32 reference cannot overflow.
+    pair = value[:, :2] if merge == "attention" else value[:, [1, 64]]
+    expected = (pair.float() * 0.5).sum(1)
+    actual = output[:, 1] if merge == "attention" else state.mean
+    if merge == "state":
+        expected = expected.unsqueeze(-2).expand_as(actual)
+    torch.testing.assert_close(actual.float(), expected, rtol=0, atol=0)

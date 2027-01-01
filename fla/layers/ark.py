@@ -7,7 +7,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from fla.modules import FusedRMSNormGated, LayerNorm, RMSNorm
+from fla.modules import FusedRMSNormGated, RMSNorm
+from fla.ops.ark.qk_normalization import ArkLayerNorm, ArkRMSNorm
 from fla.ops.ark.materialize import (
     check_attention_matrix_size,
 )
@@ -213,7 +214,7 @@ class Ark(nn.Module):
             )
 
         if self.qk_norm:
-            _qk_norm_cls = RMSNorm if qk_norm_type == "rmsnorm" else LayerNorm
+            _qk_norm_cls = ArkRMSNorm if qk_norm_type == "rmsnorm" else ArkLayerNorm
             self.q_norm_attn = _qk_norm_cls(self.head_qk_dim, eps=norm_eps)
             self.k_norm_attn = _qk_norm_cls(self.head_qk_dim, eps=norm_eps)
             self.q_norm_lin = _qk_norm_cls(self.head_qk_dim, eps=norm_eps)
